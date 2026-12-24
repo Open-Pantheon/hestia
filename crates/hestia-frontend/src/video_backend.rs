@@ -97,7 +97,21 @@ impl StreamVideo {
             );
             return pyrowave_hdr_or_sdr(settings, ten_bit, gpu, |settings| Self::select(settings, window));
         }
-        Self::select(settings, window)
+        let video = Self::select(settings, window);
+        // Tests run without an HDR screen. Offer HDR anyway, so that an HDR
+        // launch stays one; their host then sends H.264.
+        #[cfg(test)]
+        let video = video.map(|mut video| {
+            if settings.video_range.is_hdr() {
+                video.decoder.1.push(hestia_media::VideoFormat {
+                    codec: hestia_media::VideoCodec::Hevc,
+                    ten_bit: true,
+                    yuv444: false,
+                });
+            }
+            video
+        });
+        video
     }
 
     fn select(settings: &StreamSettings, window: &GpuWindow) -> Result<Self, String> {

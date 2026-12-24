@@ -69,15 +69,21 @@ pub use reports::{export_label, export_report, open_url, reports_dir};
 
 /// What HDR video may look like on this device's screen now. Asks the
 /// compositor, so not on the UI thread.
-#[cfg(target_os = "linux")]
+#[cfg(all(target_os = "linux", not(test)))]
 pub(crate) fn hdr_luminance() -> Option<hestia_core::nvhttp::HdrLuminance> {
     let video = hestia_media::wayland_colour::video_luminance()?;
     hestia_core::nvhttp::HdrLuminance::new(video.peak, video.frame_average, video.min)
 }
 
-#[cfg(not(any(target_os = "android", target_os = "linux")))]
+#[cfg(not(any(target_os = "android", target_os = "linux", test)))]
 pub(crate) fn hdr_luminance() -> Option<hestia_core::nvhttp::HdrLuminance> {
     None
+}
+
+/// The same screen for every test, whatever this machine has.
+#[cfg(all(test, not(target_os = "android")))]
+pub(crate) fn hdr_luminance() -> Option<hestia_core::nvhttp::HdrLuminance> {
+    hestia_core::nvhttp::HdrLuminance::new(1300, Some(800), Some(5))
 }
 
 /// Android's peak, highest frame-average and minimum luminance, in cd/m².
