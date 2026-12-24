@@ -68,8 +68,40 @@ impl HdrStaticMetadata {
     }
 }
 
-/// The latest static metadata from the host. Each stream has its own source.
-pub type HdrMetadataSource = Arc<Mutex<Option<HdrStaticMetadata>>>;
+/// What the host last said in its HDR mode message, which hosts send at the
+/// start of each encode session.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub struct HostHdr {
+    /// `None` until the host says.
+    pub enabled: Option<bool>,
+    pub metadata: Option<HdrStaticMetadata>,
+}
+
+impl HostHdr {
+    /// Whether 10-bit video is HDR10 (PQ, BT.2020). A host whose screen isn't
+    /// in HDR mode still sends 10-bit video when asked, but SDR, in the
+    /// colours the client asked for; until the host says, it's taken as HDR10.
+    pub fn pq(&self) -> bool {
+        self.enabled != Some(false)
+    }
+
+    /// [`Self::pq`] for a picture whose stream signals `transfer`, an H.273
+    /// transfer_characteristics code. The host's message can arrive some
+    /// frames before or after the switch, so it only decides when the stream
+    /// doesn't say (2) or says something hosts don't send.
+    pub fn pq_for(&self, transfer: u32) -> bool {
+        match transfer {
+            16 => true,
+            // BT.709, gamma 2.2 and 2.8, BT.601, SMPTE 240M, sRGB, BT.2020 SDR.
+            1 | 4..=7 | 13..=15 => false,
+            _ => self.pq(),
+        }
+    }
+}
+
+/// The host's latest HDR mode and static metadata. Each stream has its own
+/// source.
+pub type HdrMetadataSource = Arc<Mutex<HostHdr>>;
 
 /// One complete access unit, reassembled and FEC-recovered.
 #[derive(Debug, Clone)]
@@ -77,7 +109,9 @@ pub struct EncodedFrame {
     pub frame_number: u32,
     pub keyframe: bool,
     /// Annex B bitstream (H.264/HEVC) or OBU stream (AV1), or a complete opaque PyroWave packet.
-    pub data: Vec<u8>,
+    /// On the video path this is recycled from the assembler's buffer pool;
+    /// see [`crate::pool::PooledBytes`], which reads as a `Vec<u8>`.
+    pub data: crate::pool::PooledBytes,
     /// When the first packet of this frame arrived.
     pub received_at: Instant,
     /// First request in the last recovery that supplied a complete keyframe.
@@ -91,21 +125,32 @@ pub struct EncodedFrame {
 pub enum SubmitResult {
     Ok,
     /// The decoder lost its reference; ask the host for an IDR frame.
-    NeedKeyframe,
+    NeedKeyframe(KeyframeCause),
+}
+
+/// Why a sink needs a keyframe, which decides how soon the host is asked again.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum KeyframeCause {
+    /// Decoding failed. The next keyframe may fail too, so repeated requests
+    /// space out.
+    Error,
+    /// The decoder works but fell too far behind and its queue was emptied:
+    /// a keyframe gets it going again, so it is asked for without delay.
+    Backlog,
 }
 
 /// Lets a sink that decodes on its own thread ask the host for an IDR frame
-/// after the fact (a decode error a few frames after `submit` returned).
+/// after the fact (a decode error or a backlog found after `submit` returned).
 #[derive(Clone)]
-pub struct KeyframeRequester(Arc<dyn Fn() + Send + Sync>);
+pub struct KeyframeRequester(Arc<dyn Fn(KeyframeCause) + Send + Sync>);
 
 impl KeyframeRequester {
-    pub fn new(f: impl Fn() + Send + Sync + 'static) -> Self {
+    pub fn new(f: impl Fn(KeyframeCause) + Send + Sync + 'static) -> Self {
         Self(Arc::new(f))
     }
 
-    pub fn request(&self) {
-        (self.0)()
+    pub fn request(&self, cause: KeyframeCause) {
+        (self.0)(cause)
     }
 }
 
@@ -183,6 +228,40 @@ pub trait AudioSink: Send {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn ten_bit_video_is_pq_unless_the_host_says_hdr_is_off() {
+        assert!(HostHdr::default().pq());
+        let on = HostHdr {
+            enabled: Some(true),
+            metadata: None,
+        };
+        assert!(on.pq());
+        assert!(
+            !HostHdr {
+                enabled: Some(false),
+                ..on
+            }
+            .pq()
+        );
+    }
+
+    #[test]
+    fn the_streams_own_transfer_goes_before_the_hosts_message() {
+        for enabled in [None, Some(true), Some(false)] {
+            let host = HostHdr {
+                enabled,
+                metadata: None,
+            };
+            assert!(host.pq_for(16));
+            for sdr in [1, 6, 13, 14] {
+                assert!(!host.pq_for(sdr), "{sdr}");
+            }
+            for unknown in [0, 2, 3, 18, 255] {
+                assert_eq!(host.pq_for(unknown), host.pq(), "{unknown}");
+            }
+        }
+    }
 
     #[test]
     fn hdr_static_metadata_reads_its_fields() {

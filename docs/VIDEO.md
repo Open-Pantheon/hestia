@@ -42,6 +42,11 @@ Each complete frame becomes an `EncodedFrame` (Annex B bytes, frame number,
 keyframe flag, when its first packet arrived, and when an IDR was requested
 for it) handed to the session's `VideoSink`.
 
+When no video arrives for 6 s, the session ends with "video stopped arriving
+from the host". That and a lost control connection are the two endings marked
+as dropped, and the only ones after which the app resumes the stream by itself
+(see [ARCHITECTURE.md](ARCHITECTURE.md), hestia-frontend).
+
 ## 2. Decoder thread (`hestia-media::decode`)
 
 `DecodingSink::submit` only queues the frame; a dedicated `hestia-decode`
@@ -50,14 +55,23 @@ late: each is a reference for the next, so dropping one would cost a
 keyframe. Bursts (Wi-Fi, VPNs, a large keyframe) are decoded through and only
 the newest picture is shown. Only a decoder that cannot keep up at all
 (48 frames queued, or the oldest one waiting longer than 300 ms, or eight
-frame times at low frame rates) is flushed, and an IDR requested. Decoder errors flush the queue and request an IDR too;
-repeated failures space the requests out instead of flooding the host.
+frame times at low frame rates) is flushed, and an IDR requested. The
+decoder still works, so that request waits at most the spacing of a fresh
+loss (section 1), unless decoding failed and no picture has come out since:
+then it counts as a decoder error. Decoder errors flush the queue and
+request an IDR too; repeated failures space the requests out, up to 4 s
+apart, instead of flooding the host.
+
+The decoder is reset before it takes that IDR. The exception is GStreamer's,
+when it was only too slow: it returns every picture from the call that fed
+it, so the IDR is all it needs, and reopening its pipeline would start the
+next backlog.
 
 ## 3. Decoders
 
 | Platform | Decoder | Output |
 | --- | --- | --- |
-| Android | MediaCodec (H.264, HEVC, AV1), hardware | `AHardwareBuffer`s drawn by the GPU (zero-copy), or read back on the CPU through an image reader or the codec's output buffers |
+| Android | MediaCodec (H.264, HEVC, AV1), hardware | `AHardwareBuffer`s drawn by the GPU (zero-copy), or read back through an image reader or the codec's output buffers; the image reader hands over YUV planes whenever the window's renderer is drawing, and converts to RGBA only when it is not |
 | Android | OpenH264, software (fallback, H.264) | RGBA on the CPU |
 | Linux desktop | VA-API (H.264, HEVC, AV1), hardware | NV12 DMA-BUFs drawn by the GPU (zero-copy), or read back as YUV planes for the GPU or RGBA |
 | Linux on ARM boards | GStreamer: V4L2 or Rockchip MPP (H.264), hardware | NV12 or I420 planes converted by the GPU, or RGBA on the CPU |
@@ -96,7 +110,8 @@ In **Settings → High Definition Media**, **HDR (beta)** asks the host for
 HDR10 (HEVC Main10 or AV1 10-bit). It is off by default. Hestia RS offers
 10-bit only when all of these hold when the stream starts:
 
-* the VA-API driver decodes the codec in 10 bits;
+* the VA-API driver decodes the codec in 10 bits (for PyroWave, see
+  "PyroWave in 10 bits");
 * the window's GPU renderer draws 10-bit pictures (16-bit textures);
 * the compositor has colour management (`wp_color_manager_v1`) that takes PQ
   BT.2020 video, and a screen is in HDR mode (KDE Plasma 6: System Settings →
@@ -153,6 +168,15 @@ the monitor's EDID. The value is read when the stream starts; with several HDR
 screens the dimmest one counts. `hestia check-hdr` prints it, and the stream report has it under
 "HDR10 game tone mapping".
 
+A host whose own screen isn't in HDR mode sends SDR in the 10-bit stream and
+says so. That video is drawn in the window with the stream's own colours, with
+no HDR surface or tone map, and a notice says the host is sending SDR.
+
+The statistics overlay says which of these a 10-bit stream gets: `HDR` (handed to
+the compositor as HDR), `HDR shown as SDR` or `10-bit SDR`. The stream report
+counts the pictures of each and notes when it changes. The overlay says nothing
+while 10-bit video is converted on the CPU, or on Android.
+
 ### VA-API (Linux)
 
 `hestia-media`'s `vaapi` module, built with the `vaapi` feature (on by
@@ -169,7 +193,8 @@ and OpenH264 decodes.
   let a surface be exported as a DMA-BUF and imported back, which decoding
   into shared memory needs, or at least exported (see **Memory**; the
   NVIDIA driver exports one layer per plane and its pictures are always
-  copied out, see `copies_only`). The formats
+  copied out, see `copies_only`). If another GPU than the window's decodes,
+  its pictures are copied too, and Strict GPU-only refuses it. The formats
   offered to the host are the codecs the device decodes, plus OpenH264's
   H.264 when the device has none.
 * **Negotiation**: during the RTSP handshake each candidate format is
@@ -233,8 +258,10 @@ run time, so GStreamer stays optional.
 * **Output**: NV12 (what most of these decoders write, so `videoconvert`
   passes it through) or I420, copied into pooled planes for the GPU
   renderer or converted to RGBA on the CPU, as for OpenH264.
-* **Failures**: as for VA-API's H.264, a failing keyframe hands the stream
-  to OpenH264.
+* **Failures**: an error, or a picture that doesn't come out within 100 ms,
+  reopens the pipeline for the next keyframe. A keyframe that fails is tried
+  again on a new pipeline at once; if it fails there too, OpenH264 takes over,
+  as for VA-API's H.264.
 * **Checked** in CI through FFmpeg's software decoder (`avdec_h264`) in the
   same pipeline: its pictures, as NV12 and I420, must equal OpenH264's. The
   hardware decoders themselves have not been tried on a board yet.
@@ -248,6 +275,24 @@ For HEVC Main 10 in Direct video, Hestia RS uses the vendor's
 If this Realtek decoder fails to start or stalls, Hestia RS tries once with
 its low-latency options disabled. Three input timeouts within ten seconds
 also trigger recovery on this path.
+
+The surface the decoder renders to is scaled by the picture scale against
+**the window**, not against the box the content view hands out, which can be
+smaller. On the SHIELD at 4K that box was 1920x984 and 96 down: the strip above
+it was the action bar of Android's default theme, not a system bar. The app's
+theme no longer has one. Fitting a 16:9 stream into that box left black along
+both sides and along the top, with nothing from the stream missing. The view
+goes straight into the decor view, which is as big as the window, and is
+measured with the size Android gives it. Don't ask the decor view for its width
+while measuring: during a turn of the screen that is still the old one, and the
+picture stays small. The Slint path is not affected because the native window's
+surface is the window itself.
+
+Where the surface ended up is logged once when it is first laid out, and again
+each time its size changes: the screen turns, picture-in-picture opens or
+closes, or another picture scale is chosen
+(`direct video surface 1920x1080 at 0,0 of a 1920x1080 window`). That tells a
+bar that is ours apart from one the stream sent.
 
 ### OpenH264
 
@@ -294,8 +339,14 @@ toolkit would provide its own (see [FRONTENDS.md](FRONTENDS.md)).
   showing as a borrowed texture. Every bit of GL state it changes is put
   back afterwards.
   * Android (`gpu_render.rs`): the hardware buffer becomes an `EGLImage` on
-    an external texture; the GPU's sampler does the YUV to RGB conversion.
-    The buffer goes back to MediaCodec with a GPU fence.
+    an external texture, one per buffer and kept while that stream's reader
+    lives, so a picture is imported once rather than every frame; the GPU's
+    sampler does the YUV to RGB conversion. The buffer goes back to
+    MediaCodec with a GPU fence. The extensions that import needs are asked
+    for one at a time, and a driver that lacks them (Tegra on Android 11 has
+    no native buffer fences) keeps its renderer up rather than failing the
+    GPU path: the decoder reads its planes back and this renderer uploads
+    them, through the same pass the desktop uses.
   * Desktop (`gl_video.rs`, running the frontend's `gl_yuv.rs`): the planes
     are uploaded into three persistent single-channel textures and one
     shader pass applies the colour matrix (`Colorimetry::gpu_conversion`). Chroma is upsampled
@@ -346,7 +397,9 @@ GPU path matters even more there.
 The report's video sections, from the network to the screen:
 
 * **Video transport**: packets, frames assembled, frames lost, FEC
-  recoveries, IDR requests by cause, the reorder window, and the keyframe
+  recoveries, IDR requests by cause (*from decoder* counts errors, *from
+  decoder backlog* a decoder too slow for the stream), the reorder window,
+  and the keyframe
   request timing the round trip gave.
 * **Decoder totals**: the decoder in use as it calls itself (fallbacks and
   the GPU/CPU colour switch show up here), decoded, dropped, errors, resets,
@@ -423,20 +476,62 @@ and the screen's own delay after the refresh.
 ### PyroWave with Hermes
 
 Enable PyroWave on the Hermes host, then select **PyroWave (SDR)** under the
-client's video codec settings. Enable hardware decoding and disable HDR. Start
-with 720p60 on a fast LAN. Auto continues to negotiate H.264, HEVC or AV1.
+client's video codec settings. Enable hardware decoding and disable HDR (the
+exception, for hosts that don't exist yet, is below). Start with 720p60 on a
+fast LAN. Auto continues to negotiate H.264, HEVC or AV1.
 
 Linux and the 64-bit Android APKs (arm64-v8a and x86_64) bundle the PyroWave
 0.5 runtime pinned to the Hermes encoder revision. The client opens the Vulkan
 decoder at the requested resolution before launch. A compatible GPU and driver
-are required. Video is 8-bit, limited-range BT.709, 4:2:0, with even dimensions.
-The stream report identifies the decoder as **PyroWave (Vulkan, I420 readback)**.
+are required. SDR video is 8-bit, limited-range BT.709, 4:2:0, with even
+dimensions.
 
-The decoder writes into pooled I420 planes through the synchronous Vulkan
-readback API. The GL renderer uploads these planes and converts them to RGB.
+On Linux the decoder writes Y, U and V into three linear DMA-BUF images that
+the window's renderer imports, so no picture passes through CPU memory. The
+stream report then names the decoder **PyroWave (Vulkan, zero-copy)**, and
+**Strict GPU-only** can be used. This needs the window's GPU to decode, to
+write linear `R8` images that can be shared (`VK_EXT_image_drm_format_modifier`,
+`VK_EXT_external_memory_dma_buf`), and to import them in EGL. Four pictures
+circulate; if all are still on screen, the new one is skipped. A built-in GPU
+decodes only when the computer has no graphics card that PyroWave can use.
+
+Otherwise, and on Android, the decoder is **PyroWave (Vulkan, I420 readback)**:
+it writes into pooled I420 planes through the synchronous Vulkan readback API,
+and the GL renderer uploads these planes and converts them to RGB. The log says
+why (`PyroWave pictures are copied through CPU memory: ...`).
 If GPU presentation is disabled or unavailable, the worker converts to RGBA.
 Each frame is independent, so a damaged frame can be skipped and an older frame
 waiting to decode can be replaced by the newest one.
+
+#### PyroWave in 10 bits (Linux, beta)
+
+With **HDR (beta)** on, PyroWave carries HDR10 from a host that says it can.
+No Hermes release does yet, and this has not run against a host or on a GPU.
+Without it, the app refuses PyroWave with HDR on.
+
+* Before launch, the host's `/serverinfo` must have `HermesPyroWaveHdr10` set
+  to 1. `ServerCodecModeSupport` has no part in it: other hosts give its
+  PyroWave bits other meanings.
+* The host's DESCRIBE must have `a=x-hermes-video[0].pyrowave10:1`. The client
+  repeats it in ANNOUNCE, with `dynamicRangeMode` 1.
+* An HDR launch offers PyroWave in 10 bits only, because an 8-bit stream of a
+  screen in HDR mode has wrong colours. If the host then lacks the second line,
+  the stream ends with an error.
+* The window and screen must show HDR, as under "HDR on Linux" above. If they
+  don't, or this GPU can't decode 10 bits, HDR is turned off before launch and
+  PyroWave streams in 8-bit SDR, with a notice. `hestia stream` always does
+  that. The stream report's "PyroWave HDR10 offer" row says what was missing.
+
+Byte 7 of each frame, part of PyroWave's start-of-frame header, names its
+colours: `0x78` is BT.2020 PQ, `0x40` is BT.709 SDR (the host's screen isn't in
+HDR mode), both limited range. Any other value ends the stream.
+
+The decoder writes three linear `R16` images. The window imports them when its
+EGL lists linear `R16` for ordinary textures, which is checked apart from the
+8-bit `R8` images. Otherwise, or when another GPU decodes, the GPU copies its
+images into memory the CPU reads, as 16-bit samples
+(**PyroWave (Vulkan, 16-bit readback)**); the runtime's own read-back has only
+8 bits. Under **Strict GPU-only**, 10 bits are offered only without that copy.
 
 For a local Linux build, run `scripts/build-pyrowave.sh linux target/debug/lib`
 (use `target/release/lib` for a release build). The client looks first in

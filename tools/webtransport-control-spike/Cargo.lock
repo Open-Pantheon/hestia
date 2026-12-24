@@ -2889,6 +2889,7 @@ dependencies = [
 name = "webtransport-control-spike"
 version = "0.1.0"
 dependencies = [
+ "bytes",
  "futures-util",
  "hestia-core",
  "hestia-crypto",

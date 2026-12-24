@@ -19,6 +19,8 @@ use crate::timing::Timing;
 use crate::xml::{self, Element};
 use crate::{NvHttpError, Result, tls, url};
 
+use crate::tls::TlsSessions;
+
 pub const DEFAULT_HTTP_PORT: u16 = 47989;
 pub const DEFAULT_HTTPS_PORT: u16 = 47984;
 
@@ -53,7 +55,9 @@ pub struct NvHttpClient {
     tls: OnceLock<Arc<ClientConfig>>,
     idle_reads: Mutex<Vec<IdleReadConnection>>,
     gamestream_keep_alive: AtomicBool,
+    sessions: TlsSessions,
     timeout: Duration,
+    launch_timeout: Duration,
 }
 
 impl std::fmt::Debug for NvHttpClient {
@@ -78,8 +82,17 @@ impl NvHttpClient {
             tls: OnceLock::new(),
             idle_reads: Mutex::new(Vec::new()),
             gamestream_keep_alive: AtomicBool::new(false),
+            sessions: tls::session_cache(),
             timeout: REQUEST_TIMEOUT,
+            launch_timeout: LAUNCH_TIMEOUT,
         }
+    }
+
+    /// Shares a TLS session cache with this client, so requests made through
+    /// separately built clients for the same host can still resume.
+    pub fn with_session_store(mut self, sessions: TlsSessions) -> Self {
+        self.sessions = sessions;
+        self
     }
 
     /// Pins the host certificate obtained at pairing time.
@@ -109,10 +122,18 @@ impl NvHttpClient {
         self.tls = OnceLock::new();
         self.idle_reads = Mutex::new(Vec::new());
         *self.gamestream_keep_alive.get_mut() = false;
+        // A new pin invalidates every ticket we hold for the old host.
+        self.sessions = tls::session_cache();
     }
 
     pub fn set_timeout(&mut self, timeout: Duration) {
         self.timeout = timeout;
+    }
+
+    /// How long [`launch`](Self::launch) and [`resume`](Self::resume) wait
+    /// for the answer, instead of [`LAUNCH_TIMEOUT`].
+    pub fn set_launch_timeout(&mut self, timeout: Duration) {
+        self.launch_timeout = timeout;
     }
 
     pub fn host(&self) -> &str {
@@ -162,7 +183,7 @@ impl NvHttpClient {
             return Ok(cfg.clone());
         }
         let cert = self.server_cert.as_deref().ok_or(NvHttpError::NotPaired)?;
-        let mut cfg = tls::client_config(&self.identity, cert)?;
+        let mut cfg = tls::client_config_with_sessions(&self.identity, cert, self.sessions.clone())?;
         // Some GameStream hosts reject resumed handshakes. Authenticate each new
         // socket in full and reuse the established HTTP connection when supported.
         Arc::make_mut(&mut cfg).resumption = rustls::client::Resumption::disabled();
@@ -415,9 +436,16 @@ impl NvHttpClient {
             self.set_https_port(https_port);
             if self.is_pinned() {
                 // The HTTPS attempt above used a stale port; try once more.
-                if let Ok(root) = self.get_https_read_xml("serverinfo") {
-                    return Ok(ServerInfo::from_xml(&root));
-                }
+                // This answer counts, not the stale port's.
+                info.secure_error = match self.get_https_read_xml("serverinfo") {
+                    Ok(root) => return Ok(ServerInfo::from_xml(&root)),
+                    Err(e) if e.is_unauthorized() => {
+                        warn!("{} rejected our certificate ({e})", self.host);
+                        None
+                    }
+                    Err(NvHttpError::Io(e)) => Some(e.to_string()),
+                    Err(e) => return Err(e),
+                };
             }
         }
         Ok(info)
@@ -470,7 +498,7 @@ impl NvHttpClient {
     fn start(&self, verb: &str, request: &LaunchRequest) -> Result<LaunchResponse> {
         let target = self.target(verb, &request.query_pairs());
         let (response, authenticated_peer) =
-            self.https_request_with_peer(self.https_port, &Request::get(&target), LAUNCH_TIMEOUT)?;
+            self.https_request_with_peer(self.https_port, &Request::get(&target), self.launch_timeout)?;
         let root = Self::xml_from(response)?;
         let session_url = root.child_text("sessionUrl0").unwrap_or_default().to_owned();
         let ok = root.child_text("gamesession") == Some("1") || root.child_text("resume") == Some("1");
@@ -550,6 +578,67 @@ fn https_io_error(error: io::Error) -> NvHttpError {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_changed_https_port_with_another_certificate_is_not_a_network_error() {
+        use std::io::{Read, Write};
+        use std::net::TcpListener;
+        use std::thread;
+
+        let identity = Arc::new(ClientIdentity::generate().unwrap());
+        let other = ClientIdentity::generate().unwrap();
+        let provider = tls::client_config(&identity, identity.cert_der())
+            .unwrap()
+            .crypto_provider()
+            .clone();
+        let server_config = Arc::new(
+            rustls::ServerConfig::builder_with_provider(provider)
+                .with_safe_default_protocol_versions()
+                .unwrap()
+                .with_no_client_auth()
+                .with_single_cert(
+                    vec![rustls::pki_types::CertificateDer::from(other.cert_der().to_vec())],
+                    rustls::pki_types::PrivatePkcs8KeyDer::from(other.key_der().to_vec()).into(),
+                )
+                .unwrap(),
+        );
+        // Closed again at once: nothing answers there.
+        let closed_port = || {
+            let listener = TcpListener::bind(("127.0.0.1", 0)).unwrap();
+            listener.local_addr().unwrap().port()
+        };
+        let https = TcpListener::bind(("127.0.0.1", 0)).unwrap();
+        let https_port = https.local_addr().unwrap().port();
+        thread::spawn(move || {
+            for tcp in https.incoming().flatten() {
+                let tls = rustls::ServerConnection::new(server_config.clone()).unwrap();
+                let _ = rustls::StreamOwned::new(tls, tcp).read(&mut [0; 4096]);
+            }
+        });
+
+        for (new_port, network_error) in [(https_port, false), (closed_port(), true)] {
+            let http = TcpListener::bind(("127.0.0.1", 0)).unwrap();
+            let http_port = http.local_addr().unwrap().port();
+            let host = thread::spawn(move || {
+                let (mut socket, _) = http.accept().unwrap();
+                let _ = socket.read(&mut [0; 4096]);
+                let body = format!("<root status_code=\"200\"><HttpsPort>{new_port}</HttpsPort></root>");
+                write!(
+                    socket,
+                    "HTTP/1.1 200 OK\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
+                    body.len()
+                )
+                .unwrap();
+            });
+            let mut client = NvHttpClient::new("127.0.0.1", http_port, identity.clone())
+                .with_https_port(closed_port())
+                .with_server_cert(Some(identity.cert_der().to_vec()));
+            let info = client.server_info().unwrap();
+            host.join().unwrap();
+            assert!(!info.paired);
+            assert_eq!(info.secure_error.is_some(), network_error, "{:?}", info.secure_error);
+        }
+    }
 
     #[test]
     fn paired_reads_reuse_connections_only_after_the_host_advertises_support() {

@@ -233,6 +233,18 @@ export component AppWindow inherits Window {
     property <float> stream-picture-aspect: root.stream-frame.height > 0
         ? 1.0 * root.stream-frame.width / root.stream-frame.height : 0;
     callback stream-pip-config(bool, float);
+    // Turning it off closes the small window. A dropped stream that starts
+    // again keeps it open and shows a short text in it.
+    pure function pip-wanted() -> bool {
+        root.screen == 4 || (root.screen == 7 && root.stream-picture-in-picture)
+    }
+    // Such a stream is back: its toast is shown in the small window too.
+    private property <bool> resumed-in-picture;
+    changed toast => {
+        if root.toast == "" {
+            root.resumed-in-picture = false;
+        }
+    }
     // Keep the outgoing artwork just long enough to dissolve over live video.
     private property <bool> retain-launch;
     private property <duration> reveal-duration: 180ms;
@@ -242,6 +254,8 @@ export component AppWindow inherits Window {
         triggered => { root.retain-launch = false; }
     }
     changed screen => {
+        // Only a resume is on the launch page while in picture-in-picture.
+        root.resumed-in-picture = root.screen == 4 && root.retain-launch && root.stream-picture-in-picture;
         if root.screen != 4 {
             root.retain-launch = root.screen == 7;
         }
@@ -260,7 +274,14 @@ export component AppWindow inherits Window {
             root.discard-theme-preview();
         }
         if root.is-android {
-            root.stream-pip-config(root.screen == 4, root.stream-picture-aspect);
+            root.stream-pip-config(root.pip-wanted(), root.stream-picture-aspect);
+        }
+    }
+    // Expanded while the stream starts again: leaving the launch page must
+    // not open the small window.
+    changed stream-picture-in-picture => {
+        if root.is-android && root.screen == 7 {
+            root.stream-pip-config(root.pip-wanted(), root.stream-picture-aspect);
         }
     }
     changed stream-picture-aspect => {
@@ -270,6 +291,11 @@ export component AppWindow inherits Window {
     }
     in property <string> stream-stats;
     in property <int> stream-stats-position;
+    // Cursor mode: the host-cursor overlay's visibility and normalized
+    // position (0..1 against the captured output).
+    in property <bool> cursor-visible;
+    in property <float> cursor-nx;
+    in property <float> cursor-ny;
     in property <string> stream-status;
     in-out property <bool> stream-show-stats: true;
     in property <bool> stream-fullscreen;
@@ -287,6 +313,7 @@ export component AppWindow inherits Window {
     callback stream-toggle-pad();
     callback stream-toggle-zoom();
     callback stream-view-size(float, float);
+    callback stream-view-geometry(float, float, float, float);
     in-out property <bool> stream-keyboard-open: false;
     in property <string> stream-banner;
     callback stream-key(string, bool, bool, bool, bool, bool, bool);
@@ -306,12 +333,14 @@ export component AppWindow inherits Window {
     callback stream-quit();
     in property <bool> stream-pointer-capture-available: false;
     in property <bool> stream-mouse-capture: false;
+    in property <bool> stream-view-only: false;
     callback stream-toggle-mouse-capture();
     in property <bool> stream-microphone-available: false;
     in property <bool> stream-microphone: false;
     callback stream-toggle-microphone();
     // The stream view has the keyboard and mouse (window focused, menu closed).
     callback stream-input-focus(bool);
+    callback stream-menu-changed(bool);
 
     // Settings
     in-out property <[string]> cfg-resolution-options: ["1280 × 720", "1920 × 1080", "2560 × 1440", "3840 × 2160"];
@@ -325,6 +354,13 @@ export component AppWindow inherits Window {
     in-out property <float> cfg-bitrate: 20;
     in-out property <float> cfg-metered-bitrate: 0;
     in property <[string]> cfg-codec-options;
+    /// Which cfg-codec-options entry is PyroWave, or -1 when the list
+    /// carries no PyroWave entry. The settings UI blocks the adaptive
+    /// bitrate for it and greys the entry out when unsupported.
+    in property <int> cfg-pyrowave-index: -1;
+    /// Whether the runtime probe found a usable PyroWave decode device. When
+    /// false the PyroWave entry stays listed but greyed and unselectable.
+    in property <bool> cfg-pyrowave-supported: true;
     in-out property <int> cfg-codec: 0;
     in-out property <int> cfg-audio: 0;
     in-out property <int> cfg-video-range;
@@ -346,12 +382,14 @@ export component AppWindow inherits Window {
     in-out property <bool> cfg-gpu-video: true;
     in-out property <bool> cfg-direct-video: true;
     in-out property <bool> cfg-allow-tearing: false;
+    in-out property <bool> cfg-system-keys: true;
     in-out property <int> cfg-controller-model;
     in-out property <bool> cfg-device-motion;
     in-out property <int> cfg-frame-pacing;
     in-out property <bool> cfg-show-video-through-loss: false;
     in-out property <bool> cfg-strict-gpu-only: false;
     in-out property <bool> cfg-vulkan-decode: false;
+    in-out property <bool> cfg-draw-host-cursor: true;
     callback settings-save-profile(string) -> bool;
     callback settings-load-profile(int);
     callback settings-delete-profile(int);
@@ -369,8 +407,9 @@ export component AppWindow inherits Window {
     in-out property <string> cfg-shortcut-disconnect: "Ctrl+Alt+Shift+Q";
     in-out property <string> cfg-shortcut-stats: "Ctrl+Alt+Shift+S";
     in-out property <string> cfg-shortcut-capture: "Ctrl+Alt+Shift+Z";
+    in-out property <string> cfg-shortcut-menu: "Ctrl+Alt+Shift+M";
     callback settings-update-shortcut(int, string);
-    in property <[string]> cfg-gamepad-shortcuts: ["", "", "", ""];
+    in property <[string]> cfg-gamepad-shortcuts: ["", "", "", "", ""];
     in-out property <int> gamepad-recording: -1;
     callback settings-record-gamepad(int);
     callback settings-clear-gamepad(int);
@@ -582,6 +621,19 @@ export component AppWindow inherits Window {
         height: root.height;
     }
 
+    // The launch page has no room in the small window: only what it says.
+    if root.stream-picture-in-picture && root.screen == 7: resume-text := Text {
+        x: 8px;
+        width: root.width - 16px;
+        height: root.height;
+        text: root.session-lines.length > 0 ? root.session-lines[0] : "";
+        color: #ffffff;
+        font-size: 13px;
+        wrap: word-wrap;
+        horizontal-alignment: center;
+        vertical-alignment: center;
+    }
+
     // Every screen lives inside this scope, so keys nobody else handled
     // (Escape, the Android back button) bubble up to it wherever the focus
     // is. Unhandled Back on the hosts screen lets Android close the app.
@@ -756,6 +808,9 @@ export component AppWindow inherits Window {
             subtitle: root.host-name;
             show-stats: root.stream-show-stats;
             stats-position: root.stream-stats-position;
+            cursor-visible: root.cursor-visible;
+            cursor-nx: root.cursor-nx;
+            cursor-ny: root.cursor-ny;
             fullscreen: root.stream-fullscreen;
             touch-mode: root.stream-touch-mode;
             menu-open <=> root.stream-menu-open;
@@ -782,6 +837,9 @@ export component AppWindow inherits Window {
             }
             view-size(w, h) => {
                 root.stream-view-size(w, h);
+            }
+            video-geometry(x, y, w, h) => {
+                root.stream-view-geometry(x, y, w, h);
             }
             video-scale: root.stream-video-scale;
             keyboard-open <=> root.stream-keyboard-open;
@@ -823,6 +881,7 @@ export component AppWindow inherits Window {
             }
             mouse-capture-available: root.stream-pointer-capture-available;
             mouse-capture: root.stream-mouse-capture;
+            view-only: root.stream-view-only;
             toggle-mouse-capture => {
                 root.stream-toggle-mouse-capture();
             }
@@ -833,6 +892,9 @@ export component AppWindow inherits Window {
             }
             input-focus(on) => {
                 root.stream-input-focus(on);
+            }
+            menu-changed(open) => {
+                root.stream-menu-changed(open);
             }
         }
 
@@ -940,6 +1002,8 @@ export component AppWindow inherits Window {
             resolution-options: root.cfg-resolution-options;
             fps-options: root.cfg-fps-options;
             codec-names: root.cfg-codec-options;
+            pyrowave-index: root.cfg-pyrowave-index;
+            pyrowave-supported: root.cfg-pyrowave-supported;
             preset <=> root.cfg-preset;
             preset-hint: root.cfg-preset-hint;
             video-scale <=> root.cfg-video-scale;
@@ -974,6 +1038,7 @@ export component AppWindow inherits Window {
             gpu-video <=> root.cfg-gpu-video;
             direct-video <=> root.cfg-direct-video;
             allow-tearing <=> root.cfg-allow-tearing;
+            system-keys <=> root.cfg-system-keys;
             controller-model <=> root.cfg-controller-model;
             device-motion <=> root.cfg-device-motion;
             frame-pacing <=> root.cfg-frame-pacing;
@@ -993,6 +1058,7 @@ export component AppWindow inherits Window {
             show-video-through-loss <=> root.cfg-show-video-through-loss;
             strict-gpu-only <=> root.cfg-strict-gpu-only;
             vulkan-decode <=> root.cfg-vulkan-decode;
+            draw-host-cursor <=> root.cfg-draw-host-cursor;
             android: root.is-android;
             keyboard-overlap: root.keyboard-overlap;
             physical-keyboard: root.cfg-physical-keyboard;
@@ -1000,6 +1066,7 @@ export component AppWindow inherits Window {
             shortcut-disconnect <=> root.cfg-shortcut-disconnect;
             shortcut-stats <=> root.cfg-shortcut-stats;
             shortcut-capture <=> root.cfg-shortcut-capture;
+            shortcut-menu <=> root.cfg-shortcut-menu;
             update-shortcut(which, value) => { root.settings-update-shortcut(which, value); }
             gamepad-shortcuts: root.cfg-gamepad-shortcuts;
             desktop-gamepads: root.desktop-gamepads && !root.is-android;
@@ -1662,7 +1729,7 @@ export component AppWindow inherits Window {
         // The box slides up; the card inside it never moves relative to it,
         // so its shadow texture is drawn once. The text fades in under a veil
         // of the card's colour instead of an `opacity` layer.
-        if !root.stream-picture-in-picture && root.toast != "": toast-box := Rectangle {
+        if (!root.stream-picture-in-picture || root.resumed-in-picture) && root.toast != "": toast-box := Rectangle {
             property <bool> shown;
             property <length> inset-left: keys.full-bleed ? root.safe-area-insets.left : 0px;
             property <length> inset-right: keys.full-bleed ? root.safe-area-insets.right : 0px;

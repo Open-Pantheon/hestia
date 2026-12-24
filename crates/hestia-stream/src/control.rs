@@ -40,8 +40,23 @@ pub const PT_TERMINATION: u16 = 0x0109;
 pub const PT_HDR_MODE: u16 = 0x010e;
 pub const PT_RUMBLE_TRIGGERS: u16 = 0x5500;
 pub const PT_SET_MOTION: u16 = 0x5501;
+/// Host cursor state (cursor mode): position and visibility of the host's
+/// cursor, published by the host's cursor watcher.
+pub const PT_CURSOR_STATE: u16 = 0x5506;
+pub const PT_LOSS_STATS: u16 = 0x0201;
+/// Adaptive bitrate: the client's recommended wire rate in kbps, little-endian
+/// u32. The host applies it by rebuilding the encoder (a keyframe follows);
+/// see [`crate::bitrate`]. Sent reliably — a lost recommendation would leave
+/// the client's model of the rate and the host's actual rate diverged until
+/// the next change.
+pub const PT_BITRATE: u16 = 0x5507;
 const PT_FRAME_FEC_STATUS: u16 = 0x5502;
 const PT_ENCRYPTED: u16 = 0x0001;
+/// Input-latency measurement (chain-audit P8): the client timestamps this
+/// request with its own monotonic clock; the host bounces the bytes back
+/// verbatim as PT_INPUT_ECHO_REPLY, so the round trip needs no clock sync.
+pub const PT_INPUT_ECHO: u16 = 0x5504;
+const PT_INPUT_ECHO_REPLY: u16 = 0x5505;
 
 const CONNECT_TIMEOUT: Duration = Duration::from_secs(10);
 const PING_INTERVAL: Duration = Duration::from_millis(100);
@@ -77,8 +92,29 @@ pub enum ControlEvent {
         enabled: bool,
         metadata: Option<HdrStaticMetadata>,
     },
+    /// The host bounced our input-echo packet back: one input-direction round
+    /// trip in microseconds (chain-audit P8 instrumentation).
+    InputRtt {
+        rtt_us: u64,
+    },
+    /// The host published its cursor's position and visibility (cursor mode).
+    /// `x`, `y` are pixels of the captured output; `width`, `height` are that
+    /// output's dimensions, so the app can normalize the position against the
+    /// very frame it shows. `position_valid` false means the position fields
+    /// carry no meaning (the cursor is off-screen or unpositioned).
+    CursorState {
+        x: i32,
+        y: i32,
+        width: u32,
+        height: u32,
+        visible: bool,
+        position_valid: bool,
+    },
     /// The ENet connection dropped without a termination message.
     ConnectionLost,
+    /// The socket failed on this device, for example because Android blocks
+    /// the network of an app in the background.
+    SocketFailed(String),
 }
 
 struct Inner {
@@ -227,6 +263,42 @@ impl ControlStream {
         self.send(PT_FRAME_FEC_STATUS, &status.0, CHANNEL_GENERIC, Delivery::Unsequenced)
     }
 
+    /// Builds an SS_LOSS_STATS payload: four 32-bit fields (count, interval in
+    /// ms, reserved, last good frame), in the order the host copies them
+    /// straight out of the payload.
+    pub fn loss_stats_payload(count: u32, interval_ms: u32, last_good_frame: u32) -> [u8; 16] {
+        let mut p = [0u8; 16];
+        p[..4].copy_from_slice(&count.to_le_bytes());
+        p[4..8].copy_from_slice(&interval_ms.to_le_bytes());
+        p[12..].copy_from_slice(&last_good_frame.to_le_bytes());
+        p
+    }
+
+    /// Tells the host what we lost over the last interval.
+    ///
+    /// FEC status reports only cover blocks we saw a packet of. A frame our
+    /// socket overflowed never arrives at all, so nothing is reported for it
+    /// and the host reads a clean link. This is the one signal it gets for
+    /// that case, and its adaptive FEC depends on it.
+    pub fn report_loss_stats(&self, count: u32, interval_ms: u32, last_good_frame: u32) -> io::Result<()> {
+        let payload = Self::loss_stats_payload(count, interval_ms, last_good_frame);
+        self.send(PT_LOSS_STATS, &payload, CHANNEL_GENERIC, Delivery::Unsequenced)
+    }
+
+    /// Builds a PT_BITRATE payload: the recommended wire rate, little-endian
+    /// u32 kbps — the order the host copies straight out of the payload.
+    pub fn bitrate_payload(kbps: u32) -> [u8; 4] {
+        kbps.to_le_bytes()
+    }
+
+    /// Recommends a video rate to the host (adaptive bitrate). The host clamps
+    /// it to its own ceiling and rebuilds the encoder with it; a keyframe
+    /// follows so the client resyncs at the new rate.
+    pub fn report_bitrate(&self, kbps: u32) -> io::Result<()> {
+        let payload = Self::bitrate_payload(kbps);
+        self.send(PT_BITRATE, &payload, CHANNEL_GENERIC, Delivery::Reliable)
+    }
+
     pub fn round_trip(&self) -> (u32, u32) {
         self.lock().enet.round_trip()
     }
@@ -278,8 +350,8 @@ impl ControlStream {
                                 // A signal (e.g. Android freezing the app): try again.
                                 Err(e) if e.kind() == std::io::ErrorKind::Interrupted => {}
                                 Err(e) => {
-                                    warn!("control stream receive failed: {e}");
-                                    emit(ControlEvent::ConnectionLost);
+                                    warn!("control socket failed: {e}");
+                                    emit(ControlEvent::SocketFailed(e.to_string()));
                                     break;
                                 }
                             }
@@ -289,7 +361,10 @@ impl ControlStream {
             );
         }
 
-        // Periodic ping; the host drops the session without it.
+        // Periodic ping; the host drops the session without it. Also carries the
+        // input-echo measurement (chain-audit P8): about once a second we send a
+        // timestamped echo packet whose 8 bytes the host bounces back verbatim,
+        // giving the input-direction round trip without any clock synchronization.
         {
             let inner = self.inner.clone();
             let stop = self.stop.clone();
@@ -299,6 +374,7 @@ impl ControlStream {
                     .spawn(move || {
                         let mut payload = [0u8; 8];
                         payload[..4].copy_from_slice(&4u32.to_le_bytes());
+                        let mut since_echo = 0u32;
                         while !stop.load(Ordering::Relaxed) {
                             let mut guard = inner.lock().unwrap_or_else(|p| p.into_inner());
                             if guard.started {
@@ -306,6 +382,17 @@ impl ControlStream {
                                     guard.send(PT_PERIODIC_PING, &payload, CHANNEL_GENERIC, Delivery::Reliable);
                                 if let Err(e) = result {
                                     debug!("control ping failed: {e}");
+                                }
+                                since_echo += 1;
+                                if since_echo >= 10 {
+                                    since_echo = 0;
+                                    let ts = echo_epoch().elapsed().as_micros() as u64;
+                                    let echo_payload = ts.to_le_bytes();
+                                    if let Err(e) =
+                                        guard.send(PT_INPUT_ECHO, &echo_payload, CHANNEL_GENERIC, Delivery::Reliable)
+                                    {
+                                        debug!("input echo failed: {e}");
+                                    }
                                 }
                             }
                             drop(guard);
@@ -315,6 +402,12 @@ impl ControlStream {
             );
         }
         Ok(())
+    }
+
+    /// Makes every send fail with "permission denied".
+    #[cfg(test)]
+    pub(crate) fn block_socket(&self) {
+        self.lock().enet.block_socket();
     }
 
     /// Disconnects gracefully and joins the threads.
@@ -413,8 +506,42 @@ pub fn parse_host_message(ptype: u16, payload: &[u8]) -> Option<ControlEvent> {
             };
             Some(ControlEvent::HdrMode { enabled, metadata })
         }
+        PT_INPUT_ECHO_REPLY => {
+            // The host echoed our own send-time bytes verbatim. The round trip is
+            // computed here against the same monotonic reference the sender uses,
+            // so no host/client clock synchronization is involved.
+            let echoed = payload.first_chunk::<8>()?;
+            let sent_us = u64::from_le_bytes(*echoed);
+            let now_us = echo_epoch().elapsed().as_micros() as u64;
+            Some(ControlEvent::InputRtt {
+                rtt_us: now_us.saturating_sub(sent_us),
+            })
+        }
+        PT_CURSOR_STATE => {
+            // x i32, y i32, width u32, height u32, visible u8, position_valid
+            // u8 — padding-free, mirroring the host's control_cursor_state_t.
+            if payload.len() < 18 {
+                return None;
+            }
+            Some(ControlEvent::CursorState {
+                x: i32::from_le_bytes(payload[0..4].try_into().unwrap()),
+                y: i32::from_le_bytes(payload[4..8].try_into().unwrap()),
+                width: u32::from_le_bytes(payload[8..12].try_into().unwrap()),
+                height: u32::from_le_bytes(payload[12..16].try_into().unwrap()),
+                visible: payload[16] != 0,
+                position_valid: payload[17] != 0,
+            })
+        }
         _ => None,
     }
+}
+
+/// Monotonic reference for input-echo timestamps. Both the sender and the RTT
+/// computation take `elapsed()` from this same Instant, so the echoed value can
+/// be subtracted locally — the host never sees or interprets the clock.
+fn echo_epoch() -> std::time::Instant {
+    static EPOCH: std::sync::OnceLock<std::time::Instant> = std::sync::OnceLock::new();
+    *EPOCH.get_or_init(std::time::Instant::now)
 }
 
 #[cfg(test)]
@@ -452,6 +579,25 @@ mod tests {
         assert_eq!((ptype, payload), (PT_START_B, vec![0]));
         // ...but not with the host-origin IV.
         assert!(open(&key, &packet, b'H').is_none());
+    }
+
+    #[test]
+    fn loss_stats_field_order() {
+        // The host copies four 32-bit fields straight out of the payload:
+        // count, interval, reserved, last good frame.
+        let p = ControlStream::loss_stats_payload(3, 1004, 0x0102_0304);
+        assert_eq!(&p[..4], &3u32.to_le_bytes());
+        assert_eq!(&p[4..8], &1004u32.to_le_bytes());
+        assert_eq!(&p[8..12], &[0, 0, 0, 0]);
+        assert_eq!(&p[12..], &0x0102_0304u32.to_le_bytes());
+    }
+
+    #[test]
+    fn bitrate_payload_field_order() {
+        // The host copies one 32-bit field straight out of the payload: the
+        // recommended rate in kbps, little-endian.
+        let p = ControlStream::bitrate_payload(14_600);
+        assert_eq!(&p[..], &14_600u32.to_le_bytes());
     }
 
     #[test]

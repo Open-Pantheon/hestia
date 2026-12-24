@@ -109,6 +109,12 @@ immediately, so the host may see the first buttons before the full combination
 is pressed. On a match the stream releases those buttons on the host and
 keeps the completed combination local.
 
+Call `Controller::stream_menu_changed` when the stream's menu opens or closes,
+after `stream_input_focus`. While it is open the host sees the controllers at
+rest, and their D-pad, left stick, A and B arrive at `View::press_stream_menu`.
+What is held when the menu closes stays away from the host until its next
+press.
+
 ## Startup
 
 What the Slint shell does (`apps/hestia-app/src/lib.rs`), in order:

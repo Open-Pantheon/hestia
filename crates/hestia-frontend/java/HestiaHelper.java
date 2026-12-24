@@ -39,6 +39,7 @@ import android.os.PersistableBundle;
 import android.os.VibrationEffect;
 import android.os.Vibrator;
 import android.text.InputType;
+import android.util.Log;
 import android.view.Display;
 import android.view.Gravity;
 import android.view.InputDevice;
@@ -923,7 +924,13 @@ public final class HestiaHelper {
             activity.getWindow().setFormat(PixelFormat.TRANSLUCENT);
             VideoView view = new VideoView(activity, width, height, fps, scale);
             sVideoView = view;
-            activity.addContentView(view, new FrameLayout.LayoutParams(
+            // Straight in the decor view, which is always as big as the window.
+            // The content view inside it can be smaller: with the default
+            // theme's action bar, which the app no longer has, it was 1920x984
+            // and 96 down on a SHIELD at 4K. Fitting the stream into that left
+            // bars around it.
+            ViewGroup decor = (ViewGroup) activity.getWindow().getDecorView();
+            decor.addView(view, new FrameLayout.LayoutParams(
                     ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.MATCH_PARENT,
                     Gravity.CENTER));
         });
@@ -956,6 +963,7 @@ public final class HestiaHelper {
         private final int videoHeight;
         private final int fps;
         private final int[] windowLocation = new int[2];
+        private final Runnable reportGeometry = this::reportGeometry;
         private int scale;
 
         VideoView(Context context, int width, int height, int fps, int scale) {
@@ -1005,6 +1013,29 @@ public final class HestiaHelper {
                 }
             }
             setMeasuredDimension(w, h);
+        }
+
+        @Override
+        protected void onSizeChanged(int w, int h, int oldW, int oldH) {
+            super.onSizeChanged(w, h, oldW, oldH);
+            // Posted, because the position is final only after this layout.
+            removeCallbacks(reportGeometry);
+            post(reportGeometry);
+        }
+
+        /**
+         * Logs where the surface is, so a bar that is not the stream's own
+         * letterboxing shows up.
+         */
+        private void reportGeometry() {
+            if (!isAttachedToWindow()) {
+                return;
+            }
+            getLocationInWindow(windowLocation);
+            View window = getRootView();
+            Log.i("hestia", "direct video surface " + getWidth() + "x" + getHeight()
+                    + " at " + windowLocation[0] + "," + windowLocation[1]
+                    + " of a " + window.getWidth() + "x" + window.getHeight() + " window");
         }
 
         @Override
@@ -1062,17 +1093,22 @@ public final class HestiaHelper {
             if (imm == null) {
                 return;
             }
-            KeyboardView view = keyboardView(activity);
             if (visible) {
+                KeyboardView view = keyboardView(activity);
                 view.setFocusable(true);
                 view.setFocusableInTouchMode(true);
                 view.requestFocus();
                 imm.restartInput(view);
                 imm.showSoftInput(view, 0);
-            } else {
-                imm.hideSoftInputFromWindow(view.getWindowToken(), 0);
-                view.clearFocus();
-                view.setFocusable(false);
+            } else if (sKeyboardView != null && sKeyboardView.getContext() == activity
+                    && sKeyboardView.getWindowToken() != null) {
+                // Only tear down a keyboard that was actually built: creating the
+                // text-editor view just to hide it would park a text-input surface
+                // in the window, which the TV's remote service reacts to with its
+                // "use the keyboard on your mobile device" prompt.
+                imm.hideSoftInputFromWindow(sKeyboardView.getWindowToken(), 0);
+                sKeyboardView.clearFocus();
+                sKeyboardView.setFocusable(false);
             }
         });
     }

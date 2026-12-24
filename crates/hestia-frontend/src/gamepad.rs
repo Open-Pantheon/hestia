@@ -71,6 +71,11 @@ pub(crate) struct ShortcutState {
 }
 
 impl ShortcutState {
+    /// Keeps what is held now from the host, like a combination.
+    pub fn hold_back(&mut self) {
+        self.consumed |= self.previous;
+    }
+
     pub fn route(
         &mut self,
         state: &mut GamepadState,
@@ -497,6 +502,28 @@ mod tests {
             route(combo, true),
             (Some(GamepadAction::Shortcut(ShortcutAction::Stats)), 0)
         );
+    }
+
+    #[test]
+    fn buttons_held_back_reach_the_host_from_their_next_press() {
+        let mut pad = ShortcutState::default();
+        let mut route = |buttons, left_trigger, hold_back| {
+            if hold_back {
+                pad.hold_back();
+            }
+            let mut state = GamepadState {
+                buttons,
+                left_trigger,
+                ..Default::default()
+            };
+            assert_eq!(pad.route(&mut state, GamepadShortcuts::default(), true), None);
+            (state.buttons, state.left_trigger)
+        };
+        assert_eq!(route(buttons::B, 255, false), (buttons::B, 255));
+        assert_eq!(route(buttons::B, 255, true), (0, 0));
+        assert_eq!(route(buttons::B | buttons::X, 40, false), (buttons::X, 0));
+        assert_eq!(route(0, 0, false), (0, 0));
+        assert_eq!(route(buttons::B, 255, false), (buttons::B, 255));
     }
 
     #[test]

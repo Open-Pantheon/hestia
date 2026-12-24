@@ -66,3 +66,69 @@ coverage or launch/resume cohorts differ. The command exits with a
 comparison error in that case. To compare two separate single-build
 reports from the same route and host revision, run
 `python3 tools/https-baseline/compare.py before.json after.json`.
+
+## Compare native media on the same route
+
+Build the CLI with `--features webtransport-media` and pair it with a
+[WebTransport-enabled Hermes build](https://github.com/Open-Pantheon/Hermes/blob/main/docs/building.md#experimental-hestia-webtransport).
+Set `hestia_webtransport_port` on the host to a free UDP port, open that
+port in its firewall, and restart Hermes. The default of 0 leaves the
+listener off.
+
+The CLI uses the device settings in the data directory's `settings.json`
+and ignores per-host profiles. With Hestia closed, create the file with the
+object below, or set these four keys in the existing object. Requiring
+encryption is part of the release comparison in #33. Confirm that both
+samples report AES-GCM video protection.
+
+~~~json
+{
+  "codec": "h264",
+  "video_range": "sdr",
+  "audio": "stereo",
+  "media_encryption": "require"
+}
+~~~
+
+Use the same client, host, app, bitrate, and continuous motion on each
+path. The capture defaults to 1920×1080 at 60 fps. Set `--width`,
+`--height`, and `--fps` for a different test profile.
+
+~~~bash
+python3 tools/https-baseline/native_media.py HOST_ID APP_ID \
+  --hestia /path/to/hestia --data-dir /path/to/paired-profile \
+  --route lan --rtt-ms 2 --client-revision CLIENT_REV --host-revision HOST_REV \
+  --runs 3 --seconds 20 --bitrate 6000 > native-lan.json
+~~~
+
+Repeat over the internet with `--route wan` and that route's measured RTT.
+Hermes does not map the WebTransport port with UPnP, so forward it by hand
+and allow direct Internet connections for the paired device. `--route` only
+labels the results.
+
+The tool starts a fresh CLI process for each sample and alternates which
+transport runs first. Use a test app that is already running for resume
+samples. To collect fresh launches, begin with the app stopped and pass
+`--quit-after`. Add `--audio` to play audio on the client and include
+decoder and buffer counters.
+
+The report retains every attempt, including early exits and mixed routes.
+It calculates paired deltas only when the baseline and candidate use the
+same settings and launch mode and the candidate delivers video and audio
+over WebTransport. Use `--expect-fallback` for a blocked UDP run and block
+only the `hestia_webtransport_port` UDP port, since GameStream media also
+uses UDP. That comparison requires a WebTransport offer from the host and
+GameStream delivery in the candidate, and groups partial and full fallback
+by the observed video and audio routes. Pictures and packets GameStream
+plays before WebTransport takes over do not count as a fallback. The sample
+includes the first Opus submission from launch, the time GameStream Opus
+resumed, the gap from the last WebTransport Opus packet to that packet, and
+audio's lead over the
+GameStream video handoff when the CLI measures those timings. The command
+exits with status 1 when any pair fails its checks.
+
+These measurements cover CLI first-frame readiness, frame decode, and
+optional audio playback buffers. Physical presentation and input-to-display
+measurements require a separate playback run. The JSON contains selected
+counters and settings. The CLI keeps its 20 newest reports in the data
+directory, two for each pair.

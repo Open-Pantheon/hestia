@@ -38,3 +38,8 @@ serde_json.workspace = true
 directories.workspace = true
 sha2.workspace = true
 tokio = { version = "1", features = ["macros", "rt", "sync", "time"], optional = true }
+
+[dev-dependencies]
+hestia-crypto.workspace = true
+rustls.workspace = true
+tokio = { version = "1", features = ["macros", "net", "rt", "sync", "time"] }

@@ -21,8 +21,11 @@ pub struct MockHost {
     pub rtsp_addr: SocketAddr,
     pub announce: Arc<Mutex<Option<String>>>,
     pub control_messages: ControlLog,
+    /// The `Host` header of each RTSP request.
+    pub host_headers: Arc<Mutex<Vec<String>>>,
     /// Offered with protected media only.
     pub microphone: UdpSocket,
+    hang_up: Arc<AtomicBool>,
     stop: Arc<AtomicBool>,
 }
 
@@ -37,12 +40,19 @@ fn be16(b: &[u8], at: usize) -> u16 {
 }
 
 impl MockHost {
+    /// Closes the control connection without saying the stream is over.
+    pub fn hang_up(&self) {
+        self.hang_up.store(true, Ordering::Relaxed);
+    }
+
     /// Stops sending video after the given frames while audio and ENet continue.
     pub fn stall_video(key: [u8; 16], frames: Vec<Vec<u8>>, packet_size: usize) -> Self {
         Self::spawn(Ipv4Addr::LOCALHOST.into(), key, frames, packet_size, false, None, false)
     }
 
-    pub fn start_hdr(key: [u8; 16], hdr: [u8; 24]) -> Self {
+    /// Sends its HDR mode, `hdr` being whether it is on and its static
+    /// metadata, once the stream starts.
+    pub fn start_hdr(key: [u8; 16], hdr: (bool, [u8; 24])) -> Self {
         Self::spawn(
             Ipv4Addr::LOCALHOST.into(),
             key,
@@ -70,12 +80,14 @@ impl MockHost {
         frames: Vec<Vec<u8>>,
         packet_size: usize,
         terminate_after_video: bool,
-        hdr: Option<[u8; 24]>,
+        hdr: Option<(bool, [u8; 24])>,
         protected_media: bool,
     ) -> Self {
         let stop = Arc::new(AtomicBool::new(false));
+        let hang_up = Arc::new(AtomicBool::new(false));
         let announce = Arc::new(Mutex::new(None));
         let control_messages = Arc::new(Mutex::new(Vec::new()));
+        let host_headers = Arc::new(Mutex::new(Vec::new()));
 
         let video = UdpSocket::bind((addr, 0)).unwrap();
         let audio = UdpSocket::bind((addr, 0)).unwrap();
@@ -94,6 +106,7 @@ impl MockHost {
         // RTSP
         {
             let announce = announce.clone();
+            let host_headers = host_headers.clone();
             std::thread::spawn(move || {
                 for stream in rtsp.incoming() {
                     let Ok(mut s) = stream else { break };
@@ -119,6 +132,8 @@ impl MockHost {
                     }
                     let req = Message::parse(&buf).unwrap();
                     let (method, target) = req.request_line.clone().unwrap();
+                    let named = req.get("Host").unwrap_or_default().to_owned();
+                    host_headers.lock().unwrap().push(named);
                     let seq = req.get("CSeq").unwrap_or("0").to_owned();
                     let mut resp = Message {
                         status: 200,
@@ -177,6 +192,7 @@ impl MockHost {
         {
             let msgs = control_messages.clone();
             let stop = stop.clone();
+            let hang_up = hang_up.clone();
             std::thread::spawn(move || {
                 ctl.set_read_timeout(Some(Duration::from_millis(10))).unwrap();
                 let mut client: Option<SocketAddr> = None;
@@ -203,6 +219,14 @@ impl MockHost {
                     let _ = ctl.send_to(&datagram, peer);
                 };
                 while !stop.load(Ordering::Relaxed) {
+                    if let Some(c) = client
+                        && hang_up.swap(false, Ordering::Relaxed)
+                    {
+                        // DISCONNECT, without asking for an acknowledgement.
+                        let mut datagram = header(true);
+                        datagram.extend_from_slice(&[4, 0xff, 0, 1, 0, 0, 0, 0]);
+                        let _ = ctl.send_to(&datagram, c);
+                    }
                     if frames_done_rx.try_recv().is_ok()
                         && let Some(c) = client
                     {
@@ -254,9 +278,9 @@ impl MockHost {
                                 if let Some((ptype, payload)) = control::open(&key, &data, b'C') {
                                     if ptype == control::PT_START_B && !started {
                                         started = true;
-                                        if let Some(hdr) = hdr {
-                                            let mut payload = vec![1];
-                                            payload.extend_from_slice(&hdr);
+                                        if let Some((enabled, metadata)) = hdr {
+                                            let mut payload = vec![u8::from(enabled)];
+                                            payload.extend_from_slice(&metadata);
                                             send(&mut out_seq, control::PT_HDR_MODE, &payload, from);
                                         }
                                         let _ = start_tx.send(());
@@ -314,6 +338,9 @@ impl MockHost {
                 let mut seq = 0u16;
                 let mut nonce = 0u64;
                 for (i, frame) in frames.iter().enumerate() {
+                    if stop.load(Ordering::Relaxed) {
+                        return;
+                    }
                     let packets = crate::video::packetize(i as u32 + 1, frame, packet_size, 20, seq, i == 0);
                     seq = seq.wrapping_add(packets.len() as u16);
                     for (n, p) in packets.iter().enumerate() {
@@ -357,7 +384,9 @@ impl MockHost {
             rtsp_addr,
             announce,
             control_messages,
+            host_headers,
             microphone,
+            hang_up,
             stop,
         }
     }

@@ -23,6 +23,7 @@ use web_transport::quinn::{self as transport, http::StatusCode};
 use web_transport::{Client, Session};
 
 mod keyframe;
+mod receiver;
 
 pub use keyframe::KeyframeRequests;
 
@@ -379,6 +380,11 @@ pub(crate) async fn send_authorized_media(
         }
         _ = feedback => {
             native.close(1, b"media feedback ended");
+            Ok(())
+        }
+        // Otherwise expiring pictures keep requesting keyframes until the idle timeout.
+        _ = receiver::silent(connection) => {
+            native.close(1, b"media receiver stopped responding");
             Ok(())
         }
     }

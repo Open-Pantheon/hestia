@@ -7,6 +7,8 @@
 //! we remove the known data from the parity equations and solve only for the
 //! missing data shards.
 
+use std::cell::RefCell;
+
 /// Maximum data + parity shards per block.
 pub const MAX_SHARDS: usize = 255;
 
@@ -125,6 +127,23 @@ pub fn encode(shards: &mut [Vec<u8>], data_shards: usize, parity_shards: usize) 
     Ok(())
 }
 
+/// Scratch buffers for [`reconstruct`]'s multi-erasure path, reused across
+/// calls. A loss storm runs the recovery once per FEC block with erasures,
+/// and the old code allocated a shard-sized residual buffer per parity shard
+/// per call -- dozens of allocations per frame exactly when the receive
+/// thread is busiest. Thread-local: recovery runs on whichever thread
+/// assembles, and the buffers never outlive the call that borrows them.
+#[derive(Default)]
+struct Scratch {
+    matrix: Vec<u8>,
+    inverse: Vec<u8>,
+    residuals: Vec<Vec<u8>>,
+}
+
+thread_local! {
+    static SCRATCH: RefCell<Scratch> = RefCell::new(Scratch::default());
+}
+
 /// Recovers missing data shards in place. `shards[k]` is `Some` for every
 /// received shard (data `0..ds`, then parity `ds..ds+ps`); recovered data
 /// shards are filled in with `shard_len` bytes. Parity shards are not rebuilt.
@@ -157,7 +176,8 @@ pub fn reconstruct(
     // One erasure needs only one parity equation. Scale the residual in its
     // own buffer and keep it as the recovered shard.
     if let ([index], [(j, shard)]) = (missing.as_slice(), available.as_slice()) {
-        let mut recovered = parity_residual(data, parity_shards, *j, shard, shard_len);
+        let mut recovered = Vec::with_capacity(shard_len);
+        parity_residual_into(data, parity_shards, *j, shard, shard_len, &mut recovered);
         let scale = gf_inv(cauchy(parity_shards, *j, *index));
         if scale != 1 {
             recovered.iter_mut().for_each(|byte| *byte = gf_mul(*byte, scale));
@@ -168,66 +188,89 @@ pub fn reconstruct(
 
     // Each available parity shard gives an equation whose coefficients are
     // the Cauchy columns of the missing data. The matrix is k × k for k
-    // erasures, even when the block contains hundreds of data shards.
+    // erasures, even when the block contains hundreds of data shards. The
+    // equation buffers come from thread-local scratch: a loss storm calls
+    // this once per erasure block, and the shard-sized residuals used to be
+    // allocated fresh on every call.
     let n = missing.len();
-    let mut matrix = Vec::with_capacity(n * n);
-    for &(j, _) in &available {
-        matrix.extend(missing.iter().map(|&i| cauchy(parity_shards, j, i)));
-    }
-    let inverse = invert(&mut matrix, n)?;
-    let residuals: Vec<_> = available
-        .into_iter()
-        .map(|(j, shard)| parity_residual(data, parity_shards, j, shard, shard_len))
-        .collect();
+    SCRATCH.with(|cell| -> Result<(), FecError> {
+        // One deref, then direct field projections: two `&mut scratch.field`
+        // arguments in one call would otherwise re-borrow the RefMut twice.
+        let scratch = &mut *cell.borrow_mut();
 
-    for (&index, coefficients) in missing.iter().zip(inverse.chunks_exact(n)) {
-        let mut recovered = vec![0u8; shard_len];
-        for (residual, &coefficient) in residuals.iter().zip(coefficients) {
-            mul_add(&mut recovered, residual, coefficient);
+        scratch.matrix.clear();
+        for &(j, _) in &available {
+            scratch
+                .matrix
+                .extend(missing.iter().map(|&i| cauchy(parity_shards, j, i)));
         }
-        data[index] = Some(recovered);
-    }
+
+        scratch.inverse.clear();
+        scratch.inverse.resize(n * n, 0);
+        invert_into(&mut scratch.matrix, &mut scratch.inverse, n)?;
+
+        scratch.residuals.clear();
+        for &(j, shard) in &available {
+            scratch.residuals.push(Vec::new());
+            let idx = scratch.residuals.len() - 1;
+            parity_residual_into(data, parity_shards, j, shard, shard_len, &mut scratch.residuals[idx]);
+        }
+
+        for (&index, coefficients) in missing.iter().zip(scratch.inverse.chunks_exact(n)) {
+            let mut recovered = vec![0u8; shard_len];
+            for (residual, &coefficient) in scratch.residuals.iter().zip(coefficients) {
+                mul_add(&mut recovered, residual, coefficient);
+            }
+            data[index] = Some(recovered);
+        }
+        Ok(())
+    })?;
     Ok(())
 }
 
-/// Removes known data contributions from a received parity shard. Short
-/// shards have implicit zero padding, as in the wire format.
-fn parity_residual(
+/// Removes known data contributions from a received parity shard into `out`,
+/// which keeps its capacity for the next call. Short shards have implicit
+/// zero padding, as in the wire format.
+fn parity_residual_into(
     data: &[Option<Vec<u8>>],
     parity_shards: usize,
     j: usize,
     shard: &[u8],
     shard_len: usize,
-) -> Vec<u8> {
-    let mut residual = vec![0u8; shard_len];
+    out: &mut Vec<u8>,
+) {
+    out.clear();
+    out.resize(shard_len, 0);
     let parity_len = shard.len().min(shard_len);
-    residual[..parity_len].copy_from_slice(&shard[..parity_len]);
+    out[..parity_len].copy_from_slice(&shard[..parity_len]);
     for (i, src) in data.iter().enumerate() {
         if let Some(src) = src {
-            mul_add(&mut residual, src, cauchy(parity_shards, j, i));
+            mul_add(out, src, cauchy(parity_shards, j, i));
         }
     }
-    residual
 }
 
-/// Gauss–Jordan inversion over GF(256). Consumes `a` as scratch space.
-fn invert(a: &mut [u8], n: usize) -> Result<Vec<u8>, FecError> {
-    let mut inv = vec![0u8; n * n];
+/// Gauss–Jordan inversion over GF(256). Consumes `a` as scratch space and
+/// writes the inverse into `inverse`, which the caller sizes.
+fn invert_into(a: &mut [u8], inverse: &mut [u8], n: usize) -> Result<(), FecError> {
+    debug_assert_eq!(a.len(), n * n);
+    debug_assert_eq!(inverse.len(), n * n);
+    inverse.fill(0);
     for i in 0..n {
-        inv[i * n + i] = 1;
+        inverse[i * n + i] = 1;
     }
     for col in 0..n {
         let pivot = (col..n).find(|&r| a[r * n + col] != 0).ok_or(FecError::Singular)?;
         if pivot != col {
             for c in 0..n {
                 a.swap(pivot * n + c, col * n + c);
-                inv.swap(pivot * n + c, col * n + c);
+                inverse.swap(pivot * n + c, col * n + c);
             }
         }
         let scale = gf_inv(a[col * n + col]);
         for c in 0..n {
             a[col * n + c] = gf_mul(a[col * n + c], scale);
-            inv[col * n + c] = gf_mul(inv[col * n + c], scale);
+            inverse[col * n + c] = gf_mul(inverse[col * n + c], scale);
         }
         for r in 0..n {
             if r == col {
@@ -239,13 +282,13 @@ fn invert(a: &mut [u8], n: usize) -> Result<Vec<u8>, FecError> {
             }
             for c in 0..n {
                 let av = a[col * n + c];
-                let iv = inv[col * n + c];
+                let iv = inverse[col * n + c];
                 a[r * n + c] ^= gf_mul(factor, av);
-                inv[r * n + c] ^= gf_mul(factor, iv);
+                inverse[r * n + c] ^= gf_mul(factor, iv);
             }
         }
     }
-    Ok(inv)
+    Ok(())
 }
 
 #[cfg(test)]

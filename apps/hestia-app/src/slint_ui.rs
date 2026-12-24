@@ -161,6 +161,44 @@ pub(crate) fn pad_control(control: ui::PadControl) -> PadControl {
     }
 }
 
+/// The key a keyboard or TV remote has for a controller button in a menu,
+/// so that all of them share the focus order and activation.
+pub(crate) fn menu_key(button: u32) -> Option<slint::platform::Key> {
+    use hestia_core::stream::input::buttons;
+    use slint::platform::Key;
+
+    Some(match button {
+        buttons::UP => Key::UpArrow,
+        buttons::DOWN => Key::DownArrow,
+        buttons::LEFT => Key::LeftArrow,
+        buttons::RIGHT => Key::RightArrow,
+        buttons::A => Key::Return,
+        buttons::B => Key::Escape,
+        buttons::X => Key::Menu,
+        buttons::LB => Key::PageUp,
+        buttons::RB => Key::PageDown,
+        _ => return None,
+    })
+}
+
+pub(crate) fn tap_key(ui: &AppWindow, key: slint::platform::Key) {
+    use slint::platform::WindowEvent;
+
+    ui.window().dispatch_event(WindowEvent::KeyPressed { text: key.into() });
+    ui.window()
+        .dispatch_event(WindowEvent::KeyReleased { text: key.into() });
+}
+
+/// A controller's button in the stream's menu, if it is still open.
+pub(crate) fn press_stream_menu(ui: &AppWindow, button: u32) {
+    if ui.get_stream_menu_open()
+        && Screen::from_index(ui.get_screen()) == Screen::Stream
+        && let Some(key) = menu_key(button)
+    {
+        tap_key(ui, key);
+    }
+}
+
 /// The port's view of the window, on the UI thread.
 pub(crate) struct SlintView<'a>(pub(crate) &'a AppWindow);
 
@@ -450,6 +488,11 @@ impl View for SlintView<'_> {
     fn set_stream_status(&self, text: String) {
         self.0.set_stream_status(text.into());
     }
+    fn set_stream_cursor(&self, visible: bool, nx: f32, ny: f32) {
+        self.0.set_cursor_visible(visible);
+        self.0.set_cursor_nx(nx);
+        self.0.set_cursor_ny(ny);
+    }
     fn set_stream_direct_video(&self, on: bool) {
         self.0.set_stream_direct_video(on);
     }
@@ -474,6 +517,16 @@ impl View for SlintView<'_> {
     }
     fn set_stream_menu_open(&self, on: bool) {
         self.0.set_stream_menu_open(on);
+    }
+    fn press_stream_menu(&self, button: u32, repeat: bool) {
+        // Linux hears controllers whichever window is in front.
+        #[cfg(target_os = "linux")]
+        if !crate::desktop_input::menu_hears_pad(self.0, button, repeat) {
+            return;
+        }
+        #[cfg(not(target_os = "linux"))]
+        let _ = repeat;
+        press_stream_menu(self.0, button);
     }
     fn set_has_touch_input(&self, on: bool) {
         self.0.set_has_touch_input(on);
@@ -549,13 +602,22 @@ impl View for SlintView<'_> {
     fn set_physical_keyboard(&self, on: bool) {
         self.0.set_cfg_physical_keyboard(on);
     }
-    fn set_shortcut_labels(&self, labels: [String; 3]) {
-        let [disconnect, stats, capture] = labels;
+    fn set_stream_view_only(&self, on: bool) {
+        self.0.set_stream_view_only(on);
+    }
+    #[cfg(target_os = "linux")]
+    fn set_stream_guard(&self, awake: bool, system_keys: bool) {
+        crate::wl_inhibit::set(self.0.window(), awake, system_keys);
+    }
+
+    fn set_shortcut_labels(&self, labels: [String; 4]) {
+        let [disconnect, stats, capture, menu] = labels;
         self.0.set_cfg_shortcut_disconnect(disconnect.into());
         self.0.set_cfg_shortcut_stats(stats.into());
         self.0.set_cfg_shortcut_capture(capture.into());
+        self.0.set_cfg_shortcut_menu(menu.into());
     }
-    fn set_gamepad_shortcut_labels(&self, labels: [String; 4]) {
+    fn set_gamepad_shortcut_labels(&self, labels: [String; 5]) {
         self.0.set_cfg_gamepad_shortcuts(strings(labels.into()));
     }
     fn finish_gamepad_recording(&self, which: i32) -> bool {
@@ -578,6 +640,8 @@ impl View for SlintView<'_> {
         w.set_cfg_bitrate(form.bitrate_mbps);
         w.set_cfg_metered_bitrate(form.metered_bitrate_mbps);
         w.set_cfg_codec(form.codec);
+        w.set_cfg_pyrowave_index(form.pyrowave_index.unwrap_or(-1));
+        w.set_cfg_pyrowave_supported(form.pyrowave_supported);
         w.set_cfg_audio(form.audio);
         w.set_cfg_video_range(form.video_range);
         w.set_cfg_hdr_game_mapping(form.hdr_game_mapping);
@@ -599,12 +663,14 @@ impl View for SlintView<'_> {
         w.set_cfg_gpu_video(form.gpu_video);
         w.set_cfg_direct_video(form.direct_video);
         w.set_cfg_allow_tearing(form.allow_tearing);
+        w.set_cfg_system_keys(form.system_keys);
         w.set_cfg_controller_model(form.controller_model);
         w.set_cfg_device_motion(form.device_motion);
         w.set_cfg_frame_pacing(form.frame_pacing);
         w.set_cfg_show_video_through_loss(form.show_video_through_loss);
         w.set_cfg_strict_gpu_only(form.strict_gpu_only);
         w.set_cfg_vulkan_decode(form.vulkan_decode);
+        w.set_cfg_draw_host_cursor(form.draw_host_cursor);
         w.set_cfg_orientation(form.orientation);
     }
     fn settings_form(&self) -> SettingsForm {
@@ -622,6 +688,8 @@ impl View for SlintView<'_> {
             bitrate_mbps: w.get_cfg_bitrate(),
             metered_bitrate_mbps: w.get_cfg_metered_bitrate(),
             codec: w.get_cfg_codec(),
+            pyrowave_index: (w.get_cfg_pyrowave_index() >= 0).then(|| w.get_cfg_pyrowave_index()),
+            pyrowave_supported: w.get_cfg_pyrowave_supported(),
             audio: w.get_cfg_audio(),
             video_range: w.get_cfg_video_range(),
             hdr_game_mapping: w.get_cfg_hdr_game_mapping(),
@@ -643,12 +711,14 @@ impl View for SlintView<'_> {
             gpu_video: w.get_cfg_gpu_video(),
             direct_video: w.get_cfg_direct_video(),
             allow_tearing: w.get_cfg_allow_tearing(),
+            system_keys: w.get_cfg_system_keys(),
             controller_model: w.get_cfg_controller_model(),
             device_motion: w.get_cfg_device_motion(),
             frame_pacing: w.get_cfg_frame_pacing(),
             show_video_through_loss: w.get_cfg_show_video_through_loss(),
             strict_gpu_only: w.get_cfg_strict_gpu_only(),
             vulkan_decode: w.get_cfg_vulkan_decode(),
+            draw_host_cursor: w.get_cfg_draw_host_cursor(),
             orientation: w.get_cfg_orientation(),
         }
     }
@@ -798,7 +868,11 @@ pub(crate) fn wire(ui: &AppWindow, controller: &Arc<Controller>) {
         c.stream_view_size(w, h, scale)
     });
     let c = controller.clone();
+    ui.on_stream_view_geometry(move |x, y, w, h| c.stream_view_geometry(x, y, w, h));
+    let c = controller.clone();
     ui.on_stream_input_focus(move |on| c.stream_input_focus(on));
+    let c = controller.clone();
+    ui.on_stream_menu_changed(move |open| c.stream_menu_changed(open));
     let c = controller.clone();
     ui.on_stream_toggle_mouse_capture(move || c.toggle_mouse_capture());
     let c = controller.clone();

@@ -10,7 +10,9 @@ use std::time::{Duration, Instant};
 use log::{info, warn};
 
 use crate::audio::{AudioConfig, AudioCounters, AudioReceiver};
+use crate::bitrate;
 use crate::control::{ControlEvent, ControlStream, TERMINATION_GRACEFUL};
+use crate::enet::Delivery;
 use crate::input::{self, InputEvent};
 use crate::microphone::MicrophoneSender;
 use crate::rtsp::{self, HandshakeConfig, Negotiated};
@@ -60,6 +62,7 @@ impl StreamSession {
             height: config.height,
             fps: config.fps,
             bitrate_kbps: config.bitrate_kbps,
+            metered_cap_kbps: config.metered_cap_kbps,
             packet_size: config.packet_size,
             formats: config.video_formats.clone(),
             hdr10plus_codecs: config.hdr10plus_codecs.clone(),
@@ -70,10 +73,13 @@ impl StreamSession {
             audio_channel_mask: config.audio_channel_mask,
             microphone: config.microphone,
             streaming_remotely: config.streaming_remotely,
+            cursor_mode: config.cursor_mode,
         };
-        let negotiated = rtsp::handshake_with_decoder(&offer, |format, dolby| {
-            video_sink.prepare_format(format, config.width, config.height, config.fps, dolby)
-        })
+        let negotiated = rtsp::handshake_with_decoder(
+            &offer,
+            |format, dolby| video_sink.prepare_format(format, config.width, config.height, config.fps, dolby),
+            &|| listener.wanted(),
+        )
         .map_err(|e| StreamError::Rtsp(fail(StreamStage::Rtsp, e.to_string())))?;
 
         stage(StreamStage::Control);
@@ -94,8 +100,11 @@ impl StreamSession {
         }
         control
             .run_with_events(move |event| {
-                if let (Some(source), ControlEvent::HdrMode { metadata, .. }) = (&hdr_metadata, &event) {
-                    *source.lock().unwrap_or_else(|p| p.into_inner()) = *metadata;
+                if let (Some(source), ControlEvent::HdrMode { enabled, metadata }) = (&hdr_metadata, &event) {
+                    *source.lock().unwrap_or_else(|p| p.into_inner()) = crate::sink::HostHdr {
+                        enabled: Some(*enabled),
+                        metadata: *metadata,
+                    };
                 }
                 let _ = control_feedback.send(SessionFeedback::Control(event));
             })
@@ -184,13 +193,44 @@ impl StreamSession {
 
         stage(StreamStage::Input);
         // Wiggle the mouse to wake the host display, like Moonlight does.
+        // Deliberate one-shot events: send them reliable even though the
+        // encoder classifies moves as latest-wins, so the wake can't be lost.
         for (dx, dy) in [(1, 1), (-1, -1)] {
             for p in input::encode(&InputEvent::MouseMove { dx, dy }) {
-                let _ = control.send_input(&p);
+                let _ = control.send_input(&input::EncodedInput {
+                    delivery: Delivery::Reliable,
+                    ..p
+                });
             }
         }
 
         let stop = Arc::new(AtomicBool::new(false));
+        // Adaptive bitrate: the settings' zero means adaptive. The controller
+        // starts at the same band value the announce asked the host for, so
+        // the first recommendation continues from there instead of restarting.
+        // A metered cap pulls that start and the ceiling down together.
+        // A codec without a band (PyroWave) gets no controller: its session
+        // stays on the host's own default rate.
+        let adaptive_bitrate = if config.bitrate_kbps == 0 {
+            bitrate::BitrateController::new(
+                &negotiated.video_format,
+                config.width,
+                config.height,
+                config.fps,
+                config.metered_cap_kbps,
+            )
+        } else {
+            None
+        };
+        // The stats target in fixed mode: the configured rate. Adaptive
+        // sessions report the controller's current value instead; a band-less
+        // codec in adaptive mode reports nothing (the host's default, which
+        // the client never learns).
+        let launch_target_kbps = if config.bitrate_kbps > 0 {
+            Some(config.bitrate_kbps)
+        } else {
+            None
+        };
         let supervisor = {
             let control = control.clone();
             let stop = stop.clone();
@@ -200,13 +240,27 @@ impl StreamSession {
                 .name("hestia-session".into())
                 .spawn(move || {
                     let mut last_loss_sent = None;
+                    let mut last_lost_reported = 0u64;
+                    let mut last_recovered_reported = 0u64;
+                    // Frames seen at the last stats tick — the stall gate's
+                    // comparison point (see the adaptive-bitrate block).
+                    let mut last_frames_seen = counters.frames.load(Ordering::Relaxed);
+                    let mut bitrate_controller = adaptive_bitrate;
                     let mut last_stats = Instant::now();
+                    // Latest input-echo round trip (chain-audit P8), microseconds.
+                    // Updated from the control-event arm below, read on the stats tick.
+                    let mut input_rtt_us = 0u64;
                     while !stop.load(Ordering::Relaxed) {
                         let wait = STATS_INTERVAL.saturating_sub(last_stats.elapsed());
                         let event = events.recv_timeout(wait);
                         if stop.load(Ordering::Relaxed) {
                             return;
                         }
+                        let dropped = matches!(
+                            event,
+                            Ok(SessionFeedback::Video(VideoFeedback::VideoStalled)
+                                | SessionFeedback::Control(ControlEvent::ConnectionLost))
+                        );
                         let (reason, graceful) = match event {
                             // The video loop keeps one IDR request in flight.
                             Ok(SessionFeedback::Video(VideoFeedback::NeedIdr { loss_detected_at })) => {
@@ -266,6 +320,9 @@ impl StreamSession {
                             Ok(SessionFeedback::Control(ControlEvent::ConnectionLost)) => {
                                 (Some("lost the connection to the host".into()), false)
                             }
+                            Ok(SessionFeedback::Control(ControlEvent::SocketFailed(e))) => {
+                                (Some(format!("control socket failed: {e}")), false)
+                            }
                             Ok(SessionFeedback::Control(ControlEvent::Rumble { controller, low, high })) => {
                                 listener.on_event(StreamEvent::Rumble {
                                     gamepad: controller as u8,
@@ -286,21 +343,119 @@ impl StreamSession {
                                 listener.on_event(StreamEvent::HdrMode(enabled));
                                 (None, false)
                             }
+                            Ok(SessionFeedback::Control(ControlEvent::InputRtt { rtt_us })) => {
+                                input_rtt_us = rtt_us;
+                                (None, false)
+                            }
+                            Ok(SessionFeedback::Control(ControlEvent::CursorState {
+                                x,
+                                y,
+                                width,
+                                height,
+                                visible,
+                                position_valid,
+                            })) => {
+                                listener.on_event(StreamEvent::CursorState {
+                                    x,
+                                    y,
+                                    width,
+                                    height,
+                                    visible,
+                                    position_valid,
+                                });
+                                (None, false)
+                            }
                             Ok(SessionFeedback::Control(ControlEvent::TriggerRumble { .. }))
                             | Err(RecvTimeoutError::Timeout) => (None, false),
                             Ok(SessionFeedback::Stop) | Err(RecvTimeoutError::Disconnected) => return,
                         };
                         if let Some(reason) = reason {
-                            listener.on_event(StreamEvent::Terminated { reason, graceful });
+                            listener.on_event(StreamEvent::Terminated {
+                                reason,
+                                graceful,
+                                dropped,
+                            });
                             return;
                         }
                         if last_stats.elapsed() >= STATS_INTERVAL {
+                            let interval_ms = last_stats.elapsed().as_millis() as u32;
                             last_stats = Instant::now();
+                            // FEC status reports say nothing about frames that
+                            // never reached us at all, which is what a socket
+                            // overflow looks like. The host needs this to size
+                            // its parity; report what we counted lost, scaled
+                            // to packets by what a frame costs us on average.
+                            let frames = counters.frames.load(Ordering::Relaxed);
+                            let lost = counters.lost_frames.load(Ordering::Relaxed);
+                            let lost_delta = lost.wrapping_sub(last_lost_reported);
+                            last_lost_reported = lost;
+                            let packets = counters.packets.load(Ordering::Relaxed);
+                            let per_frame = if frames > 0 { packets / frames.max(1) } else { 0 };
+                            if lost_delta > 0 {
+                                let count = lost_delta.saturating_mul(per_frame.max(1)) as u32;
+                                if let Err(e) = control.report_loss_stats(
+                                    count,
+                                    interval_ms,
+                                    counters.last_good_frame.load(Ordering::Relaxed),
+                                ) {
+                                    warn!("could not report video loss: {e}");
+                                } else {
+                                    counters.loss_stats_sent.fetch_add(1, Ordering::Relaxed);
+                                }
+                            }
                             // The video loop times keyframe requests from it.
                             if let Some((rtt, variance)) = control.measured_round_trip() {
                                 round_trip.set(rtt, variance);
                             }
                             let (rtt, rtt_var) = control.round_trip();
+                            // Adaptive bitrate: steer from this tick's link
+                            // measurements. The controller owns the rate model;
+                            // a change goes to the host (which rebuilds the
+                            // encoder and resyncs with a keyframe) and into the
+                            // report as a flight-recorder entry.
+                            //
+                            // Stream-stall gate: a second in which no frames
+                            // advanced describes a pipeline that is not
+                            // producing — a network outage, a host pause, a
+                            // hidden app, an encoder-restart gap — rather than
+                            // the link. Hold the tick instead: stale or
+                            // artifact measurements must not drift the baseline
+                            // or steer the rate, and the deltas accumulate for
+                            // the next evaluated second.
+                            let frames_now = counters.frames.load(Ordering::Relaxed);
+                            let frames_advanced = frames_now != last_frames_seen;
+                            last_frames_seen = frames_now;
+                            if frames_advanced {
+                                if let Some(controller) = bitrate_controller.as_mut() {
+                                    let recovered = counters.recovered.load(Ordering::Relaxed);
+                                    let recovered_delta = recovered.wrapping_sub(last_recovered_reported);
+                                    last_recovered_reported = recovered;
+                                    let sample = bitrate::BitrateSample {
+                                        rtt_ms: rtt,
+                                        rtt_variance_ms: rtt_var,
+                                        lost_frames_delta: lost_delta,
+                                        recovered_packets_delta: recovered_delta,
+                                    };
+                                    if let Some(change) = controller.tick(&sample) {
+                                        info!(
+                                            "adaptive bitrate: {} -> {} kbps ({}, rtt {} ms)",
+                                            change.from_kbps,
+                                            change.to_kbps,
+                                            change.trigger.as_str(),
+                                            change.rtt_ms
+                                        );
+                                        if let Err(e) = control.report_bitrate(change.to_kbps) {
+                                            warn!("could not send the recommended bitrate: {e}");
+                                        }
+                                        listener.on_event(StreamEvent::BitrateAdaptation {
+                                            from_kbps: change.from_kbps,
+                                            to_kbps: change.to_kbps,
+                                            trigger: change.trigger.as_str(),
+                                            rtt_ms: change.rtt_ms,
+                                        });
+                                    }
+                                }
+                            }
                             listener.on_event(StreamEvent::Stats(StreamStats {
                                 frames: counters.frames.load(Ordering::Relaxed),
                                 packets: counters.packets.load(Ordering::Relaxed),
@@ -311,8 +466,13 @@ impl StreamSession {
                                 idr_requests: counters.recovery.requests(),
                                 rtt_ms: rtt,
                                 rtt_variance_ms: rtt_var,
+                                input_rtt_us,
                                 host_latency_us: counters.host_latency_us.load(Ordering::Relaxed),
                                 host_latency_frames: counters.host_latency_frames.load(Ordering::Relaxed),
+                                target_kbps: bitrate_controller
+                                    .as_ref()
+                                    .map(|controller| controller.current_kbps())
+                                    .or(launch_target_kbps),
                             }));
                         }
                     }
@@ -436,6 +596,7 @@ mod tests {
             height: 720,
             fps: 60,
             bitrate_kbps: 10_000,
+            metered_cap_kbps: 0,
             packet_size: 1392,
             video_formats: vec![VideoFormat {
                 codec: VideoCodec::H264,
@@ -453,11 +614,12 @@ mod tests {
             remote_input_key_id: 7,
             streaming_remotely: false,
             show_video_through_loss: false,
+            cursor_mode: false,
         }
     }
 
     #[test]
-    fn host_hdr_metadata_reaches_only_a_ten_bit_sink() {
+    fn host_hdr_mode_reaches_only_a_ten_bit_sink() {
         struct HdrSink(Arc<Mutex<Option<HdrMetadataSource>>>);
 
         impl VideoSink for HdrSink {
@@ -476,8 +638,8 @@ mod tests {
 
         let key = [0x31; 16];
         let metadata = crate::sink::HdrStaticMetadata([42; 24]);
-        for ten_bit in [true, false] {
-            let host = MockHost::start_hdr(key, metadata.0);
+        for (ten_bit, enabled) in [(true, true), (true, false), (false, true)] {
+            let host = MockHost::start_hdr(key, (enabled, metadata.0));
             let mut config = test_config(&host, key);
             if ten_bit {
                 config.server_codec_modes = 0x200; // HEVC Main 10.
@@ -499,15 +661,18 @@ mod tests {
                 .lock()
                 .unwrap()
                 .iter()
-                .any(|event| matches!(event, StreamEvent::HdrMode(true)))
+                .any(|event| matches!(event, StreamEvent::HdrMode(on) if *on == enabled))
             {
                 assert!(Instant::now() < deadline, "host HDR mode event missing");
                 std::thread::sleep(Duration::from_millis(10));
             }
             let source = sink_metadata.lock().unwrap().clone();
             assert_eq!(
-                source.and_then(|source| *source.lock().unwrap()),
-                ten_bit.then_some(metadata)
+                source.map(|source| *source.lock().unwrap()),
+                ten_bit.then_some(crate::sink::HostHdr {
+                    enabled: Some(enabled),
+                    metadata: enabled.then_some(metadata)
+                })
             );
         }
     }
@@ -565,8 +730,14 @@ mod tests {
         assert!(evs.contains(&StreamEvent::Connected), "{evs:?}");
         assert!(evs.contains(&StreamEvent::FirstFrame), "{evs:?}");
         assert!(
-            evs.iter()
-                .any(|e| matches!(e, StreamEvent::Terminated { graceful: true, .. })),
+            evs.iter().any(|e| matches!(
+                e,
+                StreamEvent::Terminated {
+                    graceful: true,
+                    dropped: false,
+                    ..
+                }
+            )),
             "{evs:?}"
         );
         let received = got.lock().unwrap();
@@ -673,6 +844,49 @@ mod tests {
         }
     }
 
+    /// Starts a session, does `end` to it and returns the reason it ended
+    /// with, and whether it counts as dropped.
+    fn ended_after(end: impl FnOnce(&MockHost, &StreamSession)) -> (String, bool) {
+        let key = [0x21; 16];
+        let host = MockHost::stall_video(key, vec![frame(0, 3000)], 1392);
+        let events = Arc::new(Events(Mutex::default()));
+        let session = StreamSession::start(
+            test_config(&host, key),
+            Box::new(Collect(Arc::default())),
+            Box::new(NoAudio),
+            events.clone(),
+        )
+        .expect("session starts");
+        end(&host, &session);
+        let deadline = Instant::now() + Duration::from_secs(5);
+        let ended = loop {
+            let ended = events.0.lock().unwrap().iter().find_map(|event| match event {
+                StreamEvent::Terminated { reason, dropped, .. } => Some((reason.clone(), *dropped)),
+                _ => None,
+            });
+            if let Some(ended) = ended {
+                break ended;
+            }
+            assert!(Instant::now() < deadline, "the session should have ended");
+            std::thread::sleep(Duration::from_millis(10));
+        };
+        session.stop();
+        ended
+    }
+
+    #[test]
+    fn a_lost_control_connection_drops_the_session() {
+        let ended = ended_after(|host, _| host.hang_up());
+        assert_eq!(ended, ("lost the connection to the host".to_owned(), true));
+    }
+
+    #[test]
+    fn a_control_socket_that_fails_here_is_not_a_drop() {
+        let (reason, dropped) = ended_after(|_, session| session.control.block_socket());
+        assert!(reason.starts_with("control socket failed: "), "{reason}");
+        assert!(!dropped);
+    }
+
     #[test]
     fn video_stall_ends_session_while_audio_and_control_continue() {
         struct CountAudio(Arc<AtomicUsize>);
@@ -716,8 +930,13 @@ mod tests {
                 .expect("session should report a stall");
             match event {
                 StreamEvent::FirstFrame => audio_at_first_frame = Some(audio_packets.load(Ordering::Relaxed)),
-                StreamEvent::Terminated { reason, graceful } => {
+                StreamEvent::Terminated {
+                    reason,
+                    graceful,
+                    dropped,
+                } => {
                     assert!(!graceful);
+                    assert!(dropped);
                     assert_eq!(reason, "video stopped arriving from the host");
                     break;
                 }

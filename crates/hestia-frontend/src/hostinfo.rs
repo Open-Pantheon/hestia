@@ -256,8 +256,8 @@ pub fn network_hint(error: &str) -> Option<&'static str> {
     let e = error.to_ascii_lowercase();
     if e.contains("timed out") {
         Some(
-            "No answer from the host. Check that this device is on the host's network, and that the \
-             host's firewall lets Hermes in (TCP 47984, 47989, 47990, 48010; UDP 47998-48000).",
+            "No answer from the host. Check that it is on and awake, that this device is on its network, \
+             and that its firewall lets Hermes in (TCP 47984, 47989, 47990, 48010; UDP 47998-48000).",
         )
     } else if e.contains("connection refused") {
         Some("The host is reachable but nothing answered on that port. Is Hermes running?")

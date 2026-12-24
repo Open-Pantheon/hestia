@@ -13,11 +13,13 @@ pub enum ShortcutAction {
     Disconnect,
     Stats,
     MouseCapture,
+    /// Opens the stream menu, which has the keyboard and mouse while open.
+    Menu,
 }
 
 impl ShortcutAction {
     /// Every action, in the order the settings page lists them.
-    pub const ALL: [Self; 3] = [Self::Disconnect, Self::Stats, Self::MouseCapture];
+    pub const ALL: [Self; 4] = [Self::Disconnect, Self::Stats, Self::MouseCapture, Self::Menu];
 
     /// By its place in [`ShortcutAction::ALL`].
     pub fn from_index(index: i32) -> Option<Self> {
@@ -25,8 +27,8 @@ impl ShortcutAction {
     }
 }
 
-/// Physical key code plus the required modifiers. Supports A-Z, 0-9, and
-/// F1-F24; the key represents its position, not the typed character.
+/// Key code plus the required modifiers. Supports A-Z, 0-9, and F1-F24; a
+/// letter or digit is the one printed on the key ([`Shortcuts::action_for`]).
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 pub struct ShortcutBinding {
     pub key: u16,
@@ -136,10 +138,11 @@ pub enum GamepadAction {
 }
 
 impl GamepadAction {
-    pub const ALL: [Self; 4] = [
+    pub const ALL: [Self; 5] = [
         Self::Shortcut(ShortcutAction::Disconnect),
         Self::Shortcut(ShortcutAction::Stats),
         Self::ControllerMouse,
+        Self::Shortcut(ShortcutAction::Menu),
         Self::Shortcut(ShortcutAction::MouseCapture),
     ];
 
@@ -157,6 +160,7 @@ pub struct GamepadShortcuts {
     stats: u32,
     mouse_capture: u32,
     controller_mouse: u32,
+    menu: u32,
 }
 
 impl GamepadShortcuts {
@@ -168,6 +172,7 @@ impl GamepadShortcuts {
             GamepadAction::Shortcut(ShortcutAction::Disconnect) => self.disconnect,
             GamepadAction::Shortcut(ShortcutAction::Stats) => self.stats,
             GamepadAction::Shortcut(ShortcutAction::MouseCapture) => self.mouse_capture,
+            GamepadAction::Shortcut(ShortcutAction::Menu) => self.menu,
             GamepadAction::ControllerMouse => self.controller_mouse,
         }
     }
@@ -224,6 +229,7 @@ impl GamepadShortcuts {
             GamepadAction::Shortcut(ShortcutAction::Disconnect) => self.disconnect = mask,
             GamepadAction::Shortcut(ShortcutAction::Stats) => self.stats = mask,
             GamepadAction::Shortcut(ShortcutAction::MouseCapture) => self.mouse_capture = mask,
+            GamepadAction::Shortcut(ShortcutAction::Menu) => self.menu = mask,
             GamepadAction::ControllerMouse => self.controller_mouse = mask,
         }
         Ok(())
@@ -236,6 +242,7 @@ pub struct Shortcuts {
     pub disconnect: ShortcutBinding,
     pub stats: ShortcutBinding,
     pub mouse_capture: ShortcutBinding,
+    pub menu: ShortcutBinding,
     pub gamepad: GamepadShortcuts,
 }
 
@@ -245,6 +252,7 @@ impl Default for Shortcuts {
             disconnect: ShortcutBinding::default_for(u16::from(b'Q')),
             stats: ShortcutBinding::default_for(u16::from(b'S')),
             mouse_capture: ShortcutBinding::default_for(u16::from(b'Z')),
+            menu: ShortcutBinding::default_for(u16::from(b'M')),
             gamepad: GamepadShortcuts::default(),
         }
     }
@@ -257,6 +265,7 @@ impl Shortcuts {
             ShortcutAction::Disconnect => self.disconnect,
             ShortcutAction::Stats => self.stats,
             ShortcutAction::MouseCapture => self.mouse_capture,
+            ShortcutAction::Menu => self.menu,
         }
     }
 
@@ -265,6 +274,7 @@ impl Shortcuts {
             ShortcutAction::Disconnect => &mut self.disconnect,
             ShortcutAction::Stats => &mut self.stats,
             ShortcutAction::MouseCapture => &mut self.mouse_capture,
+            ShortcutAction::Menu => &mut self.menu,
         }
     }
 
@@ -273,6 +283,17 @@ impl Shortcuts {
         ShortcutAction::ALL
             .into_iter()
             .find(|&action| self.get(action).matches(key, mods))
+    }
+
+    /// Like [`Shortcuts::action`], for a physical key. Shortcuts are shown and
+    /// typed as letters, so the letter or digit the layout has on the key
+    /// (`printed`) decides; its position on a US keyboard (`key`) only where
+    /// there is none: other scripts, function keys, or an unknown layout.
+    pub fn action_for(&self, key: u16, printed: Option<char>, mods: Modifiers) -> Option<ShortcutAction> {
+        let printed = printed
+            .filter(char::is_ascii_alphanumeric)
+            .map(|c| c.to_ascii_uppercase() as u16);
+        self.action(printed.unwrap_or(key), mods)
     }
 
     /// Sets `action`'s shortcut. A shortcut is never allowed to shadow a
@@ -321,6 +342,10 @@ mod tests {
             .assign(ControllerMouse, buttons::BACK | buttons::RS_CLICK)
             .unwrap();
         assert_eq!(keys.gamepad.label(ControllerMouse), "Back+R3");
+        keys.gamepad
+            .assign(Shortcut(Menu), buttons::BACK | buttons::PLAY)
+            .unwrap();
+        assert_eq!(keys.gamepad.action(buttons::BACK | buttons::PLAY), Some(Shortcut(Menu)));
         assert_eq!(keys.stats.label(), "F9");
         assert_eq!(
             serde_json::from_str::<Shortcuts>(&serde_json::to_string(&keys).unwrap()).unwrap(),
@@ -351,6 +376,31 @@ mod tests {
     }
 
     #[test]
+    fn shortcuts_go_by_the_printed_letter() {
+        let keys = Shortcuts::default();
+        let all = Modifiers {
+            ctrl: true,
+            alt: true,
+            shift: true,
+            meta: false,
+        };
+        let us = |c: char| c as u16;
+        // French: M is right of L (US ;), A and Q trade places.
+        let semicolon = 0xBA;
+        assert_eq!(keys.action_for(semicolon, Some('m'), all), Some(ShortcutAction::Menu));
+        assert_eq!(keys.action_for(us('M'), Some(','), all), Some(ShortcutAction::Menu));
+        assert_eq!(
+            keys.action_for(us('A'), Some('q'), all),
+            Some(ShortcutAction::Disconnect)
+        );
+        assert_eq!(keys.action_for(us('Q'), Some('a'), all), None);
+        // Cyrillic, or a layout nobody reported: by position.
+        assert_eq!(keys.action_for(us('M'), Some('ь'), all), Some(ShortcutAction::Menu));
+        assert_eq!(keys.action_for(us('M'), None, all), Some(ShortcutAction::Menu));
+        assert_eq!(keys.action_for(us('M'), Some('m'), Modifiers::default()), None);
+    }
+
+    #[test]
     fn labels_parse_back() {
         for action in ShortcutAction::ALL {
             let binding = Shortcuts::default().get(action);
@@ -362,7 +412,8 @@ mod tests {
     fn actions_by_index() {
         assert_eq!(ShortcutAction::from_index(0), Some(ShortcutAction::Disconnect));
         assert_eq!(ShortcutAction::from_index(2), Some(ShortcutAction::MouseCapture));
-        assert_eq!(ShortcutAction::from_index(3), None);
+        assert_eq!(ShortcutAction::from_index(3), Some(ShortcutAction::Menu));
+        assert_eq!(ShortcutAction::from_index(4), None);
         assert_eq!(ShortcutAction::from_index(-1), None);
     }
 

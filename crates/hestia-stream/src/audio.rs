@@ -8,11 +8,13 @@ use std::collections::VecDeque;
 use std::io;
 use std::net::{SocketAddr, UdpSocket};
 use std::sync::Arc;
+use std::sync::Mutex;
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
+use std::sync::mpsc::{self, TrySendError};
 use std::thread::JoinHandle;
 use std::time::{Duration, Instant};
 
-use hestia_crypto::stream::cbc_decrypt_pkcs7;
+use hestia_crypto::stream::cbc_decrypt_pkcs7_into;
 use log::{info, warn};
 
 use crate::sink::{AudioFormat, AudioSink};
@@ -34,8 +36,19 @@ const MAX_OUTAGE: u16 = 2000;
 /// The most packets concealed for one gap. A longer outage is left to the
 /// playback buffer, which plays silence and buffers more afterwards.
 const MAX_CONCEALED: usize = 16;
-/// How often waiting packets are checked while nothing arrives.
-const POLL: Duration = Duration::from_millis(5);
+/// How many packet buffers the receive loop keeps for reuse. A few is all the
+/// reorder window plus the released packets ever hold.
+const FREE_SLOTS: usize = 8;
+/// How many released packets the decode side may lag behind before the
+/// receive loop starts dropping. At one Opus packet per 5 ms, 40 packets are
+/// 200 ms of decoding headroom.
+const DECODE_QUEUE_PACKETS: usize = 40;
+/// How often waiting packets are checked while nothing arrives. This is only
+/// a safety net: an arrival wakes the socket by itself and releases what has
+/// become inorder, so at the old 5 ms the thread woke 200 times a second to
+/// find nothing, exactly the rate the host sends audio at. It stays under
+/// [`REORDER_WAIT`] so a gap is still given up on close to when it should be.
+const POLL: Duration = Duration::from_millis(20);
 /// A silence between packets long enough to log (packets come every 5 ms
 /// while the host sends audio).
 const QUIET_SPELL: Duration = Duration::from_millis(100);
@@ -74,11 +87,18 @@ pub struct AudioReceiver {
     pub counters: Arc<AudioCounters>,
 }
 
-/// Decrypts one Opus payload. The IV is `be32(rikeyid + seq)` followed by zeros.
+/// Decrypts one Opus payload into `out`. The IV is `be32(rikeyid + seq)`
+/// followed by zeros.
 pub fn decrypt_payload(key: &[u8; 16], key_id: u32, seq: u16, payload: &[u8]) -> Option<Vec<u8>> {
+    let mut out = Vec::with_capacity(payload.len());
+    decrypt_payload_into(key, key_id, seq, payload, &mut out)?;
+    Some(out)
+}
+
+pub fn decrypt_payload_into(key: &[u8; 16], key_id: u32, seq: u16, payload: &[u8], out: &mut Vec<u8>) -> Option<()> {
     let mut iv = [0u8; 16];
     iv[..4].copy_from_slice(&key_id.wrapping_add(seq as u32).to_be_bytes());
-    cbc_decrypt_pkcs7(key, &iv, payload)
+    cbc_decrypt_pkcs7_into(key, &iv, payload, out)
 }
 
 impl AudioReceiver {
@@ -89,6 +109,12 @@ impl AudioReceiver {
         socket.set_read_timeout(Some(POLL))?;
         let stop = Arc::new(AtomicBool::new(false));
         let counters = Arc::new(AudioCounters::default());
+        // Decoding happens off the socket thread: the rx loop releases
+        // packets into this queue and the decode thread submits them, so a
+        // decode that runs long -- or a thread preempted mid-decode -- no
+        // longer delays packet intake.
+        let (tx, rx) = mpsc::sync_channel(DECODE_QUEUE_PACKETS);
+        let free = Arc::new(Mutex::new(Vec::with_capacity(FREE_SLOTS)));
         let mut threads = Vec::new();
         {
             let socket = socket.try_clone()?;
@@ -110,15 +136,21 @@ impl AudioReceiver {
         {
             let stop = stop.clone();
             let counters = counters.clone();
+            let free = free.clone();
             threads.push(
                 std::thread::Builder::new()
                     .name("hestia-audio-rx".into())
                     .spawn(move || {
                         crate::thread_priority::raise_current("hestia-audio-rx", crate::thread_priority::Role::Audio);
-                        receive_loop(socket, cfg, sink, stop, counters)
+                        receive_loop(socket, cfg, tx, stop, counters, free)
                     })?,
             );
         }
+        threads.push(
+            std::thread::Builder::new()
+                .name("hestia-audio-decode".into())
+                .spawn(move || decode_loop(rx, sink, free))?,
+        );
         Ok(Self {
             stop,
             threads,
@@ -147,9 +179,10 @@ impl Drop for AudioReceiver {
 fn receive_loop(
     socket: UdpSocket,
     cfg: AudioConfig,
-    mut sink: Box<dyn AudioSink>,
+    tx: mpsc::SyncSender<Option<Vec<u8>>>,
     stop: Arc<AtomicBool>,
     counters: Arc<AudioCounters>,
+    free: Arc<Mutex<Vec<Vec<u8>>>>,
 ) {
     let mut buf = [0u8; 2048];
     let mut reorder = Reorder::default();
@@ -194,23 +227,64 @@ fn receive_loop(
                 let seq = u16::from_be_bytes([buf[2], buf[3]]);
                 let payload = &buf[RTP_HEADER_LEN..len];
                 // A packet that doesn't decrypt is played as a lost one.
-                let opus = match &cfg.decrypt {
-                    Some((key, key_id)) => decrypt_payload(key, *key_id, seq, payload).unwrap_or_default(),
-                    None => payload.to_vec(),
+                // Packets are copied into a pooled buffer instead of
+                // allocating per packet: an Opus packet every 5 ms is 200
+                // allocations a second that all last a few milliseconds.
+                let mut opus = {
+                    let mut free = free.lock().unwrap_or_else(|p| p.into_inner());
+                    free.pop().unwrap_or_default()
                 };
+                let ok = match &cfg.decrypt {
+                    Some((key, key_id)) => decrypt_payload_into(key, *key_id, seq, payload, &mut opus).is_some(),
+                    None => {
+                        opus.clear();
+                        opus.extend_from_slice(payload);
+                        true
+                    }
+                };
+                if !ok {
+                    opus.clear();
+                }
                 reorder.push(seq, opus, now, &mut released);
             }
             Some(_) => continue,
             None => reorder.release(now, &mut released),
         }
         for packet in released.drain(..) {
-            sink.submit(packet.as_deref().unwrap_or_default());
+            match tx.try_send(packet) {
+                Ok(()) => {}
+                // The decode side is DECODE_QUEUE_PACKETS behind; the newest
+                // packet is the one that goes. Everything queued is already
+                // stale by the time the decode side reaches it, and the
+                // playback buffer covers the gap -- dropping instead of
+                // blocking keeps a decode stall from growing latency without
+                // bound or stalling packet intake.
+                Err(TrySendError::Full(_)) => {}
+                // The decode side is gone (shutdown): the released packets drop.
+                Err(TrySendError::Disconnected(_)) => return,
+            }
         }
         let s = &reorder.stats;
         counters.lost.store(s.lost, Ordering::Relaxed);
         counters.late.store(s.late, Ordering::Relaxed);
         counters.reordered.store(s.reordered, Ordering::Relaxed);
         counters.duplicates.store(s.duplicates, Ordering::Relaxed);
+    }
+}
+
+/// Submits the released packets to the sink -- the Opus decode and the FIFO
+/// write -- off the socket thread. When the receive loop's sender drops
+/// (stop, socket error), the queue drains and this thread ends the sink.
+fn decode_loop(rx: mpsc::Receiver<Option<Vec<u8>>>, mut sink: Box<dyn AudioSink>, free: Arc<Mutex<Vec<Vec<u8>>>>) {
+    crate::thread_priority::raise_current("hestia-audio-decode", crate::thread_priority::Role::Audio);
+    while let Ok(packet) = rx.recv() {
+        sink.submit(packet.as_deref().unwrap_or_default());
+        if let Some(packet) = packet {
+            let mut free = free.lock().unwrap_or_else(|p| p.into_inner());
+            if free.len() < FREE_SLOTS {
+                free.push(packet);
+            }
+        }
     }
     sink.cleanup();
 }

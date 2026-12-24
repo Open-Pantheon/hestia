@@ -21,6 +21,9 @@ pub struct AudioStats {
     /// followed until it had refilled (in frames).
     pub underruns: AtomicU64,
     pub underrun_silence_frames: AtomicU64,
+    /// Silence the callbacks played after the last packet, while the output
+    /// was closing. Not a dropout: the stream had ended.
+    pub ending_silence_frames: AtomicU64,
     /// The buffer held too much (a burst after a stall) and skipped ahead.
     pub trims: AtomicU64,
     pub trimmed_frames: AtomicU64,
@@ -54,7 +57,7 @@ impl AudioStats {
     pub fn note_callback(&self, frames: u64) {
         let _ = self
             .min_callback_frames
-            .fetch_update(Ordering::Relaxed, Ordering::Relaxed, |min| {
+            .try_update(Ordering::Relaxed, Ordering::Relaxed, |min| {
                 (min == 0 || frames < min).then_some(frames)
             });
         self.max_callback_frames.fetch_max(frames, Ordering::Relaxed);
@@ -83,6 +86,10 @@ impl AudioStats {
                     get(&self.underruns),
                     ms(get(&self.underrun_silence_frames))
                 ),
+            ),
+            (
+                "silence after the last packet",
+                format!("{:.0} ms", ms(get(&self.ending_silence_frames))),
             ),
             (
                 "buffer skips after bursts",

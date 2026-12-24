@@ -1,9 +1,16 @@
 //! Paced Direct video releases at most one picture per display refresh.
-//! Pictures that are ready together take successive refreshes, oldest
-//! first, instead of all but the newest being dropped. A per-mode limit
-//! caps how far behind the next refresh a picture may be queued; beyond it
-//! the oldest pictures are dropped, and a queue that stays two or more
-//! refreshes behind drops one picture to catch up.
+//!
+//! Balanced pacing always drains: a slot that already has a picture
+//! advances to the next free refresh, so output is never held back in the
+//! codec, and a timeline that drifted a whole burst into the future
+//! re-anchors from now instead of being chased.
+//!
+//! Smoothest pacing keeps the queued design: pictures that are ready
+//! together take successive refreshes, oldest first, within a per-mode
+//! limit; beyond it the oldest pictures are dropped, and a queue that
+//! stays two or more refreshes behind drops one picture to catch up.
+
+use std::time::{Duration, Instant};
 
 #[derive(Clone, Copy)]
 pub(crate) struct DisplaySlot {
@@ -33,6 +40,8 @@ pub(crate) struct Batch {
 pub(crate) struct ReleaseSchedule {
     last: Option<DisplaySlot>,
     behind_since: Option<i64>,
+    reanchors: u64,
+    reanchor_logged: Option<Instant>,
 }
 
 impl ReleaseSchedule {
@@ -55,11 +64,40 @@ impl ReleaseSchedule {
         })
     }
 
-    /// The next refresh, unless a picture is already released for it.
-    #[cfg(test)]
-    pub(crate) fn next(&self, now: i64, vsync: i64, period: i64) -> Option<DisplaySlot> {
-        let slot = Self::upcoming(now, vsync, period);
-        (!self.taken(slot)).then_some(slot)
+    /// The next refresh a picture released now can make. A slot that
+    /// already has a picture advances to the next free refresh, so Balanced
+    /// output is drained instead of held in the codec; a timeline that
+    /// drifted further into the future than a burst could explain
+    /// re-anchors from now instead of being chased.
+    pub(crate) fn next(&mut self, now: i64, vsync: i64, period: i64) -> Option<DisplaySlot> {
+        if period <= 0 {
+            return None;
+        }
+        let earliest = now + period / 2;
+        let offset = earliest - vsync;
+        let mut refresh_ns = earliest + (period - offset.rem_euclid(period)).rem_euclid(period);
+        let mut timestamp_ns = refresh_ns - period / 2;
+        match self.last {
+            Some(last) if last.timestamp_ns <= now + period => {
+                while refresh_ns - last.refresh_ns < last.period_ns.min(period) / 2 || timestamp_ns <= last.timestamp_ns
+                {
+                    refresh_ns += period;
+                    timestamp_ns = refresh_ns - period / 2;
+                }
+            }
+            Some(last) => {
+                // A burst of releases advanced the timeline further than
+                // real time did. Chasing it would present every later
+                // picture a burst late, so restart from now instead.
+                self.reanchor(last.timestamp_ns - now);
+            }
+            None => {}
+        }
+        Some(DisplaySlot {
+            refresh_ns,
+            period_ns: period,
+            timestamp_ns,
+        })
     }
 
     /// The first free refresh, and how many refreshes after the next one it is.
@@ -126,6 +164,28 @@ impl ReleaseSchedule {
 
     pub(crate) fn released(&mut self, slot: DisplaySlot) {
         self.last = Some(slot);
+    }
+
+    /// Times the schedule restarted from now after drifting into the future.
+    #[cfg(test)]
+    pub(crate) fn reanchors(&self) -> u64 {
+        self.reanchors
+    }
+
+    fn reanchor(&mut self, drift_ns: i64) {
+        self.reanchors += 1;
+        let now = Instant::now();
+        let log_due = self
+            .reanchor_logged
+            .is_none_or(|at| now.duration_since(at) >= Duration::from_secs(1));
+        if log_due {
+            self.reanchor_logged = Some(now);
+            log::warn!(
+                "frame pacing: release timeline was {:.1} ms in the future; restarting from now (re-anchor #{})",
+                drift_ns as f64 / 1_000_000.0,
+                self.reanchors
+            );
+        }
     }
 }
 
@@ -317,30 +377,49 @@ mod tests {
     }
 
     #[test]
-    fn burst_leaves_the_next_slot_free_for_newest_output() {
+    fn a_burst_of_releases_stays_within_two_refreshes_of_now() {
         let mut schedule = ReleaseSchedule::default();
         let first = schedule.next(START, START, PERIOD).unwrap();
+        assert!(first.timestamp_ns > START);
         schedule.released(first);
         for tenth in 1..=4 {
-            assert!(schedule.next(START + tenth * PERIOD / 10, START, PERIOD).is_none());
+            let now = START + tenth * PERIOD / 10;
+            let next = schedule.next(now, START, PERIOD).unwrap();
+            assert!(next.timestamp_ns > now, "slot in the past");
+            assert!(
+                next.timestamp_ns - now <= 2 * PERIOD,
+                "slot {:#x} ns past now is more than two refreshes ahead",
+                next.timestamp_ns - now
+            );
+            schedule.released(next);
         }
-        assert!(schedule.next(START + 10_000, START + 10_000, PERIOD).is_none());
-        let next = schedule.next(START + PERIOD, START, PERIOD).unwrap();
-        assert_eq!(next.refresh_ns, first.refresh_ns + PERIOD);
+        // Once the burst is over, steady pacing resumes from now.
+        let now = START + 10 * PERIOD;
+        let next = schedule.next(now, now, PERIOD).unwrap();
+        assert_eq!(next.refresh_ns, now + PERIOD);
+        assert!((now + PERIOD / 2..now + PERIOD).contains(&next.timestamp_ns));
     }
 
     #[test]
-    fn a_spare_picture_takes_the_following_refresh() {
+    fn a_drifted_timeline_restarts_from_now() {
         let mut schedule = ReleaseSchedule::default();
-        let slot = schedule.next(START, START, PERIOD).unwrap();
-        let spare = slot.following();
-        assert_eq!(spare.refresh_ns, slot.refresh_ns + PERIOD);
-        assert_eq!(spare.timestamp_ns, slot.timestamp_ns + PERIOD);
-        schedule.released(spare);
-        // The spare's refresh is taken: output waits for the one after it.
-        assert!(schedule.next(START + PERIOD, START, PERIOD).is_none());
-        let next = schedule.next(START + 2 * PERIOD, START, PERIOD).unwrap();
-        assert_eq!(next.refresh_ns, spare.refresh_ns + PERIOD);
+        let drifted = DisplaySlot {
+            refresh_ns: START + 10 * PERIOD,
+            period_ns: PERIOD,
+            timestamp_ns: START + 10 * PERIOD - PERIOD / 2,
+        };
+        schedule.released(drifted);
+        let next = schedule.next(START, START, PERIOD).unwrap();
+        assert_eq!(next.refresh_ns, START + PERIOD);
+        assert!((START + PERIOD / 2..START + PERIOD).contains(&next.timestamp_ns));
+        assert_eq!(schedule.reanchors(), 1);
+    }
+
+    #[test]
+    fn non_positive_period_is_refused() {
+        let mut schedule = ReleaseSchedule::default();
+        assert!(schedule.next(START, START, 0).is_none());
+        assert!(schedule.next(START, START, -PERIOD).is_none());
     }
 
     #[test]

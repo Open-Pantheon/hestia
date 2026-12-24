@@ -22,7 +22,6 @@
 use std::collections::VecDeque;
 use std::ffi::{CStr, CString, c_int};
 use std::os::fd::{AsRawFd, FromRawFd, OwnedFd};
-use std::os::unix::fs::MetadataExt;
 use std::path::Path;
 use std::ptr;
 use std::sync::atomic::{AtomicU64, Ordering};
@@ -31,7 +30,7 @@ use std::time::Instant;
 
 use ash::vk::{self, Handle};
 use hestia_ffmpeg_sys as ff;
-use hestia_stream::sink::{HdrMetadataSource, HdrStaticMetadata};
+use hestia_stream::sink::{HdrMetadataSource, HostHdr};
 use log::{info, warn};
 
 use crate::decode::FrameTiming;
@@ -175,7 +174,7 @@ impl Device {
         // FFmpeg enumerates physical devices in the loader's order, so an
         // index chosen here names the same device there.
         let index = match render_node {
-            Some(node) => device_index(&entry, node)?,
+            Some(node) => crate::vk_gpu::for_window(&entry, node)?.map(|gpu| gpu.index),
             None => None,
         };
         let selector = index.map(|i| CString::new(i.to_string()).expect("digits"));
@@ -377,43 +376,6 @@ unsafe fn decodes_ten_bit(
         return Err(vk::Result::ERROR_VIDEO_PROFILE_FORMAT_NOT_SUPPORTED_KHR);
     }
     Ok(())
-}
-
-/// The index, in the loader's order, of the physical device whose DRM
-/// render node is `node`; `None` when no device says.
-fn device_index(entry: &ash::Entry, node: &Path) -> Result<Option<usize>, String> {
-    let rdev = std::fs::metadata(node)
-        .map_err(|e| format!("{}: {e}", node.display()))?
-        .rdev();
-    let (major, minor) = dev_major_minor(rdev);
-    let app = vk::ApplicationInfo::default().api_version(vk::API_VERSION_1_3);
-    let instance = unsafe { entry.create_instance(&vk::InstanceCreateInfo::default().application_info(&app), None) }
-        .map_err(|e| format!("Vulkan instance: {e}"))?;
-    let found = (|| {
-        let devices = unsafe { instance.enumerate_physical_devices() }.ok()?;
-        devices.iter().position(|&physical| {
-            let has_drm = unsafe { instance.enumerate_device_extension_properties(physical) }
-                .unwrap_or_default()
-                .iter()
-                .any(|e| e.extension_name_as_c_str() == Ok(ash::ext::physical_device_drm::NAME));
-            if !has_drm {
-                return false;
-            }
-            let mut drm = vk::PhysicalDeviceDrmPropertiesEXT::default();
-            let mut properties = vk::PhysicalDeviceProperties2::default().push_next(&mut drm);
-            unsafe { instance.get_physical_device_properties2(physical, &mut properties) };
-            drm.has_render == vk::TRUE && drm.render_major as u64 == major && drm.render_minor as u64 == minor
-        })
-    })();
-    unsafe { instance.destroy_instance(None) };
-    Ok(found)
-}
-
-/// glibc's `gnu_dev_major` / `gnu_dev_minor`.
-fn dev_major_minor(rdev: u64) -> (u64, u64) {
-    let major = ((rdev >> 8) & 0xfff) | ((rdev >> 32) & !0xfff);
-    let minor = (rdev & 0xff) | ((rdev >> 12) & !0xff);
-    (major, minor)
 }
 
 unsafe fn enabled(list: *const *const std::ffi::c_char, count: c_int) -> Vec<String> {
@@ -921,8 +883,11 @@ impl VulkanDecoder {
         }
     }
 
-    fn latest_hdr_metadata(&self) -> Option<HdrStaticMetadata> {
-        *self.hdr_metadata.as_ref()?.lock().unwrap_or_else(|p| p.into_inner())
+    fn host_hdr(&self) -> HostHdr {
+        self.hdr_metadata
+            .as_ref()
+            .map(|source| *source.lock().unwrap_or_else(|p| p.into_inner()))
+            .unwrap_or_default()
     }
 
     fn fail(&mut self, why: String) -> String {
@@ -989,10 +954,16 @@ impl VulkanDecoder {
         };
         let copier = self.copier.as_ref().ok_or("not configured")?;
         unsafe { copier.copy(frame, &slot) }.map_err(|e| self.fail(e))?;
-        let colorimetry = colorimetry_of(frame, self.colorimetry, ten_bit);
+        let host = self.host_hdr();
+        // FFmpeg gives each picture the transfer function of its own headers.
+        let sdr = ten_bit && !host.pq_for(frame.color_trc as u32);
+        // SDR in a 10-bit stream has the colours the bitstream signals, as
+        // 8-bit video does.
+        let colorimetry = colorimetry_of(frame, self.colorimetry, ten_bit && !sdr);
         let mut picture = slot.picture((width, height), colorimetry);
         if ten_bit {
-            picture.hdr_metadata = self.latest_hdr_metadata();
+            picture.sdr = sdr;
+            picture.hdr_metadata = host.metadata;
         }
         out.width = width;
         out.height = height;
@@ -1162,6 +1133,38 @@ mod tests {
         assert_ne!(Layout::p010(1920, 1080), Layout::nv12(1920, 1080));
     }
 
+    /// Without a GPU: FFmpeg has no software AV1 decoder, but reads the
+    /// headers before it asks for a hardware one.
+    #[test]
+    fn ffmpeg_reads_the_transfer_function_of_the_ten_bit_clips() {
+        for (codec, id) in [
+            (VideoCodec::Hevc, ff::AVCodecID::AV_CODEC_ID_HEVC),
+            (VideoCodec::Av1, ff::AVCodecID::AV_CODEC_ID_AV1),
+        ] {
+            let unit = crate::benchmark::ten_bit_reference_access_units(codec).unwrap()[0];
+            unsafe {
+                let decoder = ff::avcodec_find_decoder(id);
+                let mut context = ff::avcodec_alloc_context3(decoder);
+                (*context).thread_count = 1;
+                assert_eq!(ff::avcodec_open2(context, decoder, ptr::null_mut()), 0);
+                let mut packet = ff::av_packet_alloc();
+                assert_eq!(ff::av_new_packet(packet, unit.len() as c_int), 0);
+                ptr::copy_nonoverlapping(unit.as_ptr(), (*packet).data, unit.len());
+                ff::avcodec_send_packet(context, packet);
+                let mut frame = ff::av_frame_alloc();
+                if codec == VideoCodec::Hevc {
+                    ff::avcodec_send_packet(context, ptr::null());
+                    assert_eq!(ff::avcodec_receive_frame(context, frame), 0);
+                    assert_eq!((*frame).color_trc as u32, 16);
+                }
+                assert_eq!((*context).color_trc as u32, 16, "{codec:?}");
+                ff::av_frame_free(&mut frame);
+                ff::av_packet_free(&mut packet);
+                ff::avcodec_free_context(&mut context);
+            }
+        }
+    }
+
     #[test]
     fn ten_bit_formats_come_only_when_offered() {
         let codecs = [VideoCodec::Hevc, VideoCodec::Av1];
@@ -1180,12 +1183,5 @@ mod tests {
             Ok(device) => println!("{}: {:?}", device.name, device.codecs),
             Err(why) => println!("refused: {why}"),
         }
-    }
-
-    #[test]
-    fn render_node_numbers_split_like_glibc() {
-        // makedev(226, 128) for /dev/dri/renderD128.
-        let rdev = (226u64 << 8) | 128;
-        assert_eq!(dev_major_minor(rdev), (226, 128));
     }
 }

@@ -19,7 +19,7 @@ version_name=$4
 
 here=$(cd "$(dirname "$0")/.." && pwd)
 android="$here/apps/hestia-app/android"
-build_tools="$ANDROID_HOME/build-tools/34.0.0"
+build_tools="$ANDROID_HOME/build-tools/${ANDROID_BUILD_TOOLS_VERSION:-34.0.0}"
 android_jar="$ANDROID_HOME/platforms/android-34/android.jar"
 work=$(mktemp -d)
 trap 'rm -rf "$work"' EXIT

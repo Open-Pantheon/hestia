@@ -6,8 +6,6 @@
 //! kernel's force feedback (`FF_RUMBLE`).
 
 mod motion;
-mod navigation;
-pub use navigation::Navigation;
 pub(crate) mod tester;
 
 use std::fs::{File, OpenOptions};
@@ -24,6 +22,7 @@ use hestia_core::stream::input::{GamepadInfo, buttons, capabilities};
 use log::{debug, info};
 
 use self::motion::Motion;
+pub use crate::navigation::Navigation;
 use crate::padmap::{self, Layout, PadState, Range};
 use crate::platform;
 
@@ -79,7 +78,7 @@ struct Pad {
     sent: Option<(u32, (i16, i16), (i16, i16), (u8, u8))>,
     rumble: Option<i16>,
     can_rumble: bool,
-    menu: navigation::MenuInput,
+    menu: crate::navigation::MenuInput,
     grabbed: bool,
     grab_error: Option<io::ErrorKind>,
     motion: Option<Motion>,

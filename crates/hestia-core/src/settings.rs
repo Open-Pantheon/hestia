@@ -336,9 +336,19 @@ pub struct StreamSettings {
     pub width: u32,
     pub height: u32,
     pub fps: u32,
+    /// The requested video rate in kbps. Zero selects the adaptive bitrate:
+    /// the session starts at the negotiated format's band and steers it from
+    /// the link measurements (see hestia-stream::bitrate).
     pub bitrate_kbps: u32,
     /// Android's request ceiling on metered connections. Zero uses the normal bitrate.
     pub metered_bitrate_kbps: u32,
+    /// The cap the metered decision resolves to for THIS launch: the metered
+    /// ceiling when the runtime says the network is metered, zero otherwise.
+    /// Runtime state, not a setting — never persisted. The adaptive controller
+    /// clamps its start and ceiling to it (fixed mode bakes the cap into
+    /// `bitrate_kbps` instead).
+    #[serde(skip)]
+    pub metered_cap_kbps: u32,
     pub codec: CodecPreference,
     #[serde(alias = "hdr", deserialize_with = "deserialize_video_range")]
     pub video_range: VideoRange,
@@ -372,8 +382,9 @@ pub struct StreamSettings {
     /// Preset that produced resolution/fps/bitrate (Custom once edited).
     pub preset: crate::Preset,
     pub video_scale: VideoScale,
-    /// Keep the menu button on the stream (otherwise Back/Escape open the
-    /// menu). Off on phones, where the button only covers the picture.
+    /// Keep the menu button on the stream. Without it Back opens the menu on
+    /// Android, and a keyboard shortcut on the desktop. Off on phones, where
+    /// the button only covers the picture.
     pub show_menu_button: bool,
     /// Use the platform's hardware decoder when there is one.
     pub hardware_decoding: bool,
@@ -392,6 +403,9 @@ pub struct StreamSettings {
     /// where the compositor allows it (KWin's "Allow tearing in full
     /// screen"). Pictures can tear; each one shows up to a refresh sooner.
     pub allow_tearing: bool,
+    /// Desktop on Wayland: in full screen, the desktop's own key combinations
+    /// (Alt+Tab, Super) go to the host.
+    pub system_keys: bool,
     pub frame_pacing: FramePacing,
     /// Experimental: when a frame is lost, keep decoding the frames after
     /// it while the keyframe that repairs the picture is on its way. The
@@ -409,6 +423,12 @@ pub struct StreamSettings {
     /// VA-API. The way to keep pictures on NVIDIA GPUs, whose VA-API driver
     /// copies every one through CPU memory.
     pub vulkan_decode: bool,
+    /// Draw the host's cursor as a local overlay positioned from the cursor
+    /// state messages the host publishes, instead of the cursor burned into
+    /// the video. The overlay tracks the host pointer at control-channel
+    /// latency instead of video-pipeline latency. Hosts without cursor mode
+    /// never publish state, so the overlay simply stays hidden there.
+    pub draw_host_cursor: bool,
     /// Touch mode; unset in settings saved before it existed, which only
     /// had `touch_trackpad` (see [`StreamSettings::touch`]).
     pub touch_mode: Option<TouchMode>,
@@ -429,6 +449,12 @@ impl StreamSettings {
     pub fn prefers_vulkan_encoder(&self) -> bool {
         self.prefer_vulkan_video && self.codec != CodecPreference::PyroWave && self.video_range == VideoRange::Sdr
     }
+
+    /// Whether a launch tries Vulkan Video decoding: PyroWave has its own
+    /// decoder, and with hardware decoding off no hardware decoder is tried.
+    pub fn tries_vulkan_decode(&self) -> bool {
+        self.vulkan_decode && self.hardware_decoding && self.codec != CodecPreference::PyroWave
+    }
 }
 
 impl Default for StreamSettings {
@@ -439,6 +465,7 @@ impl Default for StreamSettings {
             fps: 60,
             bitrate_kbps: 20_000,
             metered_bitrate_kbps: 0,
+            metered_cap_kbps: 0,
             codec: CodecPreference::Auto,
             video_range: VideoRange::Sdr,
             hdr_game_mapping: true,
@@ -464,10 +491,12 @@ impl Default for StreamSettings {
             gpu_video: true,
             direct_video: true,
             allow_tearing: false,
+            system_keys: true,
             frame_pacing: FramePacing::default(),
             show_video_through_loss: false,
             strict_gpu_only: false,
             vulkan_decode: false,
+            draw_host_cursor: true,
             touch_mode: None,
             onscreen_controller: false,
             controller_model: None,
@@ -548,6 +577,11 @@ impl StreamSettings {
                 if self.vulkan_decode { "on" } else { "off" },
             );
         }
+        r.field(
+            "Settings",
+            "host cursor",
+            if self.draw_host_cursor { "on" } else { "off" },
+        );
         let on = if self.gpu_video { "on" } else { "off" };
         if cfg!(target_os = "android") {
             r.field("Settings", "zero-copy video", on);
@@ -561,6 +595,15 @@ impl StreamSettings {
                 "Settings",
                 "tearing",
                 if self.allow_tearing { "allowed" } else { "off" },
+            );
+            r.field(
+                "Settings",
+                "system keys in full screen",
+                if self.system_keys {
+                    "to the host"
+                } else {
+                    "to this desktop"
+                },
             );
         }
     }
@@ -618,6 +661,20 @@ mod tests {
     }
 
     #[test]
+    fn vulkan_decoding_is_not_tried_for_pyrowave_or_software_decoding() {
+        let mut settings = StreamSettings::default();
+        assert!(!settings.tries_vulkan_decode());
+        settings.vulkan_decode = true;
+        assert!(settings.tries_vulkan_decode());
+        settings.codec = CodecPreference::PyroWave;
+        assert!(!settings.tries_vulkan_decode());
+        settings.codec = CodecPreference::Hevc;
+        assert!(settings.tries_vulkan_decode());
+        settings.hardware_decoding = false;
+        assert!(!settings.tries_vulkan_decode());
+    }
+
+    #[test]
     fn defaults_roundtrip() {
         let s = StreamSettings::default();
         let json = serde_json::to_string(&s).unwrap();
@@ -667,6 +724,19 @@ mod tests {
         assert_eq!(settings.bitrate_for_network(false), 20_000);
         settings.bitrate_kbps = 1_000;
         assert_eq!(settings.bitrate_for_network(true), 1_000);
+    }
+
+    #[test]
+    fn the_adaptive_bitrate_marker_survives_the_metered_path() {
+        // Zero is the adaptive marker: the metered ceiling must not turn it
+        // into a fixed request, on metered networks or not.
+        let settings = StreamSettings {
+            bitrate_kbps: 0,
+            metered_bitrate_kbps: 2_500,
+            ..StreamSettings::default()
+        };
+        assert_eq!(settings.bitrate_for_network(true), 0);
+        assert_eq!(settings.bitrate_for_network(false), 0);
     }
 
     #[test]

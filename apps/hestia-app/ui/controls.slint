@@ -133,6 +133,9 @@ export component ChoiceRow inherits RowBase {
     in property <[string]> options;
     in-out property <int> index;
     in property <string> empty-value;
+    /// An option that must not be chosen: greyed out, and left/right steps
+    /// jump over it. -1 (the default) disables nothing.
+    in property <int> disabled-index: -1;
     private property <string> value: root.index >= 0 && root.index < root.options.length ? root.options[root.index] : root.empty-value;
     // The user stepped to another value with left / right.
     callback picked(int);
@@ -147,13 +150,20 @@ export component ChoiceRow inherits RowBase {
     }
     key(k) => {
         if (k == Key.LeftArrow && root.index > 0) {
-            root.index -= 1;
-            root.picked(root.index);
+            // Step over the disabled entry, if the neighbour is it.
+            let next = root.index - 1 == root.disabled-index ? root.index - 2 : root.index - 1;
+            if (next >= 0) {
+                root.index = next;
+                root.picked(next);
+            }
             return true;
         }
         if (k == Key.RightArrow && root.index < root.options.length - 1) {
-            root.index += 1;
-            root.picked(root.index);
+            let next = root.index + 1 == root.disabled-index ? root.index + 2 : root.index + 1;
+            if (next < root.options.length) {
+                root.index = next;
+                root.picked(next);
+            }
             return true;
         }
         return k == Key.LeftArrow || k == Key.RightArrow;
@@ -184,7 +194,7 @@ export component ChoiceRow inherits RowBase {
                 min-width: min(root.value-min-width, self.max-width);
                 max-width: root.width * 0.42;
                 text: root.value;
-                color: Theme.text;
+                color: root.index == root.disabled-index ? Theme.muted : Theme.text;
                 font-size: Theme.body-size;
                 font-weight: 600;
                 vertical-alignment: center;
@@ -209,11 +219,22 @@ export component BitrateRow inherits RowBase {
     in property <float> minimum;
     in property <float> maximum;
     in property <float> key-step: 1;
+    /// What a zero value means here: "Off" for the metered ceiling, "Auto"
+    /// for the main bitrate (the adaptive marker).
+    in property <string> zero-label: "Off";
+    /// Optional captions under the track's ends: the low end ("Auto") and the
+    /// high end (the maximum rate). Empty means no caption on that end.
+    in property <string> low-label: "";
+    in property <string> high-label: "";
+    /// Whether the low end accepts the zero marker — the main row's Auto,
+    /// the metered row's Off. PyroWave has no adaptive band, so its selection
+    /// sets this false and the low end stays a plain minimum.
+    in property <bool> auto-enabled: true;
     in-out property <float> value;
     callback moved(float);
 
     private property <int> displayed-kbps: Math.round(root.value * 1000);
-    private property <string> value-text: root.value == 0 ? "Off"
+    private property <string> value-text: root.value == 0 ? root.zero-label
         : (root.displayed-kbps / 1000) + " Mbps" + (root.displayed-kbps >= 500000
             ? " (" + (root.displayed-kbps / 1000000) + " Gbps)" : "");
     private property <float> range: root.maximum / root.minimum;
@@ -230,8 +251,23 @@ export component BitrateRow inherits RowBase {
         }
     }
     function apply-at(x: length, w: length) {
-        let position = Math.max(0, Math.min(1, (x - 12px) / (w - 24px)));
+        let travel = w - 24px;
+        let position = Math.max(0, Math.min(1, (x - 12px) / travel));
+        // The captioned low end is a real target: a touch or drag inside the
+        // left-edge zone selects the zero marker (Auto), so the label under
+        // that end is an affordance and not just a mode indicator. The zone
+        // is at least a knob wide and scales with the track.
+        if (root.low-label != "" && root.auto-enabled && (x - 12px) <= Math.max(24px, travel * 0.04)) {
+            root.apply-auto();
+            return;
+        }
         root.apply-value(root.minimum * Math.pow(root.range, position));
+    }
+    function apply-auto() {
+        if (root.value != 0) {
+            root.value = 0;
+            root.moved(0);
+        }
     }
 
     accessible-role: slider;
@@ -240,13 +276,22 @@ export component BitrateRow inherits RowBase {
     height: body.preferred-height;
     key(k) => {
         if (k == Key.LeftArrow) {
-            if (root.value > 0) {
+            if (root.value == 0) {
+                return true; // already at the captioned low end
+            }
+            if (root.low-label != "" && root.auto-enabled && root.value <= root.minimum) {
+                root.apply-auto(); // one step past the minimum: the zero marker
+            } else {
                 root.apply-value(root.value - root.key-step);
             }
             return true;
         }
         if (k == Key.RightArrow) {
-            root.apply-value(root.value + root.key-step);
+            if (root.value == 0) {
+                root.apply-value(root.minimum); // step back onto the track
+            } else {
+                root.apply-value(root.value + root.key-step);
+            }
             return true;
         }
         return false;
@@ -320,6 +365,28 @@ export component BitrateRow inherits RowBase {
                 }
             }
         }
+        if root.low-label != "" || root.high-label != "": HorizontalLayout {
+            spacing: 8px;
+            Text {
+                text: root.low-label;
+                // Lights up while the zero marker is the active state, so the
+                // caption doubles as a "you are here" indicator.
+                color: root.value == 0 ? Theme.accent : Theme.muted;
+                font-size: Theme.caption-size;
+                horizontal-alignment: left;
+                vertical-alignment: center;
+            }
+            Rectangle {
+                horizontal-stretch: 1;
+            }
+            Text {
+                text: root.high-label;
+                color: Theme.muted;
+                font-size: Theme.caption-size;
+                horizontal-alignment: right;
+                vertical-alignment: center;
+            }
+        }
     }
 }
 
@@ -329,6 +396,10 @@ export component BitrateEditor inherits Modal {
     in property <float> minimum;
     in property <float> maximum;
     in property <bool> can-disable;
+    /// Offers the "Adaptive (auto)" button, which applies 0 — the adaptive
+    /// bitrate marker (the main bitrate row only; the metered ceiling uses
+    /// can-disable instead, and the two never appear together).
+    in property <bool> can-auto;
     callback applied(float);
 
     private property <string> draft: root.current-value > 0 ? root.current-value + "" : "";
@@ -391,6 +462,17 @@ export component BitrateEditor inherits Modal {
             HorizontalLayout {
                 alignment: end;
                 spacing: 8px;
+                if root.can-auto: ActionButton {
+                    text: "Adaptive (auto)";
+                    want-focus: root.nav == 2;
+                    entered => { root.nav = 2; }
+                    nav(k) => {
+                        if (k == Key.UpArrow) { root.nav = 0; return true; }
+                        if (k == Key.RightArrow) { root.nav = 1; return true; }
+                        return false;
+                    }
+                    clicked => { root.applied(0); }
+                }
                 if root.can-disable: ActionButton {
                     text: "Use regular bitrate";
                     want-focus: root.nav == 2;
@@ -409,7 +491,7 @@ export component BitrateEditor inherits Modal {
                     entered => { root.nav = 1; }
                     nav(k) => {
                         if (k == Key.UpArrow) { root.nav = 0; return true; }
-                        if (k == Key.LeftArrow && root.can-disable) { root.nav = 2; return true; }
+                        if (k == Key.LeftArrow && (root.can-disable || root.can-auto)) { root.nav = 2; return true; }
                         return false;
                     }
                     clicked => { root.submit(); }
@@ -665,12 +747,15 @@ export component ProfileRow inherits RowBase {
 component OptionItem inherits Focusable {
     in property <string> text;
     in property <bool> selected;
+    /// Unselectable: muted text, no hover feedback, clicks ignored.
+    in property <bool> disabled;
 
     accessible-role: button;
     accessible-label: root.text;
     height: Theme.control-height + 4px;
     border-radius: Theme.radius-sm;
-    background: root.pressed ? Theme.border : (root.focused || root.hovered ? Theme.card-hover : Theme.card.transparentize(1));
+    background: root.disabled ? transparent
+        : root.pressed ? Theme.border : (root.focused || root.hovered ? Theme.card-hover : Theme.card.transparentize(1));
     border-width: root.focused ? 2px : 0px;
     border-color: Theme.accent;
     drop-shadow-blur: 14px;
@@ -683,7 +768,7 @@ component OptionItem inherits Focusable {
         Text {
             horizontal-stretch: 1;
             text: root.text;
-            color: root.selected ? Theme.accent : Theme.text;
+            color: root.disabled ? Theme.muted : root.selected ? Theme.accent : Theme.text;
             font-size: Theme.body-size + 1px;
             font-weight: root.selected ? 700 : 500;
             vertical-alignment: center;
@@ -707,6 +792,9 @@ export component OptionSheet inherits Rectangle {
     in property <string> description;
     in property <[string]> options;
     in property <int> current;
+    /// An option that must not be chosen: muted, jumped over by the arrow
+    /// keys, and inert to taps and Return. -1 (the default) disables nothing.
+    in property <int> disabled-index: -1;
     callback picked(int);
     callback dismissed();
 
@@ -744,15 +832,23 @@ export component OptionSheet inherits Rectangle {
                 for option[i] in root.options: OptionItem {
                     text: option;
                     back-action: i == root.cancel-index;
+                    disabled: i == root.disabled-index;
                     selected: i == root.current;
                     want-focus: i == root.hi;
                     nav(k) => {
                         if (k == Key.UpArrow && i > 0) {
-                            root.hi = i - 1;
+                            // Step over the disabled entry, if the neighbour is it.
+                            let prev = i - 1 == root.disabled-index ? i - 2 : i - 1;
+                            if (prev >= 0) {
+                                root.hi = prev;
+                            }
                             return true;
                         }
                         if (k == Key.DownArrow && i < root.options.length - 1) {
-                            root.hi = i + 1;
+                            let next = i + 1 == root.disabled-index ? i + 2 : i + 1;
+                            if (next < root.options.length) {
+                                root.hi = next;
+                            }
                             return true;
                         }
                         if (k == Key.Back || k == Key.Escape) {
@@ -765,7 +861,9 @@ export component OptionSheet inherits Rectangle {
                         root.hi = i;
                     }
                     clicked => {
-                        root.picked(i);
+                        if (i != root.disabled-index) {
+                            root.picked(i);
+                        }
                     }
                 }
             }

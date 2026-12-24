@@ -20,6 +20,7 @@
 //! [`VideoSink`] / [`AudioSink`] traits.
 
 pub mod audio;
+pub mod bitrate;
 pub mod control;
 pub mod dolby_vision;
 pub mod enet;
@@ -28,8 +29,11 @@ pub mod input;
 pub mod media_probe;
 pub mod media_route;
 pub mod microphone;
-#[cfg(test)]
-mod mock_host;
+/// A fake host, for tests here and in crates built on this one.
+#[cfg(any(test, feature = "mock-host"))]
+#[doc(hidden)]
+pub mod mock_host;
+pub mod pool;
 pub mod qos;
 pub mod rtsp;
 pub mod sdp;
@@ -45,7 +49,8 @@ pub use microphone::MicrophoneSender;
 pub use rtsp::SessionUrl;
 pub use session::StreamSession;
 pub use sink::{
-    AudioFormat, AudioSink, EncodedFrame, KeyframeRequester, SubmitResult, VideoCodec, VideoFormat, VideoSink,
+    AudioFormat, AudioSink, EncodedFrame, KeyframeCause, KeyframeRequester, SubmitResult, VideoCodec, VideoFormat,
+    VideoSink,
 };
 
 /// Client preference for optional GameStream media encryption.
@@ -83,6 +88,11 @@ pub struct StreamConfig {
     pub height: u32,
     pub fps: u32,
     pub bitrate_kbps: u32,
+    /// The metered-network cap for an adaptive session, in kbps; zero means
+    /// no cap. The announce start and the controller's ceiling clamp to it
+    /// (the format floor always wins). Set from the runtime metered decision;
+    /// fixed mode bakes its cap into `bitrate_kbps` instead.
+    pub metered_cap_kbps: u32,
     /// Max UDP payload for video packets (rounded down to a multiple of 16).
     pub packet_size: u32,
     /// Formats the decoder handles, best first.
@@ -103,6 +113,10 @@ pub struct StreamConfig {
     /// Experimental: keep decoding delta frames after a lost frame while
     /// the keyframe is on its way (artifacts) instead of freezing.
     pub show_video_through_loss: bool,
+    /// Ask the host to publish cursor state so the app can draw the host
+    /// cursor locally (cursor mode). Hosts that do not know the capability
+    /// ignore it and keep burning the cursor into video.
+    pub cursor_mode: bool,
 }
 
 impl StreamConfig {
@@ -131,9 +145,17 @@ pub struct StreamStats {
     pub idr_requests: u64,
     pub rtt_ms: u32,
     pub rtt_variance_ms: u32,
+    /// Most recent client-measured input-direction round trip, in microseconds,
+    /// from the input-echo packet (chain-audit P8). 0 until the first reply lands.
+    pub input_rtt_us: u64,
     /// Running totals of host-reported frame processing latency.
     pub host_latency_us: u64,
     pub host_latency_frames: u64,
+    /// The rate this second's target is: the adaptive controller's current
+    /// value, or the configured rate in fixed mode. None when the session
+    /// asked the host for its own default (a band-less codec in adaptive
+    /// mode), which the client never learns.
+    pub target_kbps: Option<u32>,
 }
 
 #[derive(Debug, Clone, PartialEq)]
@@ -156,17 +178,48 @@ pub enum StreamEvent {
         hz: u16,
     },
     HdrMode(bool),
+    /// The host published its cursor's position and visibility (cursor mode).
+    /// `x`, `y` are pixels of the captured output; `width`, `height` are that
+    /// output's dimensions, so listeners can normalize the position against
+    /// the frame they show.
+    CursorState {
+        x: i32,
+        y: i32,
+        width: u32,
+        height: u32,
+        visible: bool,
+        position_valid: bool,
+    },
     /// A received HEVC picture contains registered HDR10+ dynamic metadata.
     Hdr10PlusMetadata,
     DolbyVisionMetadata,
+    /// The adaptive bitrate controller moved the requested rate. `trigger` is
+    /// the controller's reason (see [`bitrate::AdaptationTrigger`]); `rtt_ms`
+    /// is the control round trip that justified it. The report collects these
+    /// as a flight recorder for the session.
+    BitrateAdaptation {
+        from_kbps: u32,
+        to_kbps: u32,
+        trigger: &'static str,
+        rtt_ms: u32,
+    },
     Terminated {
         reason: String,
         graceful: bool,
+        /// Nobody ended it: the video went silent or the control connection
+        /// was lost. The app may still run on the host.
+        dropped: bool,
     },
 }
 
 pub trait SessionListener: Send + Sync {
     fn on_event(&self, event: StreamEvent);
+
+    /// Whether the stream being started is still wanted. Asked before each
+    /// step of the handshake, which takes seconds on a slow network.
+    fn wanted(&self) -> bool {
+        true
+    }
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]

@@ -1,4 +1,5 @@
-//! Linux menu input. Never filter or repeat the state sent to a stream.
+//! Controller input in the menus: the app's on Linux, the stream's
+//! everywhere. Never filter or repeat the state sent to a stream.
 use std::time::{Duration, Instant};
 
 use hestia_core::stream::input::buttons::*;
@@ -17,12 +18,12 @@ pub enum Navigation {
     Repeat(u32),
     ExitTester,
     /// Direct mode has nothing to read but Steam Input. Sent at every scan
-    /// until the UI can show the offer ([`super::show_steam_offer`]).
+    /// until the UI can show the offer (`desktop_pads::show_steam_offer`).
     OfferSteam,
 }
 
 #[derive(Default)]
-pub(super) struct MenuInput {
+pub(crate) struct MenuInput {
     direction: u32,
     last_action: Option<(u32, Instant)>,
     repeat: Option<Instant>,
@@ -30,6 +31,19 @@ pub(super) struct MenuInput {
 }
 
 impl MenuInput {
+    /// For a menu that opens under a controller in use: a direction held
+    /// since before is not a step.
+    pub(crate) fn already_held(buttons: u32, stick: (i16, i16)) -> Self {
+        let mut input = Self::default();
+        input.direction = input.direction(buttons, stick);
+        input
+    }
+
+    /// Whether [`MenuInput::tick`] has something to wait for.
+    pub(crate) fn waiting(&self) -> bool {
+        self.exit.is_some() || self.repeat.is_some()
+    }
+
     // Give the D-pad priority. A stick must cross the outer threshold
     // to start, then fall below the inner one to release. Keep the axis
     // through small diagonal changes instead of zigzagging down a list.
@@ -63,7 +77,7 @@ impl MenuInput {
         }
     }
 
-    pub(super) fn update(
+    pub(crate) fn update(
         &mut self,
         buttons: u32,
         pressed: u32,
@@ -99,7 +113,7 @@ impl MenuInput {
         None
     }
 
-    pub(super) fn tick(&mut self, now: Instant) -> Option<Navigation> {
+    pub(crate) fn tick(&mut self, now: Instant) -> Option<Navigation> {
         if self.exit.is_some_and(|at| now >= at) {
             self.exit = None;
             self.repeat = None;

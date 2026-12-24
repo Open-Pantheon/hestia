@@ -19,10 +19,11 @@ pub mod url;
 pub mod xml;
 
 pub use apps::AppInfo;
-pub use client::{DEFAULT_HTTP_PORT, DEFAULT_HTTPS_PORT, NvHttpClient};
+pub use client::{DEFAULT_HTTP_PORT, DEFAULT_HTTPS_PORT, LAUNCH_TIMEOUT, NvHttpClient};
 pub use launch::{AudioConfig, LaunchRequest, LaunchResponse};
 pub use pairing::{PairingOutcome, PairingPin};
 pub use serverinfo::{DisplayMode, ServerInfo};
+pub use tls::TlsSessions;
 
 use std::io;
 
@@ -59,6 +60,13 @@ impl NvHttpError {
             self,
             Self::CertificateMismatch | Self::TlsHandshake(_) | Self::Host { code: 401, .. } | Self::HttpStatus(401)
         )
+    }
+
+    /// True when the host turned a launch down because it still waits for the
+    /// stream of an earlier one: another device's, or one cancelled here. It
+    /// gives that one up by itself, after 10 s unless configured otherwise.
+    pub fn is_launch_pending(&self) -> bool {
+        matches!(self, Self::Host { code: 503, message } if message.contains("RTSP handshake"))
     }
 }
 

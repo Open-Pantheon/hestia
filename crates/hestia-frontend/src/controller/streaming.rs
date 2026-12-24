@@ -2,7 +2,7 @@
 //! frames and forwards keyboard, mouse and touch input to the host.
 
 use std::collections::HashSet;
-use std::sync::atomic::{AtomicBool, AtomicU32, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU32, AtomicU64, Ordering};
 use std::sync::{Arc, Mutex, MutexGuard};
 use std::time::{Duration, Instant};
 
@@ -11,19 +11,20 @@ use hestia_core::report::StatsSample;
 use hestia_core::shortcuts::{GamepadAction, ShortcutAction, Shortcuts};
 use hestia_core::stream::input::{GamepadInfo, GamepadState, Modifiers, MotionSensor};
 use hestia_core::stream::{InputEvent, SessionListener, StreamEvent, StreamStats};
-use hestia_core::{HostSnapshot, LaunchedSession, ManagedStream, StreamHost};
+use hestia_core::{CodecPreference, HostSnapshot, LaunchedSession, ManagedStream, StreamHost};
 use hestia_core::{StatsLayout, TouchMode, VideoRange};
-use hestia_media::{DecodeStats, DecodingSink};
+use hestia_media::{DecodeStats, DecodingSink, VideoCodec, VideoFormat};
 use log::{info, warn};
 
-use super::launch::{Launch, LaunchAudio, LaunchStatus};
+use super::launch::{self, Launch, LaunchAudio, LaunchStatus, Resume};
 use super::microphone::{self, StreamMicrophone};
 use super::report::{self, SharedReport};
 use super::{Controller, Shared, spawn};
 use crate::controller_mouse::{self, ControllerMouse};
 use crate::gamepad::{MAX_CONTROLLERS, ShortcutState};
 use crate::input::{PointerPhase, RawPointer};
-use crate::presentation::{Presentation, UiPresenter};
+use crate::pad_menu::{self, PadMenu};
+use crate::presentation::{Presentation, TenBitShown, UiPresenter};
 use crate::stream_input::{self, GestureAction, Held, ImeEvent, Picture, StreamInput, VideoRect};
 use crate::ui::{Screen, View};
 use crate::video_backend::StreamVideo;
@@ -56,8 +57,18 @@ fn types_ascii_as_keys(snapshot: &HostSnapshot) -> bool {
             .is_some_and(|info| info.hevc_hdr10plus_status.is_some() || info.av1_hdr10plus_status.is_some())
 }
 
+/// Ends the full screen the stream menu turned on.
+pub(super) fn leave_fullscreen(ui: &dyn View) {
+    if ui.stream_fullscreen() {
+        ui.set_window_fullscreen(false);
+        ui.set_stream_fullscreen(false);
+    }
+}
+
 pub(super) struct ActiveStream {
     launch: Launch,
+    /// The app streaming, to start it again after a drop.
+    app_id: u32,
     revealed: Arc<AtomicBool>,
     pub(super) generation: u64,
     out: Output,
@@ -67,6 +78,9 @@ pub(super) struct ActiveStream {
     input: StreamInput,
     controller_mouse: ControllerMouse,
     pad_shortcuts: [ShortcutState; MAX_CONTROLLERS],
+    pad_menu: PadMenu,
+    /// Full screen takes the desktop's own key combinations.
+    system_keys: bool,
     report: SharedReport,
     decode: Arc<DecodeStats>,
     present: Arc<Presentation>,
@@ -79,6 +93,10 @@ pub(super) struct ActiveStream {
     /// The host's notices from preparing the session, shown with the
     /// stream's own notice once the picture is up.
     host_notices: Vec<String>,
+    /// The stream's cursor overlay state (cursor mode), shared with the
+    /// session listener: local absolute input positions the overlay from
+    /// here, on the thread that handles the input.
+    cursor: Arc<CursorShared>,
 }
 
 #[derive(Default)]
@@ -110,6 +128,8 @@ impl HdrStatus {
         }
     }
 }
+
+const VIEW_ONLY_NOTICE: &str = "This PC is streaming to itself: picture only, without input or sound.";
 
 /// How often Bluetooth and the Wi-Fi link are read during a stream (the
 /// audio route is checked every second, and a change reads them at once).
@@ -239,6 +259,11 @@ impl Output {
         self.held.lock().unwrap_or_else(|p| p.into_inner())
     }
 
+    /// A release the host has no press for: the menu took that one.
+    fn stray(&self, key: u16, pressed: bool) -> bool {
+        !pressed && !self.held().holds(key)
+    }
+
     fn send(&self, event: &InputEvent) {
         self.held().track(event);
         self.session.send_input(event);
@@ -274,8 +299,8 @@ impl Output {
 
     /// Routes a key past the local shortcuts. A shortcut's press and its
     /// release both stay here; everything else goes to the host.
-    fn route_key(&self, key: u16, pressed: bool, modifiers: Modifiers) -> KeyRoute {
-        route_key(&self.shortcuts, &mut self.swallowed(), key, pressed, modifiers)
+    fn route_key(&self, key: u16, printed: Option<char>, pressed: bool, modifiers: Modifiers) -> KeyRoute {
+        route_key(&self.shortcuts, &mut self.swallowed(), key, printed, pressed, modifiers)
     }
 
     fn swallowed(&self) -> MutexGuard<'_, HashSet<u16>> {
@@ -296,6 +321,7 @@ fn route_key(
     shortcuts: &Shortcuts,
     swallowed: &mut HashSet<u16>,
     key: u16,
+    printed: Option<char>,
     pressed: bool,
     modifiers: Modifiers,
 ) -> KeyRoute {
@@ -306,7 +332,7 @@ fn route_key(
             KeyRoute::Host
         };
     }
-    match shortcuts.action(key, modifiers) {
+    match shortcuts.action_for(key, printed, modifiers) {
         Some(action) => {
             swallowed.insert(key);
             KeyRoute::Run(action)
@@ -335,8 +361,164 @@ struct Totals {
     direct_surface_generation: Option<u64>,
 }
 
+/// The newest cursor state the host published (cursor mode), normalized
+/// against the captured output so the overlay can position it against the
+/// frame the app shows. `visible` already folds in position validity.
+#[derive(Debug, Default, Clone, Copy)]
+struct CursorSlot {
+    nx: f32,
+    ny: f32,
+    visible: bool,
+}
+
+/// The cursor overlay's state for one stream (cursor mode), shared by the
+/// session listener and the active stream. Drawn the Moonlight way: local
+/// absolute input positions the overlay directly — the position never makes
+/// a round trip through the host, so the arrow moves with the pointer
+/// instead of chasing it over the network. The host's `CursorState` is the
+/// fallback for pointers we do not drive (trackpad motion, pointer capture,
+/// another device's mouse) and keeps a still cursor on screen through its
+/// keepalive.
+#[derive(Default)]
+struct CursorShared {
+    /// The newest position for the overlay, normalized against the captured
+    /// output. `visible` already folds in validity.
+    slot: Mutex<CursorSlot>,
+    /// True while a UI callback for the cursor is in flight: a burst of
+    /// positions coalesces into one redraw, and the one in flight picks up
+    /// whatever arrived since, so a fast-moving pointer never queues a
+    /// redraw per message.
+    ui_pending: AtomicBool,
+    /// When the newest position arrived, local or host. The Stats tick hides
+    /// an overlay whose cursor channel went quiet (the host stopped
+    /// publishing: the channel died, or the cursor went back into video), so
+    /// it would otherwise sit on a position that is no longer real.
+    at: Mutex<Option<Instant>>,
+    /// When the last local absolute input arrived. Once the user drives the
+    /// pointer locally, host states stop positioning the overlay; they only
+    /// keep it alive. `None` until the first local input of the stream.
+    local_at: Mutex<Option<Instant>>,
+    /// True once the host published any cursor state: proof it is in cursor
+    /// mode (the video carries no cursor), so the overlay may draw. Without
+    /// it, a locally drawn cursor would double a burned-in one.
+    mode: AtomicBool,
+    /// The overlay's on-screen visibility. When it flips, the platform's own
+    /// pointer hides or returns so only one cursor is ever visible.
+    shown: AtomicBool,
+    /// How many host cursor states arrived this stream. The report counts
+    /// them: zero means the cursor channel never reached the client, the
+    /// first thing to check when the overlay does not draw.
+    received: AtomicU64,
+    /// True once the overlay was actually shown at least once — proof the
+    /// whole chain (receive, parse, UI callback, slint) worked end to end.
+    ever_shown: AtomicBool,
+}
+
+impl CursorShared {
+    /// Positions the overlay from a local absolute input: `point` relative to
+    /// the video, `size` the video's size in the same units. No-ops until the
+    /// host confirms cursor mode, so the overlay never doubles a cursor that
+    /// is still burned into the video.
+    fn local(self: &Arc<Self>, controller: &Shared, point: (f32, f32), size: (f32, f32)) {
+        if size.0 < 1.0 || size.1 < 1.0 || !self.mode.load(Ordering::Relaxed) {
+            return;
+        }
+        let now = Instant::now();
+        *self.slot.lock().unwrap_or_else(|p| p.into_inner()) = CursorSlot {
+            // The same clamp the absolute pointer packet gets: the overlay
+            // must sit where the host puts its cursor, at the video's edge.
+            nx: (point.0 / size.0).clamp(0.0, 1.0),
+            ny: (point.1 / size.1).clamp(0.0, 1.0),
+            visible: true,
+        };
+        *self.at.lock().unwrap_or_else(|p| p.into_inner()) = Some(now);
+        *self.local_at.lock().unwrap_or_else(|p| p.into_inner()) = Some(now);
+        self.schedule(controller);
+    }
+
+    /// The host's newest cursor state: proof of cursor mode, a position only
+    /// while the user has not driven the pointer locally (once they have, the
+    /// local position is authoritative and a late host state would drag the
+    /// overlay backwards), and a keepalive that holds a still cursor visible.
+    fn host(
+        self: &Arc<Self>,
+        controller: &Shared,
+        x: i32,
+        y: i32,
+        width: u32,
+        height: u32,
+        visible: bool,
+        position_valid: bool,
+    ) {
+        self.mode.store(true, Ordering::Relaxed);
+        let n = self.received.fetch_add(1, Ordering::Relaxed) + 1;
+        if n == 1 {
+            info!(
+                "cursor: host state #1 (x {x}, y {y} of {width}x{height}, visible {visible}, position valid {position_valid})"
+            );
+        }
+        let driven_locally = self.local_at.lock().unwrap_or_else(|p| p.into_inner()).is_some();
+        // A degenerate dimension means nothing sane to normalize against;
+        // ignore the position, keep the keepalive.
+        if !driven_locally && width >= 1 && height >= 1 {
+            *self.slot.lock().unwrap_or_else(|p| p.into_inner()) = CursorSlot {
+                nx: x as f32 / width as f32,
+                ny: y as f32 / height as f32,
+                visible: visible && position_valid,
+            };
+        }
+        *self.at.lock().unwrap_or_else(|p| p.into_inner()) = Some(Instant::now());
+        self.schedule(controller);
+    }
+
+    /// Publishes the newest position to the UI. When the overlay's visibility
+    /// flips, the platform's own pointer hides or returns: while the client
+    /// draws the host's cursor, the system arrow would be a second cursor on
+    /// top of it.
+    fn schedule(self: &Arc<Self>, controller: &Shared) {
+        if self.ui_pending.swap(true, Ordering::Relaxed) {
+            return;
+        }
+        let shared = self.clone();
+        controller.ui(move |ui| {
+            // Clear the flag first: a position arriving between here and the
+            // slot read schedules its own callback, so no update is lost.
+            shared.ui_pending.store(false, Ordering::Relaxed);
+            let slot = *shared.slot.lock().unwrap_or_else(|p| p.into_inner());
+            if shared.shown.swap(slot.visible, Ordering::Relaxed) != slot.visible {
+                platform::set_pointer_hidden(slot.visible);
+                if slot.visible {
+                    shared.ever_shown.store(true, Ordering::Relaxed);
+                }
+            }
+            ui.set_stream_cursor(slot.visible, slot.nx, slot.ny);
+        });
+    }
+
+    /// Hides an overlay the Stats tick found stale: the host stopped
+    /// publishing states, so its position is no longer real.
+    fn hide_stale(self: &Arc<Self>, controller: &Shared) {
+        info!("cursor: hiding overlay — no host state for 3 s (channel quiet, or the cursor went back into video)");
+        *self.at.lock().unwrap_or_else(|p| p.into_inner()) = None;
+        self.shown.store(false, Ordering::Relaxed);
+        platform::set_pointer_hidden(false);
+        controller.ui(|ui| ui.set_stream_cursor(false, 0.0, 0.0));
+    }
+
+    /// The stream ended: give the platform's pointer back and clear the
+    /// overlay, whatever its last state was.
+    fn finish(self: &Arc<Self>, controller: &Shared) {
+        self.mode.store(false, Ordering::Relaxed);
+        self.shown.store(false, Ordering::Relaxed);
+        platform::set_pointer_hidden(false);
+        controller.ui(|ui| ui.set_stream_cursor(false, 0.0, 0.0));
+    }
+}
+
 struct Listener {
     controller: Shared,
+    /// The launch this stream belongs to, for [`SessionListener::wanted`].
+    launch_seq: u64,
     generation: u64,
     decode: Arc<DecodeStats>,
     /// "1920×1080 H264" etc.
@@ -346,6 +528,8 @@ struct Listener {
     diagnosis: Mutex<diagnosis::DiagnosisTracker>,
     report: SharedReport,
     present: Arc<Presentation>,
+    /// How 10-bit pictures were shown a second ago.
+    ten_bit_shown: Mutex<Option<TenBitShown>>,
     target_fps: u32,
     spikes: Mutex<SpikeHistory>,
     host_id: String,
@@ -368,6 +552,10 @@ struct Listener {
     audio: Arc<hestia_media::AudioStats>,
     radio: Arc<Mutex<RadioWatch>>,
     hdr: Arc<Mutex<HdrStatus>>,
+    /// The stream's cursor overlay state (cursor mode): local absolute input
+    /// positions it, host states are the fallback, and the Stats tick hides
+    /// it when the channel goes quiet.
+    cursor: Arc<CursorShared>,
 }
 
 impl Listener {
@@ -544,16 +732,30 @@ impl Listener {
             decode_ms: (!decoder_paused).then_some(window.decode_ms),
             dropped: Some(now.decoder_dropped + now.superseded + now.direct_superseded),
             host_ms,
+            input_rtt_ms: (now.stats.input_rtt_us > 0).then(|| now.stats.input_rtt_us as f64 / 1000.0),
             verdict: match verdict.bottleneck {
                 Bottleneck::None => None,
                 other => Some(other.label()),
             },
+            target_kbps: now.stats.target_kbps,
         };
         Some((sample, verdict))
     }
 
+    /// Logs when 10-bit pictures start to be shown another way.
+    fn watch_ten_bit(&self) {
+        let now = self.present.gpu.ten_bit.latest();
+        let before = std::mem::replace(&mut *self.ten_bit_shown.lock().unwrap_or_else(|p| p.into_inner()), now);
+        if now != before {
+            let shown = now.map_or("10-bit video converted on the CPU", TenBitShown::label);
+            let message = format!("picture on this client: {shown}");
+            info!("{message}");
+            report::lock(&self.report).event(message);
+        }
+    }
+
     fn stats_line(&self, s: &StatsSample, verdict: &diagnosis::Diagnosis) -> String {
-        let mut line = format_stats(&self.label, s, self.stats_layout);
+        let mut line = format_stats(&self.label, self.present.gpu.ten_bit.latest(), s, self.stats_layout);
         let mut spikes = self.spikes.lock().unwrap_or_else(|p| p.into_inner());
         spikes.record(verdict.bottleneck);
         if verdict.bottleneck != Bottleneck::None {
@@ -566,18 +768,26 @@ impl Listener {
     }
 }
 
-fn format_stats(label: &str, sample: &StatsSample, layout: StatsLayout) -> String {
+fn format_stats(label: &str, ten_bit: Option<TenBitShown>, sample: &StatsSample, layout: StatsLayout) -> String {
     let rates = match sample.direct_release_fps {
         Some(fps) => format!("{:.0} in / {fps:.0} released fps", sample.fps),
         None => format!("{:.0} fps", sample.decoded_fps.unwrap_or(sample.fps)),
     };
+    // The measured rate next to what the session is steering toward: an
+    // adaptation's effect is visible live, not only after the fact.
+    let mbps = match sample.target_kbps {
+        Some(target) => format!("{:.1} Mbps (target {:.1})", sample.mbps, target as f64 / 1000.0),
+        None => format!("{:.1} Mbps", sample.mbps),
+    };
     let metrics = [
         Some(label.to_owned()),
+        ten_bit.map(|shown| shown.label().to_owned()),
         Some(rates),
-        Some(format!("{:.1} Mbps", sample.mbps)),
+        Some(mbps),
         Some(format!("RTT {} ms", sample.rtt_ms)),
         Some(format!("decode {:.1} ms", sample.decode_ms.unwrap_or(0.0))),
         sample.host_ms.map(|ms| format!("host {ms:.1} ms")),
+        sample.input_rtt_ms.map(|ms| format!("input RTT {ms:.1} ms")),
         Some(format!("FEC {}", sample.fec_recovered)),
         Some(format!("lost {}", sample.lost_frames)),
         Some(format!("IDR skips {}", sample.dropped_waiting_idr)),
@@ -591,6 +801,10 @@ fn format_stats(label: &str, sample: &StatsSample, layout: StatsLayout) -> Strin
 }
 
 impl SessionListener for Listener {
+    fn wanted(&self) -> bool {
+        self.controller.launch_current(self.launch_seq)
+    }
+
     fn on_event(&self, event: StreamEvent) {
         match event {
             StreamEvent::Stats(stats) => {
@@ -598,6 +812,7 @@ impl SessionListener for Listener {
                     self.request_provenance(stats.rtt_ms);
                 }
                 self.watch_radio();
+                self.watch_ten_bit();
                 if let Some((sample, verdict)) = self.sample(stats) {
                     // Frames arrive, none decode: say so on the picture even
                     // with statistics hidden (it says "Waiting for video").
@@ -617,6 +832,22 @@ impl SessionListener for Listener {
                     report::lock(&self.report).sample(sample);
                     self.controller.ui(move |ui| ui.set_stream_stats(line));
                 }
+                // A cursor overlay left on screen while the host stops
+                // publishing states would sit on a stale position (the cursor
+                // channel died, or the cursor went back into video). Three
+                // seconds covers the host's one-second keepalive with room.
+                let stale = self
+                    .cursor
+                    .at
+                    .lock()
+                    .unwrap_or_else(|p| p.into_inner())
+                    .as_ref()
+                    .is_some_and(|at| at.elapsed() > Duration::from_secs(3));
+                if stale {
+                    let controller = self.controller.clone();
+                    let cursor = self.cursor.clone();
+                    cursor.hide_stale(&controller);
+                }
             }
             StreamEvent::FirstFrame => {
                 self.first_frame.store(true, Ordering::Relaxed);
@@ -632,6 +863,22 @@ impl SessionListener for Listener {
                     }
                 });
             }
+            StreamEvent::CursorState {
+                x,
+                y,
+                width,
+                height,
+                visible,
+                position_valid,
+            } => {
+                // The overlay is positioned locally wherever the user drives
+                // the pointer (see [`CursorShared::local`]); a host state only
+                // positions it while nothing local has, and keeps it alive
+                // through the keepalive otherwise.
+                let controller = self.controller.clone();
+                self.cursor
+                    .host(&controller, x, y, width, height, visible, position_valid);
+            }
             StreamEvent::DolbyVisionMetadata => {
                 let message = "received in-band Dolby Vision Profile 8.1 metadata";
                 info!("{message}");
@@ -643,6 +890,19 @@ impl SessionListener for Listener {
                 self.update_hdr(|status| status.dynamic_metadata = true);
             }
             StreamEvent::StageStarting(stage) => report::lock(&self.report).event(format!("starting {stage:?}")),
+            StreamEvent::BitrateAdaptation {
+                from_kbps,
+                to_kbps,
+                trigger,
+                rtt_ms,
+            } => {
+                // Flight recorder: every adaptive rate change lands in the
+                // report's event timeline with its justification, so an
+                // on-device run shows exactly what the controller did and why.
+                let message = format!("adaptive bitrate: {from_kbps} -> {to_kbps} kbps ({trigger}, rtt {rtt_ms} ms)");
+                info!("{message}");
+                report::lock(&self.report).event(message);
+            }
             StreamEvent::StageFailed(stage, e) => {
                 warn!("{stage:?} failed: {e}");
                 report::lock(&self.report).event(format!("{stage:?} failed: {e}"));
@@ -650,10 +910,15 @@ impl SessionListener for Listener {
             StreamEvent::Connected => report::lock(&self.report).event("connected"),
             StreamEvent::Rumble { gamepad, low, high } => platform::rumble(gamepad, low, high),
             StreamEvent::MotionRate { gamepad, sensor, hz } => platform::set_motion_rate(gamepad, sensor, hz),
-            StreamEvent::Terminated { reason, graceful } => {
+            StreamEvent::Terminated {
+                reason,
+                graceful,
+                dropped,
+            } => {
                 info!("stream ended (graceful: {graceful}): {reason}");
                 *self.terminated.lock().unwrap_or_else(|p| p.into_inner()) = Some(reason.clone());
-                self.controller.end_stream(Some(self.generation), Some(reason), false);
+                self.controller
+                    .end_stream_as(Some(self.generation), Some(reason), false, dropped);
             }
         }
     }
@@ -676,6 +941,17 @@ impl Controller {
 
     pub(super) fn active_stream(&self) -> std::sync::MutexGuard<'_, Option<ActiveStream>> {
         self.stream.lock().unwrap_or_else(|p| p.into_inner())
+    }
+
+    /// Cursor mode: local absolute input positions the overlay directly (see
+    /// [`CursorShared::local`]). `point` is relative to the video, `size` the
+    /// video's size in the same units. Takes the stream lock only to hand out
+    /// the shared state, so callers may hold it themselves.
+    fn cursor_local(self: &Shared, point: (f32, f32), size: (f32, f32)) {
+        let cursor = self.active_stream().as_ref().map(|a| a.cursor.clone());
+        if let Some(cursor) = cursor {
+            cursor.local(self, point, size);
+        }
     }
 
     /// Stream `generation` is still the one running.
@@ -708,7 +984,8 @@ impl Controller {
     ) -> Result<(), String> {
         let (decoder, formats) = video.decoder;
         let mut config = launched.stream_config(&formats).map_err(|e| e.to_string())?;
-        let (ask_microphone, mut microphone_notice) = microphone::wanted(launched.settings.microphone);
+        let view_only = hestia_core::host_is_this_pc(&config.session_url);
+        let (ask_microphone, mut microphone_notice) = microphone::wanted(launched.settings.microphone && !view_only);
         config.microphone = ask_microphone;
         let requested = launched.settings.video_range;
         if matches!(requested, VideoRange::Hdr10Plus | VideoRange::DolbyVision) {
@@ -754,8 +1031,12 @@ impl Controller {
         #[cfg(target_os = "android")]
         let config = platform::configure_stream_network(config);
         hestia_core::add_stream_config_to_report(&config, decoder.name(), &mut report::lock(&session_report));
-        let decoder_notice =
-            vulkan_decode_notice(launched.settings.vulkan_decode, launched.request.hdr, decoder.name());
+        let decoder_notice = vulkan_decode_notice(
+            launched.settings.tries_vulkan_decode(),
+            launched.request.hdr,
+            decoder.name(),
+        );
+        let decoder_name = decoder.name().to_owned();
         let generation = self.stream_generation.fetch_add(1, Ordering::Relaxed) + 1;
         let present = Arc::new(Presentation::new(
             generation,
@@ -773,7 +1054,11 @@ impl Controller {
         );
         sink.set_strict_gpu_only(launched.settings.strict_gpu_only);
         let decode = sink.stats();
-        let (audio_sink, audio) = hestia_media::default_audio_sink_with_stats();
+        let (audio_sink, audio) = if view_only {
+            (Box::<hestia_media::null::NullAudioSink>::default() as _, Arc::default())
+        } else {
+            hestia_media::default_audio_sink_with_stats()
+        };
         let radio = Arc::new(Mutex::new(RadioWatch::default()));
         let stream_width = config.width;
         let size = format!("{}×{}", config.width, config.height);
@@ -788,8 +1073,10 @@ impl Controller {
                 snapshot.is_some_and(types_ascii_as_keys),
             )
         };
+        let cursor = Arc::new(CursorShared::default());
         let listener = Arc::new(Listener {
             controller: self.clone(),
+            launch_seq: launch.seq,
             generation,
             decode: decode.clone(),
             label: size.clone(),
@@ -799,6 +1086,7 @@ impl Controller {
             report: session_report.clone(),
             present: present.clone(),
             target_fps: config.fps,
+            ten_bit_shown: Mutex::new(None),
             spikes: Mutex::new(SpikeHistory::default()),
             host_id: host_id.clone(),
             hermes,
@@ -812,6 +1100,7 @@ impl Controller {
             audio: audio.clone(),
             radio: radio.clone(),
             hdr: hdr.clone(),
+            cursor: cursor.clone(),
         });
         // Android direct video: the helper adds the surface now, while the
         // RTSP handshake runs; the decoder waits a little for it.
@@ -825,6 +1114,7 @@ impl Controller {
         }
         let (width, height) = (config.width, config.height);
         let scale = launched.settings.video_scale;
+        let show_menu_button = launched.settings.show_menu_button;
         let show_stats_overlay = launched.settings.show_stats_overlay;
         let stats_position = launched.settings.stats_position;
         if direct {
@@ -832,9 +1122,14 @@ impl Controller {
         }
         self.ui(move |ui| {
             ui.clear_video();
+            // A fresh stream starts with no cursor overlay: the host's first
+            // cursor state (or a local input once it confirms cursor mode)
+            // brings it up.
+            ui.set_stream_cursor(false, 0.0, 0.0);
             ui.set_stream_direct_video(direct);
             ui.set_stream_source_size(width, height);
             ui.set_stream_video_scale(scale.index());
+            ui.set_stream_show_menu_button(show_menu_button);
             ui.set_stream_show_stats(show_stats_overlay);
             ui.set_stream_stats_position(stats_position as i32);
             ui.set_stream_status("Waiting for video…".into());
@@ -869,6 +1164,16 @@ impl Controller {
             status.hdr10plus_negotiated = details.hdr10plus;
         });
         let codec = format!("{:?}", details.video_format.codec);
+        let codec_notice = codec_notice(
+            launched.settings.codec,
+            details.video_format.codec,
+            &formats,
+            &format!("{size} at {} fps", launched.request.fps),
+            &decoder_name,
+        );
+        if let Some(notice) = &codec_notice {
+            warn!("{notice}");
+        }
         info!("streaming {size} {codec} from {}", launched.host.name);
         *listener.video.lock().unwrap_or_else(|p| p.into_inner()) = format!("{size}@{} {codec}", launched.request.fps);
         session.report_negotiation(&mut report::lock(&session_report));
@@ -919,12 +1224,23 @@ impl Controller {
             }
             return Err("cancelled".into());
         }
+        // The stream supplies the cursor either way — the host's burned into
+        // the video, or the overlay drawing it from cursor-state messages —
+        // so the Android system pointer would be a second cursor on top of
+        // it. Hide it for the whole stream; end_stream's cursor.finish()
+        // hands it back. Burned-in mode has no overlay whose schedule() would
+        // otherwise hide it, so this is what keeps that mode to one cursor.
+        // (After the guard above: a cancelled launch never reaches
+        // end_stream's cursor.finish(), so hiding here would strand the
+        // pointer hidden.)
+        platform::set_pointer_hidden(true);
         let microphone = session.microphone();
         if ask_microphone && microphone.is_none() {
             microphone_notice = Some(microphone::NOT_TAKEN);
         }
         let previous = streams.replace(ActiveStream {
             launch,
+            app_id: launched.request.app_id,
             revealed,
             generation,
             out: Output {
@@ -939,6 +1255,8 @@ impl Controller {
             input,
             controller_mouse: ControllerMouse::default(),
             pad_shortcuts: Default::default(),
+            pad_menu: PadMenu::default(),
+            system_keys: launched.settings.system_keys && !view_only,
             report: session_report,
             decode,
             present,
@@ -952,9 +1270,12 @@ impl Controller {
                 .map(|p| p.user_notices())
                 .unwrap_or_default()
                 .into_iter()
+                .chain(view_only.then(|| VIEW_ONLY_NOTICE.to_owned()))
+                .chain(codec_notice)
                 .chain(decoder_notice)
                 .chain(microphone_notice.map(str::to_owned))
                 .collect(),
+            cursor,
         });
         drop(streams);
         if let Some(previous) = previous {
@@ -971,7 +1292,7 @@ impl Controller {
         self.open_microphone(generation);
         let pad = launched.settings.onscreen_controller;
         platform::set_device_motion(launched.settings.device_motion);
-        if clipboard && launched.settings.clipboard_sync {
+        if clipboard && launched.settings.clipboard_sync && !view_only {
             self.start_clipboard_sync(generation, clipboard_host);
         }
         let c = self.clone();
@@ -988,10 +1309,14 @@ impl Controller {
             ui.set_stream_pan_x(0.0);
             ui.set_stream_pan_y(0.0);
             ui.set_stream_mouse_capture(false);
+            ui.set_stream_view_only(view_only);
             ui.set_pointer_capture(false);
-            ui.set_session_lines(vec!["Waiting for the first video frame…".into()]);
+            if !launch.resumed {
+                ui.set_session_lines(vec!["Waiting for the first video frame…".into()]);
+            }
             c.await_launch_picture(ui, generation, connected);
         });
+        self.apply_stream_guard();
         if pad && view.0 > 0.0 {
             self.push_pad_view();
         }
@@ -1061,7 +1386,11 @@ impl Controller {
                 };
                 // The host's notices (why HDR is 8-bit, for one) first, then the
                 // stream's own, in one toast that stays a little longer.
-                let mut lines = host_notices;
+                let mut lines = Vec::new();
+                if launch.resumed {
+                    lines.push("The connection was lost. The stream started again.".to_owned());
+                }
+                lines.extend(host_notices);
                 lines.extend(stream_notice.map(str::to_string));
                 if !lines.is_empty() {
                     let shown_for = if lines.len() > 1 {
@@ -1084,17 +1413,59 @@ impl Controller {
 
     /// Stops the stream (`generation`: only if it is still that stream).
     /// The app keeps running on the host unless `quit` is set.
-    pub(super) fn end_stream(self: &Shared, generation: Option<u64>, reason: Option<String>, quit: bool) {
+    /// Returns whether there was a stream to stop.
+    pub(super) fn end_stream(self: &Shared, generation: Option<u64>, reason: Option<String>, quit: bool) -> bool {
+        self.end_stream_as(generation, reason, quit, false)
+    }
+
+    /// [`end_stream`](Self::end_stream); a stream that `dropped` starts again
+    /// by itself, once (see [`Resume`]).
+    fn end_stream_as(
+        self: &Shared,
+        generation: Option<u64>,
+        reason: Option<String>,
+        quit: bool,
+        dropped: bool,
+    ) -> bool {
         // Register before removing the stream so shutdown sees either the
         // active session or its pending report, even on a remote disconnect.
         #[cfg(not(target_os = "android"))]
         let pending = self.track_report();
-        let active = {
+        let (mut active, mut resume) = {
             let mut guard = self.active_stream();
             let stale = matches!((guard.as_ref(), generation), (Some(a), Some(g)) if a.generation != g);
-            if stale { None } else { guard.take() }
+            let active = if stale { None } else { guard.take() };
+            let Some(active) = active else { return false };
+            // Reserved under the stream's lock: a disconnect finds either the
+            // stream or the resume that follows it, and stops that one.
+            let resume = Resume::wanted(dropped, active.revealed.load(Ordering::Relaxed), &active.launch)
+                .then(|| self.reserve_launch(&active.host_id))
+                .flatten()
+                .map(|seq| Resume {
+                    seq,
+                    host_id: active.host_id.clone(),
+                    app_id: active.app_id,
+                    dropped_at: Instant::now(),
+                    reason: reason.clone().unwrap_or_default(),
+                    report: None,
+                });
+            (active, resume)
         };
-        let Some(mut active) = active else { return };
+        let resume_seq = resume.as_ref().map(|r| r.seq);
+        if let Some(seq) = resume_seq {
+            // At once, while the old stream still stops: Back cancels it.
+            let c = self.clone();
+            self.ui(move |ui| {
+                if c.launch_current(seq) {
+                    ui.set_session_lines(vec![launch::RESUME_STATUS.into()]);
+                    ui.set_session_busy(true);
+                    ui.set_screen(Screen::Launching);
+                }
+            });
+        }
+        // Cursor mode: the stream is over — clear the overlay and give the
+        // platform's pointer back before the shared state goes with it.
+        active.cursor.finish(self);
         active.controller_mouse.pause(|event| active.out.send(&event));
         active.present.close();
         let c = self.clone();
@@ -1111,6 +1482,8 @@ impl Controller {
                 audio,
                 microphone,
                 radio,
+                input,
+                cursor,
                 ..
             } = active;
             drop(microphone);
@@ -1153,6 +1526,52 @@ impl Controller {
                 for (label, value) in radio.totals() {
                     r.field("Radio", label, value);
                 }
+                // Where the picture was actually drawn, in the stream view.
+                // A border outside this is the client's; a border inside the
+                // reported size arrived in the stream itself. The view is in
+                // logical pixels, hence the window's ratio to the real ones.
+                let video = input.video();
+                if video.size.0 > 0.0 && video.size.1 > 0.0 {
+                    r.field(
+                        "Stream",
+                        "picture drawn",
+                        format!(
+                            "{}x{} at {},{} in the view, x{} to the window's pixels",
+                            video.size.0,
+                            video.size.1,
+                            video.origin.0,
+                            video.origin.1,
+                            input.scale()
+                        ),
+                    );
+                }
+                // Cursor mode (phase 3): did the host's cursor states reach
+                // this client at all, and did the overlay ever draw? Zero
+                // received means the channel never arrived; received but
+                // never shown means the client dropped them before the UI.
+                {
+                    let received = cursor.received.load(Ordering::Relaxed);
+                    r.field("Cursor mode", "host states received", received);
+                    r.field(
+                        "Cursor mode",
+                        "overlay ever shown",
+                        if cursor.ever_shown.load(Ordering::Relaxed) {
+                            "yes"
+                        } else {
+                            "no"
+                        },
+                    );
+                    let age = cursor
+                        .at
+                        .lock()
+                        .unwrap_or_else(|p| p.into_inner())
+                        .map(|at| at.elapsed().as_millis());
+                    r.field(
+                        "Cursor mode",
+                        "last state age at end",
+                        age.map(|ms| format!("{ms} ms")).unwrap_or_else(|| "never".into()),
+                    );
+                }
                 r.decoder_totals(
                     decode.decoded.load(Ordering::Relaxed),
                     decode.decode_time_us.load(Ordering::Relaxed),
@@ -1168,6 +1587,12 @@ impl Controller {
                     // What the HDR video path found here: 10-bit is offered
                     // only with HDR on, a 10-bit decoder and an HDR screen.
                     let section = "HDR on this client";
+                    let ten_bit = &present.gpu.ten_bit;
+                    if TenBitShown::ALL.iter().any(|&shown| ten_bit.count(shown) > 0) {
+                        for shown in TenBitShown::ALL {
+                            r.field(section, &format!("pictures: {}", shown.label()), ten_bit.count(shown));
+                        }
+                    }
                     r.field(
                         section,
                         "compositor",
@@ -1202,6 +1627,11 @@ impl Controller {
                         section,
                         "Vulkan Video HDR10 offer",
                         hestia_media::vulkan_video::ten_bit_offer().unwrap_or_else(|| "not checked".into()),
+                    );
+                    r.field(
+                        section,
+                        "PyroWave HDR10 offer",
+                        hestia_media::video_decoder::pyrowave_ten_bit_offer().unwrap_or_else(|| "not checked".into()),
                     );
                 }
                 r.field("Decoder totals", "decoded", decode.decoded.load(Ordering::Relaxed));
@@ -1260,6 +1690,10 @@ impl Controller {
                         ),
                         ("pictures queued for a later refresh", &decode.paced_later),
                         ("pictures dropped to catch up", &decode.paced_catch_up),
+                        (
+                            "codec outputs with no matching fed frame",
+                            &decode.codec_output_unmatched,
+                        ),
                     ] {
                         r.field("MediaCodec", label, counter.load(Ordering::Relaxed));
                     }
@@ -1353,6 +1787,9 @@ impl Controller {
                 (None, false) => "disconnected by the user".to_owned(),
             };
             let show_report = c.finish_report(session_report, &outcome, Some(host_id.clone()));
+            if let Some(resume) = &mut resume {
+                resume.report = c.last_report_path();
+            }
             platform::set_keyboard_visible(false);
             platform::set_stream_mode(false, hestia_core::StreamOrientation::default());
             Self::stop_direct_video();
@@ -1363,9 +1800,9 @@ impl Controller {
                 let starting = controller.launch_current(launch.seq);
                 controller.finish_launch(launch.seq);
                 ui.set_stream_direct_video(false);
-                if ui.stream_fullscreen() {
-                    ui.set_window_fullscreen(false);
-                    ui.set_stream_fullscreen(false);
+                // A stream that starts again keeps the full screen.
+                if !resume_seq.is_some_and(|seq| controller.launch_current(seq)) {
+                    leave_fullscreen(ui);
                 }
                 if starting && ui.screen() == Screen::Launching {
                     ui.set_session_busy(false);
@@ -1382,8 +1819,17 @@ impl Controller {
                 ui.set_stream_mouse_capture(false);
                 ui.set_stream_microphone(None);
             });
+            c.apply_stream_guard();
             c.drop_ended_stream_notes();
-            if let Some(reason) = reason {
+            if let Some(resume) = resume {
+                if c.launch_current(resume.seq) {
+                    info!("resuming the stream after: {}", resume.reason);
+                    c.launch_after_checks(resume.app_id, false, Some(resume));
+                    return;
+                }
+                // Cancelled while the old stream was stopping.
+                c.finish_launch(resume.seq);
+            } else if let Some(reason) = reason {
                 c.toast(reason);
             }
             if quit && c.state().current_host.as_deref() == Some(host_id.as_str()) {
@@ -1392,16 +1838,24 @@ impl Controller {
                 c.refresh_current_running();
             }
         });
+        true
     }
 
     /// Stream menu → Disconnect: the app keeps running on the host.
     pub fn stream_disconnect(self: &Shared) {
-        self.end_stream(None, None, false);
+        // The stream may have dropped and be starting again, or drop between
+        // the first two of these.
+        if !self.cancel_launch() && !self.end_stream(None, None, false) {
+            self.cancel_launch();
+        }
     }
 
     /// Stream menu → Quit: ends the stream and quits the app on the host.
     pub fn stream_quit(self: &Shared) {
-        self.end_stream(None, None, true);
+        // Without a stream, it may have dropped and be starting again.
+        if !self.end_stream(None, None, true) && self.cancel_launch() {
+            self.quit_app();
+        }
     }
 
     /// Shows or hides the on-screen keyboard that types into the host.
@@ -1428,11 +1882,17 @@ impl Controller {
                 .active_stream()
                 .as_ref()
                 .filter(|active| active.input.focused)
-                .map_or(KeyRoute::Host, |active| active.out.route_key(*key, pressed, modifiers));
+                .map_or(KeyRoute::Host, |active| {
+                    active.out.route_key(*key, None, pressed, modifiers)
+                });
             match route {
                 KeyRoute::Host => {}
                 KeyRoute::Swallow => return,
                 KeyRoute::Run(action) => return self.run_shortcut(action),
+            }
+            let stray = |active: &ActiveStream| active.out.stray(*key, pressed);
+            if self.active_stream().as_ref().is_some_and(stray) {
+                return;
             }
         }
         self.send_input(event);
@@ -1443,8 +1903,10 @@ impl Controller {
     /// the platform before the toolkit. Returns true when the stream took it
     /// (the toolkit must not see it); false when the stream doesn't have the
     /// keyboard (menu open, no stream) or the key has no place on a host
-    /// keyboard, and the toolkit should handle it as usual.
-    pub fn stream_physical_key(self: &Shared, code: u32, pressed: bool, repeat: bool) -> bool {
+    /// keyboard, and the toolkit should handle it as usual. `printed` is what
+    /// the keyboard layout has on the key without modifiers, when the
+    /// platform knows: Hestia's shortcuts go by it, the host by position.
+    pub fn stream_physical_key(self: &Shared, code: u32, printed: Option<char>, pressed: bool, repeat: bool) -> bool {
         let Some(key) = keymap::physical(code) else {
             return false;
         };
@@ -1457,8 +1919,8 @@ impl Controller {
             if repeat {
                 return true;
             }
-            let route = active.out.route_key(key, pressed, active.out.modifiers());
-            if route == KeyRoute::Host {
+            let route = active.out.route_key(key, printed, pressed, active.out.modifiers());
+            if route == KeyRoute::Host && !active.out.stray(key, pressed) {
                 active.out.send_key(key, pressed);
             }
             route
@@ -1485,9 +1947,11 @@ impl Controller {
 
     fn run_shortcut(self: &Shared, action: ShortcutAction) {
         match action {
-            ShortcutAction::Disconnect => self.end_stream(None, None, false),
+            ShortcutAction::Disconnect => self.stream_disconnect(),
             ShortcutAction::Stats => self.ui(|ui| ui.set_stream_show_stats(!ui.stream_show_stats())),
             ShortcutAction::MouseCapture => self.toggle_mouse_capture(),
+            // Escape closes it: once it is open, keys go to the menu.
+            ShortcutAction::Menu => self.ui(|ui| ui.set_stream_menu_open(true)),
         }
     }
 
@@ -1508,6 +1972,9 @@ impl Controller {
                 return;
             };
             if input.focused == focused {
+                if !focused {
+                    out.release_all();
+                }
                 return;
             }
             let was = input.captured();
@@ -1523,6 +1990,22 @@ impl Controller {
         if capture {
             self.apply_mouse_capture(false);
         }
+        self.apply_stream_guard();
+    }
+
+    /// Asks the shell for what the stream needs from the desktop now: the
+    /// screen on while there is one, and in full screen the desktop's own key
+    /// combinations while it has the keyboard.
+    fn apply_stream_guard(self: &Shared) {
+        let c = self.clone();
+        self.ui(move |ui| {
+            // Read here: requests may wait in the UI queue.
+            let (awake, system_keys) = c
+                .active_stream()
+                .as_ref()
+                .map_or((false, false), |a| (true, a.system_keys && a.input.focused));
+            ui.set_stream_guard(awake, system_keys);
+        });
     }
 
     /// Returns Android controllers to neutral while the stream is in PiP.
@@ -1546,6 +2029,11 @@ impl Controller {
         {
             let mut guard = self.active_stream();
             let Some(active) = guard.as_mut() else { return };
+            if active.out.session.view_only() {
+                drop(guard);
+                self.toast(VIEW_ONLY_NOTICE);
+                return;
+            }
             active.input.capture = !active.input.capture;
         }
         self.apply_mouse_capture(true);
@@ -1597,7 +2085,7 @@ impl Controller {
             return;
         };
         if input.captured()
-            && let Some(event) = input.relative_motion(dx, dy)
+            && let Some(event) = input.relative_motion(dx, dy, Instant::now())
         {
             out.send(&event);
         }
@@ -1645,6 +2133,7 @@ impl Controller {
                 return;
             }
             if !touch {
+                let cursor = active.cursor.clone();
                 active.out.send_all(stream_input::absolute_pointer(
                     kind,
                     button,
@@ -1652,6 +2141,10 @@ impl Controller {
                     (width, height),
                     false,
                 ));
+                drop(guard);
+                // Cursor mode: the overlay follows the pointer here, from the
+                // very coordinates the packet carries — no round trip.
+                cursor.local(self, (x, y), (width, height));
                 return;
             }
         }
@@ -1668,6 +2161,8 @@ impl Controller {
             self.raw_touch.store(true, Ordering::Relaxed);
             self.ui(|ui| ui.set_has_touch_input(true));
         }
+        let mut hover_done = false;
+        let mut pen_cursor = None;
         let ready = {
             let mut guard = self.active_stream();
             let Some(ActiveStream { input, out, .. }) = guard.as_mut() else {
@@ -1679,13 +2174,25 @@ impl Controller {
                     return false;
                 }
                 let video = input.video();
-                if let Some(event) = stream_input::pen(&pointer, video.local(input.view_point(&pointer)), video.size) {
+                let point = video.local(input.view_point(&pointer));
+                if let Some(event) = stream_input::pen(&pointer, point, video.size) {
                     out.send(&event);
                 }
-                return true;
+                pen_cursor = Some((point, video.size));
+                hover_done = true;
+                None
+            } else {
+                input.router.raw(pointer)
             }
-            input.router.raw(pointer)
         };
+        if hover_done {
+            // Cursor mode: the hovering pen places the host cursor, so the
+            // overlay follows it (outside the stream lock).
+            if let Some((point, size)) = pen_cursor {
+                self.cursor_local(point, size);
+            }
+            return true;
+        }
         if let Some(pointer) = ready {
             self.raw_stream_pointer(pointer);
         }
@@ -1704,9 +2211,13 @@ impl Controller {
             )
         };
         if as_pen {
-            if let Some(event) = stream_input::pen(&pointer, video.local(point), video.size) {
+            let point = video.local(point);
+            if let Some(event) = stream_input::pen(&pointer, point, video.size) {
                 self.send_input(event);
             }
+            // Cursor mode: the pen places the host cursor absolutely, so the
+            // overlay follows it from the same coordinates.
+            self.cursor_local(point, video.size);
             return;
         }
         let kind = match pointer.phase {
@@ -1747,6 +2258,9 @@ impl Controller {
                 .out
                 .send_all(stream_input::absolute_pointer(kind, 0, local, video.size, true));
         }
+        // Cursor mode: mouse-mode touches place the host cursor absolutely,
+        // so the overlay follows the finger from the same coordinates.
+        self.cursor_local(local, video.size);
     }
 
     fn multi_finger(self: &Shared, kind: i32, finger: i32, point: (f32, f32), picture: Picture) -> bool {
@@ -1890,11 +2404,25 @@ impl Controller {
         }
     }
 
+    /// The stream view laid the picture out at this place: its position and
+    /// size, in the view's logical pixels. The stream report repeats it, which
+    /// tells a black border the client left around the picture apart from one
+    /// that came inside the stream.
+    pub fn stream_view_geometry(self: &Shared, x: f32, y: f32, width: f32, height: f32) {
+        if let Some(active) = self.active_stream().as_mut() {
+            active.input.set_video(VideoRect {
+                origin: (x, y),
+                size: (width, height),
+            });
+        }
+    }
+
     /// Take local commands out of the controller state before forwarding it.
     pub(super) fn stream_gamepad(self: &Shared, mut state: GamepadState, arrival: Option<GamepadInfo>) {
         let (action, toggled, timer) = {
             let mut guard = self.active_stream();
             let Some(active) = guard.as_mut() else { return };
+            let now = Instant::now();
             if let Some(mut info) = arrival {
                 info.model = active.out.controller_model.or(info.model);
                 active.out.send(&InputEvent::GamepadArrival {
@@ -1904,13 +2432,19 @@ impl Controller {
             }
             let pad = &mut active.pad_shortcuts[usize::from(state.index)];
             let focused = active.input.focused;
+            let send = |event| active.out.send(&event);
+            if active.pad_menu.is_open() {
+                let button = active.pad_menu.route(state, now, send);
+                let action = pad.route(&mut state, active.out.shortcuts.gamepad, true);
+                let timer = active.pad_menu.schedule().then_some(active.generation);
+                drop(guard);
+                return self.pad_in_menu(action, button, timer);
+            }
+            active.pad_menu.note(state);
             let action = pad.route(&mut state, active.out.shortcuts.gamepad, focused);
             let mouse = &mut active.controller_mouse;
-            let send = |event| active.out.send(&event);
             let toggled = (action == Some(GamepadAction::ControllerMouse)).then(|| mouse.toggle(state, send));
-            let timer = mouse
-                .route(state, focused, Instant::now(), send)
-                .then_some(active.generation);
+            let timer = mouse.route(state, focused, now, send).then_some(active.generation);
             (action, toggled, timer)
         };
         if let Some(generation) = timer {
@@ -1927,6 +2461,67 @@ impl Controller {
         if let Some(GamepadAction::Shortcut(action)) = action {
             self.run_shortcut(action);
         }
+    }
+
+    /// The stream's menu opened or closed: the controllers go to it, or back
+    /// to the host.
+    pub fn stream_menu_changed(self: &Shared, open: bool) {
+        let timer = {
+            let mut guard = self.active_stream();
+            let Some(active) = guard.as_mut() else { return };
+            let send = |event| active.out.send(&event);
+            if open {
+                active.pad_menu.open(send);
+                return;
+            }
+            let mut timer = false;
+            for mut state in active.pad_menu.close() {
+                // The press that closed the menu is not for the host.
+                let pad = &mut active.pad_shortcuts[usize::from(state.index)];
+                pad.hold_back();
+                pad.route(&mut state, active.out.shortcuts.gamepad, false);
+                timer |= active
+                    .controller_mouse
+                    .route(state, active.input.focused, Instant::now(), send);
+            }
+            timer.then_some(active.generation)
+        };
+        if let Some(generation) = timer {
+            self.schedule_controller_mouse(generation);
+        }
+    }
+
+    /// What a controller did while the menu was open.
+    fn pad_in_menu(self: &Shared, action: Option<GamepadAction>, button: Option<u32>, timer: Option<u64>) {
+        // The combination that opens the menu closes it too, whatever its
+        // buttons do in there. The others are for the stream.
+        if action == Some(GamepadAction::Shortcut(ShortcutAction::Menu)) {
+            self.ui(|ui| ui.set_stream_menu_open(false));
+        } else if let Some(button) = button {
+            self.ui(move |ui| ui.press_stream_menu(button, false));
+        }
+        if let Some(generation) = timer {
+            self.schedule_pad_menu(generation);
+        }
+    }
+
+    fn schedule_pad_menu(self: &Shared, generation: u64) {
+        let c = self.clone();
+        self.ui_after(pad_menu::INTERVAL, move |ui| {
+            let (held, again) = {
+                let mut guard = c.active_stream();
+                let Some(active) = guard.as_mut().filter(|a| a.generation == generation) else {
+                    return;
+                };
+                (active.pad_menu.tick(Instant::now()), active.pad_menu.schedule())
+            };
+            for button in held {
+                ui.press_stream_menu(button, true);
+            }
+            if again {
+                c.schedule_pad_menu(generation);
+            }
+        });
     }
 
     fn schedule_controller_mouse(self: &Shared, generation: u64) {
@@ -2027,10 +2622,19 @@ impl Controller {
     }
 
     pub fn toggle_fullscreen(self: &Shared) {
-        self.ui(|ui| {
+        let menu = self
+            .active_stream()
+            .as_ref()
+            .map(|a| a.out.shortcuts.get(ShortcutAction::Menu).label());
+        let c = self.clone();
+        self.ui(move |ui| {
             let on = !ui.stream_fullscreen();
             ui.set_window_fullscreen(on);
             ui.set_stream_fullscreen(on);
+            // The way back: the host gets every other key.
+            if let (true, Some(menu)) = (on, menu) {
+                c.toast(format!("Full screen. {menu} opens the menu."));
+            }
         });
     }
 
@@ -2048,6 +2652,45 @@ impl Controller {
     }
 }
 
+/// The notice when the stream runs in another codec than the one chosen in
+/// Settings: which side lacks it, and what plays instead. `formats` are the
+/// ones the decoder takes.
+fn codec_notice(
+    chosen: CodecPreference,
+    used: VideoCodec,
+    formats: &[VideoFormat],
+    mode: &str,
+    decoder: &str,
+) -> Option<String> {
+    let label = |codec| match codec {
+        VideoCodec::H264 => CodecPreference::H264.label(),
+        VideoCodec::Hevc => CodecPreference::Hevc.label(),
+        VideoCodec::Av1 => CodecPreference::Av1.label(),
+        VideoCodec::PyroWave => CodecPreference::PyroWave.label(),
+    };
+    // H.264 has no HDR: with it chosen, another codec is what HDR takes.
+    let wanted = match chosen {
+        CodecPreference::Hevc => VideoCodec::Hevc,
+        CodecPreference::Av1 => VideoCodec::Av1,
+        CodecPreference::Auto | CodecPreference::H264 | CodecPreference::PyroWave => return None,
+    };
+    if used == wanted {
+        return None;
+    }
+    let (wanted_name, used_name) = (label(wanted), label(used));
+    let why = if formats.iter().any(|f| f.codec == wanted) {
+        format!("The host doesn't offer {wanted_name} for this stream")
+    } else {
+        format!("This device has no {wanted_name} decoder for {mode}")
+    };
+    let software = if decoder.contains("software") {
+        ", decoded in software"
+    } else {
+        ""
+    };
+    Some(format!("{why}. Streaming in {used_name}{software}."))
+}
+
 /// The short notice when Vulkan Video decoding was asked for but another
 /// decoder runs (the log says why). With HDR on, that is usually because
 /// the other one decodes 10-bit.
@@ -2063,6 +2706,31 @@ fn vulkan_decode_notice(requested: bool, hdr: bool, decoder: &str) -> Option<Str
 
 #[cfg(test)]
 mod tests {
+
+    #[test]
+    fn another_codec_than_the_chosen_one_is_explained() {
+        use super::{CodecPreference, VideoCodec, VideoFormat, codec_notice};
+        let format = |codec| VideoFormat {
+            codec,
+            ten_bit: false,
+            yuv444: false,
+        };
+        let h264 = [format(VideoCodec::H264)];
+        let both = [format(VideoCodec::Hevc), format(VideoCodec::H264)];
+        let notice =
+            |chosen, used, formats: &[_], decoder| codec_notice(chosen, used, formats, "2560×1440 at 120 fps", decoder);
+        assert_eq!(
+            notice(CodecPreference::Hevc, VideoCodec::H264, &h264, "OpenH264 (software)").as_deref(),
+            Some("This device has no HEVC decoder for 2560×1440 at 120 fps. Streaming in H.264, decoded in software.")
+        );
+        assert_eq!(
+            notice(CodecPreference::Hevc, VideoCodec::H264, &both, "VA-API (hardware)").as_deref(),
+            Some("The host doesn't offer HEVC for this stream. Streaming in H.264.")
+        );
+        for chosen in [CodecPreference::Auto, CodecPreference::H264, CodecPreference::Hevc] {
+            assert_eq!(notice(chosen, VideoCodec::Hevc, &both, "VA-API (hardware)"), None);
+        }
+    }
 
     #[test]
     fn a_vulkan_decode_fallback_gets_a_notice() {
@@ -2117,6 +2785,21 @@ mod tests {
     }
 
     #[test]
+    fn statistics_say_how_ten_bit_video_is_shown() {
+        let sample = StatsSample::default();
+        let line = |shown| super::format_stats("1920×1080 Hevc", shown, &sample, StatsLayout::Vertical);
+        assert_eq!(line(None).lines().nth(1), Some("0 fps"));
+        for (shown, text) in [
+            (TenBitShown::Hdr, "HDR"),
+            (TenBitShown::ToneMapped, "HDR shown as SDR"),
+            (TenBitShown::Sdr, "10-bit SDR"),
+        ] {
+            let line = line(Some(shown));
+            assert_eq!(line.lines().take(2).collect::<Vec<_>>(), ["1920×1080 Hevc", text]);
+        }
+    }
+
+    #[test]
     fn hdr_notice_distinguishes_ten_bit_video_from_hdr10_and_dynamic_metadata() {
         let mut status = super::HdrStatus {
             requested: VideoRange::Hdr,
@@ -2160,13 +2843,36 @@ mod tests {
         let mut swallowed = HashSet::new();
         let q = b'Q' as u16;
         assert_eq!(
-            route_key(&keys, &mut swallowed, q, true, ALL),
+            route_key(&keys, &mut swallowed, q, None, true, ALL),
             KeyRoute::Run(ShortcutAction::Disconnect)
         );
         // Released after the modifiers: still not for the host.
-        assert_eq!(route_key(&keys, &mut swallowed, q, false, NONE), KeyRoute::Swallow);
-        assert_eq!(route_key(&keys, &mut swallowed, q, true, NONE), KeyRoute::Host);
-        assert_eq!(route_key(&keys, &mut swallowed, q, false, NONE), KeyRoute::Host);
+        assert_eq!(
+            route_key(&keys, &mut swallowed, q, None, false, NONE),
+            KeyRoute::Swallow
+        );
+        assert_eq!(route_key(&keys, &mut swallowed, q, None, true, NONE), KeyRoute::Host);
+        assert_eq!(route_key(&keys, &mut swallowed, q, None, false, NONE), KeyRoute::Host);
+    }
+
+    #[test]
+    fn the_menu_has_a_shortcut_of_its_own() {
+        use hestia_core::stream::input::vk;
+        let keys = Shortcuts::default();
+        let mut swallowed = HashSet::new();
+        let m = b'M' as u16;
+        assert_eq!(
+            route_key(&keys, &mut swallowed, m, None, true, ALL),
+            KeyRoute::Run(ShortcutAction::Menu)
+        );
+        assert_eq!(
+            route_key(&keys, &mut swallowed, m, None, false, NONE),
+            KeyRoute::Swallow
+        );
+        // Keys the desktop hands over are the host's like any other.
+        for key in [vk::TAB, vk::LWIN, vk::ESCAPE] {
+            assert_eq!(route_key(&keys, &mut swallowed, key, None, true, NONE), KeyRoute::Host);
+        }
     }
 
     #[test]
@@ -2175,12 +2881,12 @@ mod tests {
         let mut swallowed = HashSet::new();
         let s = b'S' as u16;
         assert_eq!(
-            route_key(&keys, &mut swallowed, s, true, ALL),
+            route_key(&keys, &mut swallowed, s, None, true, ALL),
             KeyRoute::Run(ShortcutAction::Stats)
         );
         // Its release went to another window; then S is typed on its own.
-        assert_eq!(route_key(&keys, &mut swallowed, s, true, NONE), KeyRoute::Host);
-        assert_eq!(route_key(&keys, &mut swallowed, s, false, NONE), KeyRoute::Host);
+        assert_eq!(route_key(&keys, &mut swallowed, s, None, true, NONE), KeyRoute::Host);
+        assert_eq!(route_key(&keys, &mut swallowed, s, None, false, NONE), KeyRoute::Host);
     }
 
     fn radio(bluetooth: &str, outputs: &str, wifi: &str) -> Vec<(String, String)> {

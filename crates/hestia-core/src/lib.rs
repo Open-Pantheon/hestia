@@ -22,6 +22,7 @@ pub mod shortcuts;
 pub mod store;
 pub mod wol;
 
+use std::collections::HashMap;
 use std::path::PathBuf;
 use std::sync::{Arc, Mutex, mpsc};
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
@@ -33,8 +34,8 @@ use hestia_api::{
 use hestia_crypto::{ClientIdentity, pem};
 use hestia_discovery::{DiscoveredHost, netif};
 use hestia_nvhttp::{
-    AppInfo, AudioConfig, DEFAULT_HTTP_PORT, DEFAULT_HTTPS_PORT, LaunchRequest, LaunchResponse, NvHttpClient,
-    PairingOutcome, PairingPin, ServerInfo, launch::MediaMirrorRequest,
+    AppInfo, AudioConfig, DEFAULT_HTTP_PORT, DEFAULT_HTTPS_PORT, LAUNCH_TIMEOUT, LaunchRequest, LaunchResponse,
+    NvHttpClient, PairingOutcome, PairingPin, ServerInfo, TlsSessions, launch::MediaMirrorRequest,
 };
 use log::{info, warn};
 use serde::{Deserialize, Serialize};
@@ -370,6 +371,24 @@ pub struct LaunchedSession {
     pub settings: StreamSettings,
 }
 
+/// The address a session connects to.
+fn session_ip(url: &stream::SessionUrl) -> Option<std::net::IpAddr> {
+    use std::net::ToSocketAddrs;
+    url.host.parse().ok().or_else(|| {
+        let mut addresses = (url.host.as_str(), url.port).to_socket_addrs().ok()?;
+        addresses.next().map(|a| a.ip())
+    })
+}
+
+/// Whether the host is this very computer. Its desktop would hand the input
+/// it gets back to our own window, which would send it again, without end,
+/// and it would record the sound we play. `HESTIA_SAME_PC_INPUT=1` treats it
+/// like any other host, for a session with its own desktop, input and sound.
+pub fn host_is_this_pc(url: &stream::SessionUrl) -> bool {
+    session_ip(url).is_some_and(|ip| netif::is_own(ip, &netif::local_addresses()))
+        && std::env::var_os("HESTIA_SAME_PC_INPUT").is_none_or(|v| v != "1")
+}
+
 /// Owns the host-side preparation while the data plane is being opened.
 pub struct StreamHost {
     // Keep the already paired client so cleanup needs only one API call.
@@ -384,8 +403,16 @@ impl StreamHost {
         audio: Box<dyn stream::AudioSink>,
         listener: Arc<dyn stream::SessionListener>,
     ) -> std::result::Result<ManagedStream, stream::StreamError> {
+        let view_only = host_is_this_pc(&config.session_url);
+        if view_only {
+            info!("the host is this PC: showing the picture without input or sound");
+        }
         let stream = stream::StreamSession::start(config, video, audio, listener)?;
-        Ok(ManagedStream { _host: self, stream })
+        Ok(ManagedStream {
+            _host: self,
+            stream,
+            view_only,
+        })
     }
 }
 
@@ -408,6 +435,7 @@ pub struct SessionTotals {
 pub struct ManagedStream {
     _host: StreamHost,
     stream: stream::StreamSession,
+    view_only: bool,
 }
 
 /// The agreed media formats and encryption state, independent of the handshake.
@@ -450,8 +478,16 @@ impl ManagedStream {
         add_negotiated_to_report(self.stream.negotiated(), report);
     }
 
+    /// The host is this PC, so it gets no keyboard, mouse, touch or
+    /// controller input ([`Self::send_input`] drops it).
+    pub fn view_only(&self) -> bool {
+        self.view_only
+    }
+
     pub fn send_input(&self, event: &stream::InputEvent) {
-        self.stream.send_input(event);
+        if !self.view_only {
+            self.stream.send_input(event);
+        }
     }
 
     pub fn request_keyframe(&self) {
@@ -470,6 +506,33 @@ impl ManagedStream {
         SessionTotals {
             video: video.as_deref().map(report::VideoTransportStats::from),
             audio: audio.as_deref().map(report::AudioTransportStats::from),
+        }
+    }
+}
+
+/// How long a launch waits for the host to give up an earlier one whose stream
+/// never connected: a little over the host's own 10 s.
+const LAUNCH_PENDING_WAIT: Duration = Duration::from_secs(12);
+
+/// Asks the host to start (`attempt`) once it isn't waiting for an earlier
+/// launch's stream, and never after the launch stopped being `wanted`: the
+/// host would start an app nobody asked for any more.
+fn launch_when_free(
+    wanted: &dyn Fn() -> bool,
+    patience: Duration,
+    mut attempt: impl FnMut() -> hestia_nvhttp::Result<LaunchResponse>,
+) -> Result<LaunchResponse> {
+    let deadline = Instant::now() + patience;
+    loop {
+        if !wanted() {
+            return Err(CoreError::Invalid("cancelled".into()));
+        }
+        match attempt() {
+            Err(e) if e.is_launch_pending() && Instant::now() < deadline => {
+                info!("the host still waits for an earlier launch; trying again");
+                std::thread::sleep((patience / 20).min(Duration::from_millis(600)));
+            }
+            answer => return Ok(answer?),
         }
     }
 }
@@ -551,16 +614,9 @@ impl LaunchedSession {
         let mut session_url = SessionUrl::parse(&self.response.session_url, &self.host.address)
             .map_err(|e| CoreError::Invalid(format!("bad session URL {:?}: {e}", self.response.session_url)))?;
         if let Some(peer) = self.response.authenticated_peer {
-            session_url.use_authenticated_peer(&self.host.address, peer);
+            session_url.use_authenticated_peer(peer);
         }
-        let remote_ip = session_url.host.parse::<std::net::IpAddr>().ok().or_else(|| {
-            use std::net::ToSocketAddrs;
-            (session_url.host.as_str(), session_url.port)
-                .to_socket_addrs()
-                .ok()?
-                .next()
-                .map(|a| a.ip())
-        });
+        let remote_ip = session_ip(&session_url);
         // On a network we're attached to (an IPv6 global address of the home
         // network included), the stream stays local.
         let streaming_remotely =
@@ -577,7 +633,12 @@ impl LaunchedSession {
             .iter()
             .copied()
             .filter(|f| (f.codec == VideoCodec::PyroWave) == (preferred == Some(VideoCodec::PyroWave)))
-            .filter(|f| self.request.hdr || !f.ten_bit)
+            .filter(|f| match f.codec {
+                // The host's display may be in HDR by now, and an 8-bit
+                // stream of that has wrong colours: 10-bit or nothing.
+                VideoCodec::PyroWave if self.request.hdr => f.ten_bit && self.server_info.pyrowave_hdr10,
+                _ => self.request.hdr || !f.ten_bit,
+            })
             .collect();
         video_formats.sort_by_key(|f| (!f.ten_bit, preferred.is_some_and(|codec| f.codec != codec)));
         if video_formats.is_empty() {
@@ -591,6 +652,7 @@ impl LaunchedSession {
             height: self.request.height,
             fps: self.request.fps,
             bitrate_kbps: self.settings.bitrate_kbps,
+            metered_cap_kbps: self.settings.metered_cap_kbps,
             packet_size: if streaming_remotely {
                 StreamConfig::WAN_PACKET_SIZE
             } else {
@@ -609,6 +671,7 @@ impl LaunchedSession {
             remote_input_key_id: self.request.remote_input_key_id,
             streaming_remotely,
             show_video_through_loss: self.settings.show_video_through_loss,
+            cursor_mode: self.settings.draw_host_cursor,
         })
     }
 }
@@ -661,6 +724,17 @@ fn check_prepare_limits(limits: &hestia_api::Limits, s: &StreamSettings) -> std:
     Ok(())
 }
 
+/// The rate a session preparation names. Hermes 0.8 refuses the zero that
+/// stands for the adaptive bitrate, and without a preparation it doesn't
+/// learn the launch mode. It doesn't use the number: the stream asks for its
+/// own rate later.
+fn prepare_bitrate_kbps(s: &StreamSettings) -> u32 {
+    match s.bitrate_kbps {
+        0 => StreamSettings::suggested_bitrate_kbps(s.width, s.height, s.fps),
+        kbps => kbps,
+    }
+}
+
 /// Facts about this device that go into Hermes' session preparation.
 #[derive(Debug, Clone)]
 pub struct DeviceInfo {
@@ -696,6 +770,10 @@ pub struct HestiaClient {
     identity: Arc<ClientIdentity>,
     hosts: Mutex<Vec<HostRecord>>,
     settings: Mutex<StreamSettings>,
+    /// TLS tickets per host, kept for the life of the pin: hosts are polled
+    /// repeatedly (serverinfo, clipboard) through fresh clients, and without a
+    /// shared cache every one of those requests runs a full mTLS handshake.
+    tls_sessions: Mutex<HashMap<String, (Vec<u8>, TlsSessions)>>,
 }
 
 fn now_secs() -> u64 {
@@ -734,6 +812,7 @@ impl HestiaClient {
             identity: Arc::new(identity),
             hosts: Mutex::new(hosts),
             settings: Mutex::new(settings),
+            tls_sessions: Mutex::new(HashMap::new()),
         })
     }
 
@@ -1126,6 +1205,24 @@ impl HestiaClient {
         NvHttpClient::new(address.address.clone(), address.http_port, self.identity.clone())
             .with_https_port(record.https_port)
             .with_server_cert(record.server_cert_der())
+            .with_session_store(self.tls_sessions(record))
+    }
+
+    /// The ticket cache for a host, valid while its pinned certificate is the
+    /// same. Re-pairing starts a new one, so an old ticket can't resume a
+    /// connection to a host that changed its certificate.
+    fn tls_sessions(&self, record: &HostRecord) -> TlsSessions {
+        let Some(cert) = record.server_cert_der() else {
+            return hestia_nvhttp::tls::session_cache();
+        };
+        let mut cache = self.tls_sessions.lock().unwrap_or_else(|e| e.into_inner());
+        let entry = cache
+            .entry(record.id.clone())
+            .or_insert_with(|| (cert.clone(), hestia_nvhttp::tls::session_cache()));
+        if entry.0 != cert {
+            *entry = (cert.clone(), hestia_nvhttp::tls::session_cache());
+        }
+        entry.1.clone()
     }
 
     /// Asks every known address of the host for `/serverinfo` at once and
@@ -1499,7 +1596,7 @@ impl HestiaClient {
         device: &DeviceInfo,
         settings: StreamSettings,
     ) -> Result<LaunchedSession> {
-        self.launch_with_video(id, app_id, device, |_| Ok((settings, ())))
+        self.launch_with_video(id, app_id, device, &|| true, |_| Ok((settings, ())))
             .map(|(session, ())| session)
     }
 
@@ -1510,9 +1607,34 @@ impl HestiaClient {
         id: &str,
         app_id: u32,
         device: &DeviceInfo,
+        wanted: &dyn Fn() -> bool,
         select: impl FnOnce(&ServerInfo) -> Result<(StreamSettings, T)>,
     ) -> Result<(LaunchedSession, T)> {
-        self.launch_with_video_options(id, app_id, device, MediaMirrorRequest::Off, select)
+        self.launch_with_video_options(id, app_id, device, MediaMirrorRequest::Off, wanted, select)
+    }
+
+    /// [`launch_with_video`](Self::launch_with_video) that waits only
+    /// `answer_within` for the host to start or resume the app. Below
+    /// [`LAUNCH_TIMEOUT`] the caller also asks again itself, so a host busy
+    /// with an earlier launch is an error right away.
+    pub fn launch_with_video_within<T>(
+        &self,
+        id: &str,
+        app_id: u32,
+        device: &DeviceInfo,
+        wanted: &dyn Fn() -> bool,
+        answer_within: Duration,
+        select: impl FnOnce(&ServerInfo) -> Result<(StreamSettings, T)>,
+    ) -> Result<(LaunchedSession, T)> {
+        self.launch_within(
+            id,
+            app_id,
+            device,
+            MediaMirrorRequest::Off,
+            wanted,
+            answer_within,
+            select,
+        )
     }
 
     /// Opt in to an experimental mirrored media offer for this launch only.
@@ -1524,8 +1646,10 @@ impl HestiaClient {
         device: &DeviceInfo,
         settings: StreamSettings,
     ) -> Result<LaunchedSession> {
-        self.launch_with_video_options(id, app_id, device, MediaMirrorRequest::Native, |_| Ok((settings, ())))
-            .map(|(session, ())| session)
+        self.launch_with_video_options(id, app_id, device, MediaMirrorRequest::Native, &|| true, |_| {
+            Ok((settings, ()))
+        })
+        .map(|(session, ())| session)
     }
 
     /// Request a media offer for one enrolled browser while starting a GameStream session.
@@ -1537,9 +1661,14 @@ impl HestiaClient {
         settings: StreamSettings,
         public_key: [u8; 65],
     ) -> Result<LaunchedSession> {
-        self.launch_with_video_options(id, app_id, device, MediaMirrorRequest::Browser(public_key), |_| {
-            Ok((settings, ()))
-        })
+        self.launch_with_video_options(
+            id,
+            app_id,
+            device,
+            MediaMirrorRequest::Browser(public_key),
+            &|| true,
+            |_| Ok((settings, ())),
+        )
         .map(|(session, ())| session)
     }
 
@@ -1557,6 +1686,7 @@ impl HestiaClient {
             app_id,
             device,
             MediaMirrorRequest::BrowserGamepad(public_key),
+            &|| true,
             |_| Ok((settings, ())),
         )
         .map(|(session, ())| session)
@@ -1568,6 +1698,20 @@ impl HestiaClient {
         app_id: u32,
         device: &DeviceInfo,
         media_mirror: MediaMirrorRequest,
+        wanted: &dyn Fn() -> bool,
+        select: impl FnOnce(&ServerInfo) -> Result<(StreamSettings, T)>,
+    ) -> Result<(LaunchedSession, T)> {
+        self.launch_within(id, app_id, device, media_mirror, wanted, LAUNCH_TIMEOUT, select)
+    }
+
+    fn launch_within<T>(
+        &self,
+        id: &str,
+        app_id: u32,
+        device: &DeviceInfo,
+        media_mirror: MediaMirrorRequest,
+        wanted: &dyn Fn() -> bool,
+        answer_within: Duration,
         select: impl FnOnce(&ServerInfo) -> Result<(StreamSettings, T)>,
     ) -> Result<(LaunchedSession, T)> {
         let record = self.host(id)?;
@@ -1575,6 +1719,7 @@ impl HestiaClient {
             return Err(CoreError::Host(hestia_nvhttp::NvHttpError::NotPaired));
         }
         let mut client = self.nvhttp(&record);
+        client.set_launch_timeout(answer_within);
         // The paired GameStream and Hestia API listeners are independent.
         // Start the read-only probe now, but validate server info and select
         // video settings before using it to prepare anything on the host.
@@ -1584,7 +1729,12 @@ impl HestiaClient {
             .spawn(move || HestiaApi::new(&probe_client).capabilities());
         let mut server_info = client.server_info()?;
         if !server_info.paired {
-            return Err(CoreError::Host(hestia_nvhttp::NvHttpError::NotPaired));
+            return Err(CoreError::Host(match server_info.secure_error.take() {
+                // HTTPS did not answer, so the reply came over plain HTTP,
+                // which never says paired.
+                Some(why) => hestia_nvhttp::NvHttpError::Io(std::io::Error::other(why)),
+                None => hestia_nvhttp::NvHttpError::NotPaired,
+            }));
         }
         if server_info.is_busy() && server_info.current_game != app_id {
             return Err(CoreError::Invalid(
@@ -1594,7 +1744,7 @@ impl HestiaClient {
 
         let (settings, video) = select(&server_info)?;
         if settings.codec == CodecPreference::PyroWave {
-            if settings.video_range.is_hdr() {
+            if settings.video_range.is_hdr() && !server_info.pyrowave_hdr10 {
                 return Err(CoreError::Invalid(
                     "PyroWave requires SDR. Turn off HDR in stream settings.".into(),
                 ));
@@ -1636,11 +1786,18 @@ impl HestiaClient {
                 }
             };
 
-        let response = if server_info.is_busy() {
-            client.resume(&request)
+        let patience = if answer_within < LAUNCH_TIMEOUT {
+            Duration::ZERO
         } else {
-            client.launch(&request)
-        }
+            LAUNCH_PENDING_WAIT
+        };
+        let response = launch_when_free(wanted, patience, || {
+            if server_info.is_busy() {
+                client.resume(&request)
+            } else {
+                client.launch(&request)
+            }
+        })
         .inspect_err(|_| {
             if prepared.is_some() {
                 release_hermes_session(&client);
@@ -1703,7 +1860,7 @@ impl HestiaClient {
                 requested_height: settings.height,
                 requested_fps: settings.fps,
                 codec: settings.codec.api_name().into(),
-                bitrate_kbps: settings.bitrate_kbps,
+                bitrate_kbps: prepare_bitrate_kbps(settings),
                 hdr_mode: if hdr { "hdr" } else { "sdr" }.into(),
                 scale_factor: if features.scale_factor {
                     settings.scale_factor
@@ -1796,7 +1953,19 @@ impl HestiaClient {
 
 /// Adds the stream parameters a session asked for to a report.
 pub fn add_stream_config_to_report(c: &hestia_stream::StreamConfig, decoder: &str, r: &mut report::StreamReport) {
-    r.field("Stream", "RTSP", &c.session_url.raw);
+    // The address actually dialed, then the host's URL, which can name its
+    // private address behind a port forward.
+    let url = &c.session_url;
+    let target = url.address();
+    r.field(
+        "Stream",
+        "RTSP",
+        if url.raw.is_empty() {
+            target
+        } else {
+            format!("{target} (host sent {})", url.raw)
+        },
+    );
     r.field("Stream", "decoder", decoder);
     r.field("Stream", "offered formats", format!("{:?}", c.video_formats));
     r.field("Stream", "packet size", c.packet_size);
@@ -1904,6 +2073,18 @@ mod tests {
         s.width = 8000;
         assert!(check_prepare_limits(&limits, &s).is_err());
         assert_eq!(check_prepare_limits(&hestia_api::Limits::default(), &s), Ok(()));
+    }
+
+    #[test]
+    fn hermes_prepare_never_names_a_zero_bitrate() {
+        let mut s = StreamSettings {
+            bitrate_kbps: 35_000,
+            ..Default::default()
+        };
+        assert_eq!(prepare_bitrate_kbps(&s), 35_000);
+        s.bitrate_kbps = 0; // adaptive
+        (s.width, s.height, s.fps) = (1920, 1080, 60);
+        assert_eq!(prepare_bitrate_kbps(&s), 20_000);
     }
     use hestia_stream::{StreamConfig, VideoCodec, VideoFormat};
 
@@ -2048,6 +2229,27 @@ mod tests {
     }
 
     #[test]
+    fn an_hdr_launch_offers_pyrowave_in_ten_bits_only() {
+        let pyro = VideoFormat {
+            codec: VideoCodec::PyroWave,
+            ..H264
+        };
+        let ten = VideoFormat { ten_bit: true, ..pyro };
+        let offered = |hdr, capable, formats: &[VideoFormat]| {
+            let mut launched = session("", CodecPreference::PyroWave);
+            launched.request.hdr = hdr;
+            launched.server_info.pyrowave_hdr10 = capable;
+            launched.stream_config(formats).ok().map(|c| c.video_formats)
+        };
+        assert_eq!(offered(true, true, &[pyro, ten, HEVC10]), Some(vec![ten]));
+        assert_eq!(offered(true, true, &[pyro]), None);
+        assert_eq!(offered(true, false, &[pyro, ten]), None);
+        for capable in [true, false] {
+            assert_eq!(offered(false, capable, &[pyro, ten]), Some(vec![pyro]));
+        }
+    }
+
+    #[test]
     fn host_records_saved_before_addresses_load() {
         let json = r#"{"id":"UUID","name":"cachy","address":"192.168.0.10","http_port":47989,"manual":true}"#;
         let record: HostRecord = serde_json::from_str(json).unwrap();
@@ -2071,6 +2273,29 @@ mod tests {
         );
 
         assert!(session("", CodecPreference::Auto).stream_config(&[HEVC10]).is_err());
+    }
+
+    #[test]
+    fn stream_through_a_port_forward_uses_the_address_that_answered() {
+        // Through a port forward, the host reports its private LAN address.
+        let mut s = session("rtspenc://192.168.1.20:48010", CodecPreference::Auto);
+        s.host.address = "203.0.113.9".into();
+        s.response.authenticated_peer = Some("203.0.113.9:47984".parse().unwrap());
+        let c = s.stream_config(&[H264]).unwrap();
+        assert_eq!(
+            (c.session_url.host.as_str(), c.session_url.port),
+            ("203.0.113.9", 48010)
+        );
+        assert!(c.session_url.encrypted);
+        assert!(c.streaming_remotely);
+        let mut r = report::StreamReport::new("Desktop", 0);
+        add_stream_config_to_report(&c, "test", &mut r);
+        assert!(
+            r.render()
+                .contains("203.0.113.9:48010 (host sent rtspenc://192.168.1.20:48010)"),
+            "{}",
+            r.render()
+        );
     }
 }
 
@@ -2242,6 +2467,50 @@ mod host_records {
     }
 
     #[test]
+    fn a_launch_reports_the_network_error_of_https_not_a_missing_pairing() {
+        use std::io::{Read, Write};
+        use std::net::TcpListener;
+
+        let dir = test_dir("launch-secure-error");
+        let http = TcpListener::bind(("127.0.0.1", 0)).unwrap();
+        // Closed again at once: nothing answers on the HTTPS port.
+        let https_port = TcpListener::bind(("127.0.0.1", 0))
+            .unwrap()
+            .local_addr()
+            .unwrap()
+            .port();
+        let mut saved = host("A", "127.0.0.1");
+        saved.http_port = http.local_addr().unwrap().port();
+        saved.addresses = vec![HostAddress::new("127.0.0.1", saved.http_port)];
+        saved.https_port = https_port;
+        let core = HestiaClient::open(&dir).unwrap();
+        saved.server_cert_pem = Some(core.identity.cert_pem());
+        core.update_hosts(|hosts| hosts.push(saved)).unwrap();
+        std::thread::spawn(move || {
+            for mut socket in http.incoming().flatten() {
+                let _ = socket.read(&mut [0; 4096]);
+                let body = format!(
+                    "<root status_code=\"200\"><HttpsPort>{https_port}</HttpsPort><PairStatus>0</PairStatus></root>"
+                );
+                let _ = write!(
+                    socket,
+                    "HTTP/1.1 200 OK\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
+                    body.len()
+                );
+            }
+        });
+
+        let Err(error) = core.launch("A", 1, &DeviceInfo::default()) else {
+            panic!("there is nothing to launch on");
+        };
+        assert!(
+            matches!(&error, CoreError::Host(hestia_nvhttp::NvHttpError::Io(_))),
+            "{error}"
+        );
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
     fn adding_connections_keeps_one_paired_host_after_reopening() {
         let dir = test_dir("paired-host-connections");
         let core = HestiaClient::open(&dir).unwrap();
@@ -2409,6 +2678,63 @@ mod host_records {
         let mut hosts = vec![host("OTHER", "192.168.0.20")];
         store_merged(&mut hosts, "gone", host("NEW", "192.168.0.30"));
         assert_eq!(hosts.len(), 2);
+    }
+
+    #[test]
+    fn a_launch_waits_for_an_earlier_one_and_never_outlives_its_cancel() {
+        use hestia_nvhttp::NvHttpError;
+        let pending = || {
+            Err(NvHttpError::Host {
+                code: 503,
+                message: "Another client is still completing its RTSP handshake. Please retry.".into(),
+            })
+        };
+        let started = || {
+            Ok(LaunchResponse {
+                session_url: "rtsp://192.0.2.1:48010".into(),
+                resumed: false,
+                codec_mode_support: None,
+                authenticated_peer: None,
+                strict_gpu_only: false,
+                webtransport_media: None,
+                browser_media: None,
+            })
+        };
+        let patience = Duration::from_millis(200);
+
+        let mut asked = 0;
+        let answer = launch_when_free(&|| true, patience, || {
+            asked += 1;
+            if asked < 3 { pending() } else { started() }
+        });
+        assert!(answer.is_ok());
+        assert_eq!(asked, 3);
+
+        // The host's answer once it takes too long, or for anything else.
+        let refused = launch_when_free(&|| true, patience, pending).unwrap_err();
+        assert!(refused.to_string().contains("RTSP handshake"), "{refused}");
+        let mut asked = 0;
+        let refused = launch_when_free(&|| true, patience, || {
+            asked += 1;
+            Err(NvHttpError::Host {
+                code: 503,
+                message: "No capture backend.".into(),
+            })
+        });
+        assert!(refused.is_err());
+        assert_eq!(asked, 1);
+
+        // Cancelled before the first request, then while waiting.
+        assert!(launch_when_free(&|| false, patience, || panic!("asked the host to start")).is_err());
+        let wanted = std::cell::Cell::new(true);
+        let mut asked = 0;
+        let cancelled = launch_when_free(&|| wanted.get(), patience, || {
+            asked += 1;
+            wanted.set(false);
+            pending()
+        });
+        assert_eq!(cancelled.unwrap_err().to_string(), "cancelled");
+        assert_eq!(asked, 1);
     }
 
     #[test]

@@ -24,9 +24,9 @@ use ndk::hardware_buffer::HardwareBufferUsage;
 
 use crate::DirectPacing;
 use crate::color::{Colorimetry, Yuv420, yuv420_to_rgba};
-use crate::decode::{DecodeStats, DecodedFrame, FrameBuffer, FrameDecoder, FrameTiming};
-use crate::gpu_video::{GpuOutput, GpuPicture, SharedReader};
-use crate::native_picture::NativePicture;
+use crate::decode::{DecodeStats, DecodedFrame, FrameBuffer, FrameDecoder, FrameTiming, LiveOutput};
+use crate::gpu_video::{GpuOutput, GpuPicture, PlaneLayout, ReaderPicture, SharedReader};
+use crate::native_picture::{NativePicture, PlanarPicture, PlanePool};
 use crate::pacing::{DisplaySlot, ReleaseSchedule, VsyncClock};
 use crate::{EncodedFrame, VideoFormat};
 
@@ -41,9 +41,7 @@ use crate::{EncodedFrame, VideoFormat};
 const INPUT_WAIT: Duration = Duration::from_millis(500);
 const INPUT_RETRY: Duration = Duration::from_millis(4);
 const OUTPUT_POLL: Duration = Duration::from_millis(2);
-/// How far past the next refresh paced pictures may queue: one refresh at
-/// 60 Hz for Balanced, three for Smoothest.
-const BALANCED_QUEUE_NS: i64 = 17_000_000;
+/// How far past the next refresh Smoothest pacing may queue pictures.
 const SMOOTHEST_QUEUE_NS: i64 = 50_000_000;
 const SLOW_OUTPUT_POLL: Duration = Duration::from_millis(8);
 const FAST_POLL_WINDOW: Duration = Duration::from_millis(50);
@@ -68,6 +66,37 @@ fn monotonic_ns() -> i64 {
     let mut now: libc::timespec = unsafe { std::mem::zeroed() };
     unsafe { libc::clock_gettime(libc::CLOCK_MONOTONIC, &mut now) };
     now.tv_sec as i64 * 1_000_000_000 + now.tv_nsec as i64
+}
+
+/// What the codec's crop says about the frame it decoded. An encoder can
+/// carry a wider picture than the one it shows, padded to a macroblock or a
+/// level boundary, and the crop names the part that is the image. Saying so
+/// once per stream keeps a host that encodes 4096x2160 and shows 3840x2160
+/// from looking like a client that chopped the picture or letterboxed it.
+/// Empty when the crop is the whole frame, which is the usual case.
+fn crop_note(format: &MediaFormat) -> String {
+    let (Some(left), Some(top), Some(right), Some(bottom)) = (
+        format.i32("crop-left"),
+        format.i32("crop-top"),
+        format.i32("crop-right"),
+        format.i32("crop-bottom"),
+    ) else {
+        return String::new();
+    };
+    let width = format.i32("width").unwrap_or(0);
+    let height = format.i32("height").unwrap_or(0);
+    if left == 0 && top == 0 && right + 1 == width && bottom + 1 == height {
+        return String::new();
+    }
+    format!(
+        " in a {}x{} coded frame, cropped at {},{}-{},{}",
+        right + 1,
+        bottom + 1,
+        left,
+        top,
+        right,
+        bottom
+    )
 }
 
 // MediaCodecInfo.CodecCapabilities colour formats.
@@ -167,9 +196,26 @@ struct Running {
     direct: Option<(u64, Option<NativeWindow>)>,
     direct_measurement: Option<crate::direct_video::Measurement>,
     pacing: Option<(VsyncClock, ReleaseSchedule)>,
+    /// Which pacing design this run uses: Balanced drains with the
+    /// advancing schedule, Smoothest keeps the bounded queue.
+    pacing_mode: DirectPacing,
     /// Paced output: how far past the next refresh pictures may queue.
     queue_limit_ns: i64,
     hdr_metadata: Option<HdrStaticMetadata>,
+    /// Image-reader output that can hand its planes to a renderer: that
+    /// renderer, plus the plane storage that circulates with its pictures.
+    /// The renderer is asked again per picture, because it comes and goes with
+    /// the window.
+    planes: Option<(Arc<GpuOutput>, Arc<PlanePool>)>,
+    /// Whether the last picture went out as planes rather than RGBA, which
+    /// changes the name in the stream report.
+    gpu_colour: bool,
+    /// Whether the first picture already said where the colour conversion
+    /// runs; that is worth one line per decoder run, not one per frame.
+    planar_reported: bool,
+    /// Diagnostic logs already emitted for pictures the codec produced
+    /// whose pts matched no fed frame (first few only).
+    unmatched_logged: u32,
 }
 
 // SAFETY: see the type's documentation.
@@ -449,13 +495,25 @@ impl MediaCodecDecoder {
             .as_ref()
             .filter(|_| direct.is_some())
             .map(|stats| crate::direct_video::measure(&codec, stats.clone(), fps));
+        // Image-reader output only, and only while the renderer is up: the
+        // planes it hands over are drawn as they are, so nothing converts
+        // them on the CPU.
+        let planes = self
+            .gpu_output
+            .clone()
+            .filter(|_| output == Output::Images)
+            .map(|output| (output, Arc::new(PlanePool::default())));
         codec.start().map_err(|e| format!("start {mime}: {e:?}"))?;
         let paced = direct.is_some() && self.pacing != DirectPacing::Immediate;
         let pacing = paced.then(|| (VsyncClock::start(), ReleaseSchedule::default()));
         let (queue_limit_ns, pacing_label) = match self.pacing {
             _ if !paced => (0, ""),
             DirectPacing::Smoothest => (SMOOTHEST_QUEUE_NS, ", Smoothest pacing"),
-            _ => (BALANCED_QUEUE_NS, ", Balanced pacing"),
+            // Balanced always drains; it has no queue to limit.
+            DirectPacing::Balanced => (0, ", Balanced pacing"),
+            // Immediate never reaches here (paced is false for it); the arm
+            // keeps the match total.
+            DirectPacing::Immediate => (0, ""),
         };
         info!(
             "MediaCodec {} {w}x{h}@{fps} started ({output:?} output{pacing_label})",
@@ -476,8 +534,13 @@ impl MediaCodecDecoder {
             direct: direct.map(|(generation, window)| (generation, Some(window))),
             direct_measurement,
             pacing,
+            pacing_mode: self.pacing,
             queue_limit_ns,
             hdr_metadata: None,
+            planes,
+            gpu_colour: false,
+            planar_reported: false,
+            unmatched_logged: 0,
         })
     }
 
@@ -486,7 +549,11 @@ impl MediaCodecDecoder {
         media.set_str("mime", mime);
         media.set_i32("width", w);
         media.set_i32("height", h);
-        media.set_i32("max-input-size", (w * h).max(1 << 20));
+        // One access unit must fit whole. A host IDR measured 2.2 MB on a
+        // 4K/60 stream, and the host sizes its rate-limit buffer by bitrate,
+        // not pixels, so a lower-resolution high-bitrate stream needs the same
+        // room a 4K one does. w*h alone starves 720p/1080p.
+        media.set_i32("max-input-size", (w * h).max(4 << 20));
         media.set_i32("frame-rate", fps.max(1) as i32);
         media
     }
@@ -701,9 +768,13 @@ impl Running {
         if data.len() > buffer.len() {
             return Err(format!("frame of {} bytes > input buffer {}", data.len(), buffer.len()));
         }
-        for (dst, &src) in buffer.iter_mut().zip(data) {
-            dst.write(src);
-        }
+        // The codec buffer comes back as MaybeUninit; the whole access unit
+        // goes in with one memcpy rather than a byte at a time.
+        //
+        // SAFETY: MaybeUninit<u8> and u8 have the same size and alignment, the
+        // destination is writable memory owned by the codec input buffer, and
+        // `data.len()` bytes of it are checked to exist just above.
+        unsafe { std::slice::from_raw_parts_mut(buffer.as_mut_ptr().cast::<u8>(), data.len()) }.copy_from_slice(data);
         self.pts_us += self.frame_us;
         self.codec
             .queue_input_buffer(input, 0, data.len(), self.pts_us, 0)
@@ -719,6 +790,33 @@ impl Running {
     fn take_timing(pending: &mut VecDeque<(u64, FrameTiming)>, pts: u64) -> Option<FrameTiming> {
         let index = pending.iter().position(|(pending_pts, _)| *pending_pts == pts)?;
         pending.remove(index).map(|(_, timing)| timing)
+    }
+
+    /// A picture the codec produced whose pts matches no fed frame still
+    /// awaiting output. Counts it and logs the first few with the pending
+    /// queue's pts range, to tell an evicted frame (pts below the front), a
+    /// duplicate (pts inside the range, already matched), or one the codec
+    /// invented (pts above the back) from a fed frame. Takes the fields it
+    /// touches as separate borrows so a dequeued output buffer (which borrows
+    /// the codec) can stay alive across the call.
+    fn note_unmatched_output(
+        pending: &mut VecDeque<(u64, FrameTiming)>,
+        logged: &mut u32,
+        pts: u64,
+        stats: Option<&DecodeStats>,
+    ) {
+        if let Some(stats) = stats {
+            stats.codec_output_unmatched.fetch_add(1, Ordering::Relaxed);
+        }
+        if *logged < 5 {
+            *logged += 1;
+            let front = pending.front().map(|(pending_pts, _)| *pending_pts);
+            let back = pending.back().map(|(pending_pts, _)| *pending_pts);
+            warn!(
+                "MediaCodec output pts {pts} matches no fed frame (pending {} frames, pts {front:?}..{back:?})",
+                pending.len()
+            );
+        }
     }
 
     /// Buffer output: takes every finished picture, converts the newest
@@ -829,10 +927,11 @@ impl Running {
                 Ok(DequeuedOutputBufferInfoResult::OutputFormatChanged) => {
                     let format = self.codec.output_format();
                     info!(
-                        "MediaCodec output: {}x{} colour format {:?}",
+                        "MediaCodec output: {}x{} colour format {:?}{}",
                         format.i32("width").unwrap_or(0),
                         format.i32("height").unwrap_or(0),
-                        format.i32("color-format")
+                        format.i32("color-format"),
+                        crop_note(&format),
                     );
                 }
                 Ok(DequeuedOutputBufferInfoResult::OutputBuffersChanged) => {}
@@ -857,10 +956,12 @@ impl Running {
         Ok(())
     }
 
-    /// Direct output. Unpaced, release the newest decoded picture now.
-    /// Paced, give each ready picture its own refresh, oldest first, up to
-    /// the mode's queue limit; older pictures beyond it are dropped. When
-    /// the queue is full, output stays in the codec until a refresh passes.
+    /// Direct output. Balanced pacing always drains: the newest decoded
+    /// picture is released at the next free refresh, and a taken slot
+    /// advances instead of holding codec buffers back. Smoothest keeps the
+    /// queued design — each ready picture its own refresh, oldest first,
+    /// within the mode's queue limit. Unpaced releases the newest picture
+    /// now.
     fn drain_direct(
         &mut self,
         out: &mut DecodedFrame,
@@ -870,6 +971,9 @@ impl Running {
             .direct
             .as_ref()
             .is_some_and(|(generation, window)| window.is_some() && crate::direct_video::is_current(*generation));
+        if self.pacing_mode == DirectPacing::Balanced && self.pacing.is_some() {
+            return self.drain_direct_balanced(out, stats, visible);
+        }
         let mut paced = None;
         if visible
             && let Some((clock, schedule)) = &self.pacing
@@ -888,10 +992,14 @@ impl Running {
             match self.codec.dequeue_output_buffer(Duration::ZERO) {
                 Ok(DequeuedOutputBufferInfoResult::Buffer(buffer)) => {
                     let pts = buffer.info().presentation_time_us() as u64;
-                    let timing = (buffer.info().flags() & BUFFER_FLAG_CODEC_CONFIG == 0)
+                    let is_config = buffer.info().flags() & BUFFER_FLAG_CODEC_CONFIG != 0;
+                    let timing = (!is_config)
                         .then(|| Self::take_timing(&mut self.pending, pts))
                         .flatten();
                     let Some(mut timing) = timing else {
+                        if !is_config {
+                            Self::note_unmatched_output(&mut self.pending, &mut self.unmatched_logged, pts, stats);
+                        }
                         self.codec
                             .release_output_buffer(buffer, false)
                             .map_err(|e| format!("release output: {e:?}"))?;
@@ -915,12 +1023,13 @@ impl Running {
                         measurement.report_output_transfer(transfer);
                     }
                     info!(
-                        "MediaCodec output: {}x{} colour format {:?}, standard {:?}, transfer {:?} (direct)",
+                        "MediaCodec output: {}x{} colour format {:?}, standard {:?}, transfer {:?} (direct){}",
                         format.i32("width").unwrap_or(0),
                         format.i32("height").unwrap_or(0),
                         format.i32("color-format"),
                         format.i32("color-standard"),
                         transfer,
+                        crop_note(&format),
                     );
                     if let Some(metadata) = self.hdr_metadata {
                         let info = android_hdr_static_info(metadata);
@@ -976,6 +1085,124 @@ impl Running {
         // Later output waits for the refresh after the last one taken.
         if let (Some(taken), Some((_, schedule))) = (last, &mut self.pacing) {
             schedule.released(taken);
+        }
+        out.width = self.width as u32;
+        out.height = self.height as u32;
+        out.buffer = FrameBuffer::Direct;
+        Ok(Some(timing))
+    }
+
+    /// Balanced pacing: always drain the codec, releasing the newest
+    /// decoded picture at the next free refresh. A taken slot advances to
+    /// the next free one instead of holding output in the codec, and a
+    /// timeline that drifted a whole burst into the future re-anchors from
+    /// now instead of being chased, so pictures are never presented a
+    /// burst late.
+    fn drain_direct_balanced(
+        &mut self,
+        out: &mut DecodedFrame,
+        stats: Option<&DecodeStats>,
+        visible: bool,
+    ) -> Result<Option<FrameTiming>, String> {
+        let mut slot = None;
+        if visible
+            && let Some((clock, schedule)) = &mut self.pacing
+            && let Some((now, vsync, period)) = clock.latest()
+        {
+            if let Some(stats) = stats {
+                stats.display_refresh_ns.store(period as u64, Ordering::Relaxed);
+            }
+            slot = schedule.next(now, vsync, period);
+        }
+        let mut newest = None;
+        loop {
+            match self.codec.dequeue_output_buffer(Duration::ZERO) {
+                Ok(DequeuedOutputBufferInfoResult::Buffer(buffer)) => {
+                    let pts = buffer.info().presentation_time_us() as u64;
+                    let is_config = buffer.info().flags() & BUFFER_FLAG_CODEC_CONFIG != 0;
+                    let timing = (!is_config)
+                        .then(|| Self::take_timing(&mut self.pending, pts))
+                        .flatten();
+                    let Some(mut timing) = timing else {
+                        if !is_config {
+                            Self::note_unmatched_output(&mut self.pending, &mut self.unmatched_logged, pts, stats);
+                        }
+                        self.codec
+                            .release_output_buffer(buffer, false)
+                            .map_err(|e| format!("release output: {e:?}"))?;
+                        continue;
+                    };
+                    timing.codec_output_at = Instant::now();
+                    if visible && let Some(measurement) = &self.direct_measurement {
+                        measurement.output(timing.codec_output_at);
+                    }
+                    if let Some((older, _)) = newest.replace((buffer, timing)) {
+                        record_superseded(stats, 1);
+                        let release = self.codec.release_output_buffer(older, false);
+                        if let Some(measurement) = &self.direct_measurement {
+                            if release.is_ok() {
+                                measurement.discard_older(visible);
+                            } else {
+                                measurement.release_result(0, false, false);
+                            }
+                        }
+                        release.map_err(|e| format!("release output: {e:?}"))?;
+                    }
+                }
+                Ok(DequeuedOutputBufferInfoResult::OutputFormatChanged) => {
+                    let format = self.codec.output_format();
+                    let transfer = format.i32("color-transfer");
+                    if let Some(measurement) = &self.direct_measurement {
+                        measurement.report_output_transfer(transfer);
+                    }
+                    info!(
+                        "MediaCodec output: {}x{} colour format {:?}, standard {:?}, transfer {:?} (direct){}",
+                        format.i32("width").unwrap_or(0),
+                        format.i32("height").unwrap_or(0),
+                        format.i32("color-format"),
+                        format.i32("color-standard"),
+                        transfer,
+                        crop_note(&format),
+                    );
+                    if let Some(metadata) = self.hdr_metadata {
+                        let info = android_hdr_static_info(metadata);
+                        if format.buffer(HDR_STATIC_INFO_KEY) == Some(info.as_slice()) {
+                            info!("MediaCodec output carries the host HDR static metadata");
+                        }
+                    }
+                }
+                Ok(DequeuedOutputBufferInfoResult::OutputBuffersChanged) => {}
+                Ok(DequeuedOutputBufferInfoResult::TryAgainLater) => break,
+                Err(e) => {
+                    if let Some((buffer, _)) = newest {
+                        let _ = self.codec.release_output_buffer(buffer, false);
+                    }
+                    return Err(format!("output buffer: {e:?}"));
+                }
+            }
+        }
+        let Some((buffer, timing)) = newest else {
+            return Ok(None);
+        };
+        let pts = buffer.info().presentation_time_us();
+        // Visible buffers need a timestamp on the display clock. Use the
+        // scheduled slot for Balanced, or the current time for immediate
+        // presentation so that a burst does not queue stale pictures.
+        let release = if visible {
+            let target_ns = slot.map_or_else(monotonic_ns, |slot| slot.timestamp_ns);
+            if let Some(measurement) = &self.direct_measurement {
+                measurement.expect_callback(pts, target_ns);
+            }
+            self.codec.release_output_buffer_at_time(buffer, target_ns)
+        } else {
+            self.codec.release_output_buffer(buffer, false)
+        };
+        if let Some(measurement) = &self.direct_measurement {
+            measurement.release_result(pts, visible, release.is_ok());
+        }
+        release.map_err(|e| format!("release output: {e:?}"))?;
+        if let (Some(slot), Some((_, schedule))) = (slot, &mut self.pacing) {
+            schedule.released(slot);
         }
         out.width = self.width as u32;
         out.height = self.height as u32;
@@ -1067,10 +1294,71 @@ impl Running {
             out.width = picture.width;
             out.height = picture.height;
             out.buffer = FrameBuffer::Native(NativePicture::Android(picture));
-        } else {
-            convert(&image, colorimetry, (self.width, self.height), out)?;
+            return Ok(Some(timing));
+        }
+        // With a renderer drawing, the picture goes out as planes: the same
+        // pixels as the copy below, but the colour conversion is the
+        // renderer's shader instead of a few tens of megabytes of CPU work.
+        // Best of all, the renderer can upload the reader's own planes where
+        // they lie, which costs no copy at all.
+        let layout = PlaneLayout::read(&image, (self.width, self.height));
+        let renderer = self.planes.as_ref().filter(|(output, _)| output.renderer_up());
+        // Uploading the planes where they lie needs both sides to agree: the
+        // renderer has not refused a borrowed plane, and this picture is a
+        // shape it can sample. Otherwise it is handed a copy, and the shader
+        // still does the colour conversion.
+        let in_place = renderer.is_some_and(|(output, _)| output.uploads_planes_in_place())
+            && layout.as_ref().is_some_and(PlaneLayout::can_borrow);
+        if let (Some(layout), true) = (layout, in_place) {
+            let picture = ReaderPicture::new(image, reader.clone(), colorimetry, layout);
+            out.width = picture.width();
+            out.height = picture.height();
+            out.buffer = FrameBuffer::Native(NativePicture::Reader(picture));
+            self.gpu_colour = true;
+            self.report_planes("where they lie", true);
+            return Ok(Some(timing));
+        }
+        let planes = match (renderer, layout) {
+            (Some((_, pool)), Some(layout)) => read_planes(&image, pool, colorimetry, layout),
+            _ => None,
+        };
+        self.report_planes("through the decoder's own buffers", planes.is_some());
+        match planes {
+            Some(picture) => {
+                out.width = picture.width;
+                out.height = picture.height;
+                out.buffer = FrameBuffer::Native(NativePicture::Planar(picture));
+                self.gpu_colour = true;
+            }
+            // No renderer, or planes the shape didn't promise: convert here.
+            None => {
+                self.gpu_colour = false;
+                convert(&image, colorimetry, (self.width, self.height), out)?;
+            }
         }
         Ok(Some(timing))
+    }
+
+    /// Says once how a read-back picture reaches the screen, so the log
+    /// shows which of the three routes a stream took and why.
+    fn report_planes(&mut self, route: &str, handed_over: bool) {
+        if self.planar_reported {
+            return;
+        }
+        self.planar_reported = true;
+        if handed_over {
+            info!("MediaCodec hands its planes to the renderer {route}");
+            return;
+        }
+        match self.planes.as_ref() {
+            None => info!("MediaCodec converts colour on the CPU: zero-copy video is off for this stream"),
+            Some((output, _)) if !output.renderer_up() => {
+                info!("MediaCodec converts colour on the CPU: the window's renderer is not drawing")
+            }
+            Some(_) => {
+                warn!("MediaCodec converts colour on the CPU: the reader's planes were not the shape they promised")
+            }
+        }
     }
 }
 
@@ -1096,6 +1384,55 @@ fn record_superseded(stats: Option<&DecodeStats>, count: u64) {
         && let Some(stats) = stats
     {
         stats.codec_output_superseded.fetch_add(count, Ordering::Relaxed);
+    }
+}
+
+/// The image reader's picture as I420 planes in pooled storage, or None when
+/// the planes aren't as expected; the caller converts on the CPU instead.
+///
+/// `ImageReader` reports `YUV_420_888` however the codec wrote it: three flat
+/// planes, or chroma interleaved with a pixel stride of 2. Plane 1 is always
+/// the blue-difference one and plane 2 the red-difference one whatever order
+/// they are stored in, so copying by row and pixel stride is correct for both.
+/// Like `convert`, it takes the crop's size and not its offset: a decoder
+/// starts its picture at the top of the buffer, and pads the bottom and the
+/// right instead. [`PlaneLayout::read`] already checked the strides and that
+/// every plane reaches its last row.
+fn read_planes(
+    image: &Image,
+    pool: &Arc<PlanePool>,
+    colorimetry: Colorimetry,
+    layout: PlaneLayout,
+) -> Option<PlanarPicture> {
+    let (width, height) = (layout.width, layout.height);
+    let plane = |i| image.plane_data(i).ok();
+    let (y, u, v) = (plane(0)?, plane(1)?, plane(2)?);
+    let [y_stride, u_stride, v_stride] = layout.row_stride;
+    let [_y_pixel, u_pixel, v_pixel] = layout.pixel_stride;
+    let (cw, ch) = (width.div_ceil(2), height.div_ceil(2));
+    let mut picture = PlanarPicture::allocate(pool, width as u32, height as u32, colorimetry);
+    let data = picture.bytes_mut();
+    let (dy, rest) = data.split_at_mut(width * height);
+    let (du, dv) = rest.split_at_mut(cw * ch);
+    copy_strided(y, y_stride, 1, width, dy);
+    copy_strided(u, u_stride, u_pixel, cw, du);
+    copy_strided(v, v_stride, v_pixel, cw, dv);
+    Some(picture)
+}
+
+/// One plane into tightly packed storage, stepping by row and by pixel. `dst`
+/// is the whole plane (`width` by as many rows as it holds); `read_planes`
+/// checked that `src` reaches the last byte of every row.
+fn copy_strided(src: &[u8], row: usize, pixel: usize, width: usize, dst: &mut [u8]) {
+    for (y, out) in dst.chunks_exact_mut(width).enumerate() {
+        let from = y * row;
+        if pixel == 1 {
+            out.copy_from_slice(&src[from..from + width]);
+        } else {
+            for (x, byte) in out.iter_mut().enumerate() {
+                *byte = src[from + x * pixel];
+            }
+        }
     }
 }
 
@@ -1160,10 +1497,13 @@ impl FrameDecoder for MediaCodecDecoder {
         if self.fallback.is_some() {
             return "OpenH264 (software; MediaCodec failed)";
         }
-        match self.running.as_ref().map(|r| r.output) {
-            Some(Output::Direct) => "MediaCodec (hardware, direct to the display)",
-            Some(Output::Gpu) => "MediaCodec (hardware, zero-copy to the GPU)",
-            Some(Output::Buffers) => "MediaCodec (hardware, buffer output)",
+        match self.running.as_ref().map(|r| (r.output, r.gpu_colour)) {
+            Some((Output::Direct, _)) => "MediaCodec (hardware, direct to the display)",
+            Some((Output::Gpu, _)) => "MediaCodec (hardware, zero-copy to the GPU)",
+            Some((Output::Buffers, _)) => "MediaCodec (hardware, buffer output)",
+            // Read back from the image reader but handed over as planes, so
+            // the renderer's shader does the colour conversion.
+            Some((Output::Images, true)) => "MediaCodec (hardware, read back, colour on the GPU)",
             _ => "MediaCodec (hardware)",
         }
     }
@@ -1196,7 +1536,7 @@ impl FrameDecoder for MediaCodecDecoder {
         width: u32,
         height: u32,
         fps: u32,
-        surface_output: bool,
+        live: LiveOutput,
     ) -> Result<(), String> {
         self.config = Some((format, width, height, fps));
         // A private ImageReader exercises surface output without binding the
@@ -1208,7 +1548,18 @@ impl FrameDecoder for MediaCodecDecoder {
             .ok_or("no hardware decoder for the sample")?
             .1
             .as_deref();
-        let output = if surface_output { Output::Gpu } else { Output::Images };
+        // Benchmark the route this stream would actually take: a renderer
+        // that cannot import the decoder's buffer gets the image reader
+        // instead. Direct video feeds a surface the system composes, and
+        // there is no such surface before the app's window exists; an image
+        // reader costs several times what the decoder does at 4K, so scoring
+        // one would rank codecs by plumbing the stream never uses.
+        let gpu = self.gpu_output.as_ref().is_some_and(|output| output.available());
+        let output = match (live, gpu) {
+            (LiveOutput::Surface, false) => return Err("direct video has no surface to decode into yet".into()),
+            (LiveOutput::Surface, true) | (LiveOutput::Texture, true) => Output::Gpu,
+            (LiveOutput::Texture, false) | (LiveOutput::Cpu, _) => Output::Images,
+        };
         self.running = Some(self.start(format, width, height, fps, output, component)?);
         Ok(())
     }
@@ -1245,6 +1596,13 @@ impl FrameDecoder for MediaCodecDecoder {
         } else {
             SLOW_OUTPUT_POLL
         })
+    }
+
+    /// Pictures queued to the codec whose output has not been dequeued
+    /// yet — the in-flight count the held-decoder watch in `decode.rs`
+    /// judges (see its IN_FLIGHT_* constants).
+    fn in_flight(&self) -> usize {
+        self.running.as_ref().map_or(0, |running| running.pending.len())
     }
 
     fn drain_output(&mut self, out: &mut DecodedFrame) -> Result<Option<FrameTiming>, String> {
@@ -1315,7 +1673,7 @@ impl FrameDecoder for MediaCodecDecoder {
                 && self.config.is_some_and(|(format, _, _, _)| format.ten_bit)
                 && let Some(source) = &self.hdr_metadata
             {
-                let metadata = *source.lock().unwrap_or_else(|p| p.into_inner());
+                let metadata = source.lock().unwrap_or_else(|p| p.into_inner()).metadata;
                 running.update_hdr_metadata(metadata);
             }
         }

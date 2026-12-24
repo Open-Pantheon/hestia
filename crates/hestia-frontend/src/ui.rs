@@ -169,6 +169,15 @@ pub struct SettingsForm {
     pub bitrate_mbps: f32,
     pub metered_bitrate_mbps: f32,
     pub codec: i32,
+    /// Which `codec_options` entry is PyroWave, or `None` when the list
+    /// carries no PyroWave entry at all. The settings UI blocks the adaptive
+    /// bitrate for PyroWave (no measured band): `codec == pyrowave_index`
+    /// means the live selection is the one codec Auto must not apply to.
+    pub pyrowave_index: Option<i32>,
+    /// Whether the runtime probe found a usable PyroWave decode device. When
+    /// false the list keeps the entry but marks it unsupported (a greyed
+    /// "PyroWave (unsupported)" label) and selection of it is blocked.
+    pub pyrowave_supported: bool,
     pub audio: i32,
     pub video_range: i32,
     pub hdr_game_mapping: bool,
@@ -190,12 +199,14 @@ pub struct SettingsForm {
     pub gpu_video: bool,
     pub direct_video: bool,
     pub allow_tearing: bool,
+    pub system_keys: bool,
     pub frame_pacing: i32,
     pub controller_model: i32,
     pub device_motion: bool,
     pub show_video_through_loss: bool,
     pub strict_gpu_only: bool,
     pub vulkan_decode: bool,
+    pub draw_host_cursor: bool,
     pub orientation: i32,
 }
 
@@ -314,6 +325,10 @@ pub trait View {
     fn set_stream_stats(&self, text: String);
     fn set_stream_stats_position(&self, position: i32);
     fn set_stream_status(&self, text: String);
+    /// Cursor mode: the host-cursor overlay's visibility and position. `nx`,
+    /// `ny` are normalized (0..1) against the captured output, so the view can
+    /// place the overlay against the frame it shows at any size.
+    fn set_stream_cursor(&self, _visible: bool, _nx: f32, _ny: f32) {}
     /// The stream's picture is on the direct video surface behind the
     /// window: the stream view leaves its area clear.
     fn set_stream_direct_video(&self, _on: bool) {}
@@ -326,6 +341,9 @@ pub trait View {
     /// `TouchMode` index.
     fn set_stream_touch_mode(&self, mode: i32);
     fn set_stream_menu_open(&self, on: bool);
+    /// A controller's button in the stream's menu: a direction, A or B
+    /// (`buttons::*`). `repeat` while a direction stays held.
+    fn press_stream_menu(&self, button: u32, repeat: bool);
     fn set_has_touch_input(&self, on: bool);
     fn set_stream_pad_visible(&self, on: bool);
     fn set_stream_pad_controls(&self, controls: Vec<PadControl>);
@@ -355,12 +373,22 @@ pub trait View {
     /// (off). While locked, the shell feeds relative motion to
     /// `Controller::stream_mouse_motion`.
     fn set_pointer_capture(&self, on: bool) -> bool;
+    /// The stream takes no input: leave the desktop's own cursor visible.
+    fn set_stream_view_only(&self, on: bool) {
+        let _ = on;
+    }
+    /// Keeps the screen on (`awake`), and sends the desktop's own key
+    /// combinations to the window while it is in full screen
+    /// (`system_keys`). Android's `set_stream_mode` does the first.
+    fn set_stream_guard(&self, awake: bool, system_keys: bool) {
+        let _ = (awake, system_keys);
+    }
 
     // Settings -----------------------------------------------------------
     fn set_settings_host_name(&self, name: String);
     fn set_physical_keyboard(&self, on: bool);
-    fn set_shortcut_labels(&self, labels: [String; 3]);
-    fn set_gamepad_shortcut_labels(&self, labels: [String; 4]);
+    fn set_shortcut_labels(&self, labels: [String; 4]);
+    fn set_gamepad_shortcut_labels(&self, labels: [String; 5]);
     /// Close the matching recorder. False if the user already cancelled.
     fn finish_gamepad_recording(&self, which: i32) -> bool;
     fn show_settings(&self, form: SettingsForm);

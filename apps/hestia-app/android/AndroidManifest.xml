@@ -38,9 +38,12 @@
         android:appCategory="game">
 
         <!-- Rotation, keyboards and display changes must not recreate the
-             activity (that would restart the native app mid-stream). -->
+             activity (that would restart the native app mid-stream).
+             The default theme has an action bar. It is never drawn, but on
+             Android 11 and later it pushes Direct video down the screen. -->
         <activity
             android:name=".HestiaActivity"
+            android:theme="@android:style/Theme.DeviceDefault.Light.NoActionBar"
             android:exported="false"
             android:launchMode="singleTask"
             android:supportsPictureInPicture="true"

@@ -8,7 +8,7 @@
 
 use std::sync::Arc;
 use std::sync::atomic::Ordering;
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 use hestia_stream::AudioFormat;
 use log::{info, warn};
@@ -53,6 +53,11 @@ pub fn opus_head(format: &AudioFormat) -> Vec<u8> {
 struct Decoder {
     codec: MediaCodec,
     channels: usize,
+    /// When the codec started. The first PCM's arrival is logged against it:
+    /// at the start of a stream it matters whether the silence is the decoder
+    /// warming up or the playback buffer running dry.
+    started: Instant,
+    pcm_seen: bool,
 }
 
 // SAFETY: AMediaCodec may be used from any thread, one at a time.
@@ -81,6 +86,8 @@ impl Decoder {
         Ok(Self {
             codec,
             channels: usize::from(format.channels.max(1)),
+            started: Instant::now(),
+            pcm_seen: false,
         })
     }
 
@@ -121,6 +128,13 @@ impl Decoder {
                     let start = info.offset().max(0) as usize;
                     let len = info.size().max(0) as usize;
                     if let Some(bytes) = buffer.buffer().get(start..start + len) {
+                        if !self.pcm_seen && len > 0 {
+                            self.pcm_seen = true;
+                            info!(
+                                "Opus decoder's first PCM after {} ms of packets",
+                                self.started.elapsed().as_millis()
+                            );
+                        }
                         out.extend(
                             bytes
                                 .chunks_exact(2)
@@ -216,7 +230,7 @@ impl AudioDecoder for MediaCodecOpusDecoder {
         if let Err(e) = result {
             self.errors += 1;
             self.stats.decode_errors.fetch_add(1, Ordering::Relaxed);
-            if self.errors <= 5 || self.errors % 500 == 0 {
+            if self.errors <= 5 || self.errors.is_multiple_of(500) {
                 warn!("audio decode ({} errors): {e}", self.errors);
             }
         }

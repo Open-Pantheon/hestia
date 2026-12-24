@@ -13,6 +13,7 @@ import android.util.Rational;
 import android.view.InputDevice;
 import android.view.KeyEvent;
 import android.view.MotionEvent;
+import android.view.PointerIcon;
 import android.view.View;
 import java.io.ByteArrayOutputStream;
 import java.io.IOException;
@@ -143,6 +144,28 @@ public final class HestiaActivity extends NativeActivity {
     // Registered by Rust before enabling PiP.
     private native void onNativePictureInPictureChanged(boolean inPip, boolean dismissed);
     private native void onNativeThemePack(byte[] zip, String error);
+
+    /**
+     * Cursor mode: hides or restores the system pointer while the client
+     * draws the host's cursor itself, so only one cursor is ever visible.
+     * TYPE_NULL asks the platform not to draw a pointer icon; it is
+     * deprecated on API 35+ but still honored, and no shipping Android TV
+     * release is that new.
+     */
+    @SuppressWarnings({"unused", "deprecation"}) // JNI-called; TYPE_NULL is deprecated but honored.
+    private void setPointerHidden(boolean hidden) {
+        runOnUiThread(() -> {
+            if (isFinishing() || isDestroyed() || getWindow() == null) {
+                return;
+            }
+            View decor = getWindow().getDecorView();
+            if (hidden) {
+                decor.setPointerIcon(PointerIcon.getSystemIcon(this, PointerIcon.TYPE_NULL));
+            } else {
+                decor.setPointerIcon(null);
+            }
+        });
+    }
 
     @SuppressWarnings("unused") // Called through JNI on the native UI thread.
     private void openThemePack(int maxBytes) {
