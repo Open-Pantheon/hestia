@@ -1897,6 +1897,8 @@ impl Controller {
             let was = input.captured();
             input.focused = focused;
             if !focused {
+                // The end of a captured glide, before the buttons go up.
+                out.send_all(input.take_motion(Instant::now()));
                 controller_mouse.pause(|event| out.send(&event));
                 input.reset_touch(|event| out.send(&event));
                 out.release_all();
@@ -1951,6 +1953,7 @@ impl Controller {
                 self.toast(VIEW_ONLY_NOTICE);
                 return;
             }
+            active.out.send_all(active.input.take_motion(Instant::now()));
             active.input.capture = !active.input.capture;
         }
         self.apply_mouse_capture(true);
@@ -1996,16 +1999,39 @@ impl Controller {
 
     /// Relative mouse motion from the platform (unaccelerated where it can
     /// be), used while the pointer is captured.
-    pub fn stream_mouse_motion(&self, dx: f64, dy: f64) {
-        let mut guard = self.active_stream();
-        let Some(ActiveStream { input, out, .. }) = guard.as_mut() else {
-            return;
+    pub fn stream_mouse_motion(self: &Shared, dx: f64, dy: f64) {
+        let flush = {
+            let mut guard = self.active_stream();
+            let Some(active) = guard.as_mut() else { return };
+            if !active.input.captured() {
+                return;
+            }
+            let now = Instant::now();
+            active.out.send_all(active.input.relative_motion(dx, dy, now));
+            active.input.flush_delay(now).map(|delay| (delay, active.generation))
         };
-        if input.captured()
-            && let Some(event) = input.relative_motion(dx, dy, Instant::now())
-        {
-            out.send(&event);
+        if let Some((delay, generation)) = flush {
+            self.schedule_motion_flush(delay, generation);
         }
+    }
+
+    /// Sends the end of a captured glide when no further move carries it.
+    fn schedule_motion_flush(self: &Shared, delay: Duration, generation: u64) {
+        let c = self.clone();
+        self.ui_after(delay, move |_| {
+            let again = {
+                let mut guard = c.active_stream();
+                let Some(active) = guard.as_mut().filter(|a| a.generation == generation) else {
+                    return;
+                };
+                let now = Instant::now();
+                active.out.send_all(active.input.flush_motion(now));
+                active.input.flush_delay(now)
+            };
+            if let Some(delay) = again {
+                c.schedule_motion_flush(delay, generation);
+            }
+        });
     }
 
     /// `kind`: 0 down, 1 up, 2 move, 3 cancel. `button`: 1 left, 2 middle,
@@ -2045,6 +2071,8 @@ impl Controller {
             }
             if !touch && active.input.captured() {
                 if let Some(event) = stream_input::captured_button(kind, button) {
+                    // Where the mouse was when it clicked.
+                    active.out.send_all(active.input.take_motion(Instant::now()));
                     active.out.send(&event);
                 }
                 return;

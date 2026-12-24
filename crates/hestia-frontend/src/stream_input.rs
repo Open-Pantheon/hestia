@@ -199,6 +199,8 @@ pub(crate) struct StreamInput {
     /// Captured-pointer deltas waiting for the next motion packet.
     pending_motion: (i32, i32),
     last_motion: Option<Instant>,
+    /// A [`flush_motion`](Self::flush_motion) is on its way.
+    flush_scheduled: bool,
     /// The host takes pen and touch events.
     pub(crate) pen_and_touch: bool,
 }
@@ -228,6 +230,7 @@ impl StreamInput {
             motion_remainder: (0.0, 0.0),
             pending_motion: (0, 0),
             last_motion: None,
+            flush_scheduled: false,
             pen_and_touch: false,
         }
     }
@@ -274,8 +277,8 @@ impl StreamInput {
     /// Relative mouse motion while captured, one packet per `MOTION_INTERVAL`.
     /// A high-rate mouse reports a sample every 1–2 ms and each one would
     /// otherwise be its own control packet, so the deltas add up and go out
-    /// together. The last few pixels of a glide ride along with the next
-    /// sample: at most one interval of lag, never a lost delta.
+    /// together. What a glide leaves behind goes out by itself after
+    /// [`Self::flush_delay`].
     pub(crate) fn relative_motion(&mut self, dx: f64, dy: f64, now: Instant) -> Option<InputEvent> {
         self.collect_motion(dx, dy);
         if self
@@ -296,8 +299,34 @@ impl StreamInput {
         self.pending_motion.1 += iy as i32;
     }
 
-    /// Sends what has collected since the last packet.
-    fn take_motion(&mut self, now: Instant) -> Option<InputEvent> {
+    /// How long until the motion [`Self::relative_motion`] kept back is due,
+    /// when nothing is set to send it yet: the caller then calls
+    /// [`Self::flush_motion`] after that long.
+    pub(crate) fn flush_delay(&mut self, now: Instant) -> Option<Duration> {
+        if self.flush_scheduled || self.pending_motion == (0, 0) {
+            return None;
+        }
+        self.flush_scheduled = true;
+        let sent = self
+            .last_motion
+            .map_or(MOTION_INTERVAL, |sent| now.duration_since(sent));
+        Some(MOTION_INTERVAL.saturating_sub(sent))
+    }
+
+    /// The motion still waiting, once it is due. A packet may have left since
+    /// the flush was set, with more waiting now: ask
+    /// [`Self::flush_delay`] again after this.
+    pub(crate) fn flush_motion(&mut self, now: Instant) -> Option<InputEvent> {
+        self.flush_scheduled = false;
+        let due = self
+            .last_motion
+            .is_none_or(|sent| now.duration_since(sent) >= MOTION_INTERVAL);
+        due.then(|| self.take_motion(now)).flatten()
+    }
+
+    /// What has collected since the last packet, now: before a click, or
+    /// before the mouse goes elsewhere.
+    pub(crate) fn take_motion(&mut self, now: Instant) -> Option<InputEvent> {
         self.last_motion = Some(now);
         let (dx, dy) = std::mem::take(&mut self.pending_motion);
         let clamp = |v: i32| v.clamp(i16::MIN as i32, i16::MAX as i32) as i16;
@@ -946,6 +975,33 @@ mod tests {
             input.relative_motion(0.5, 0.0, now + MOTION_INTERVAL),
             Some(InputEvent::MouseMove { dx: 2, dy: 3 })
         );
+    }
+
+    #[test]
+    fn the_end_of_a_glide_does_not_wait_for_the_next_move() {
+        let mut input = StreamInput::new(1920, (200.0, 100.0), false);
+        let now = Instant::now();
+        let ms = Duration::from_millis;
+        let moved = |dx, dy| Some(InputEvent::MouseMove { dx, dy });
+        assert_eq!(input.relative_motion(2.0, 0.0, now), moved(2, 0));
+        assert_eq!(input.flush_delay(now), None, "nothing waits");
+        assert_eq!(input.relative_motion(3.0, 0.0, now + ms(3)), None);
+        assert_eq!(input.flush_delay(now + ms(3)), Some(MOTION_INTERVAL - ms(3)));
+        assert_eq!(input.relative_motion(3.0, 1.0, now + ms(5)), None);
+        assert_eq!(input.flush_delay(now + ms(5)), None, "one flush at a time");
+        assert_eq!(input.flush_motion(now + MOTION_INTERVAL), moved(6, 1));
+        assert_eq!(input.flush_delay(now + MOTION_INTERVAL), None);
+
+        // A sample sent a packet meanwhile: what came after it waits its turn.
+        let now = now + ms(100);
+        assert_eq!(input.relative_motion(1.0, 0.0, now), moved(1, 0));
+        assert_eq!(input.relative_motion(1.0, 0.0, now + ms(7)), None);
+        assert!(input.flush_delay(now + ms(7)).is_some());
+        assert_eq!(input.relative_motion(1.0, 0.0, now + ms(8)), moved(2, 0));
+        assert_eq!(input.relative_motion(4.0, 0.0, now + ms(9)), None);
+        assert_eq!(input.flush_motion(now + ms(9)), None);
+        assert_eq!(input.flush_delay(now + ms(9)), Some(ms(7)));
+        assert_eq!(input.flush_motion(now + ms(16)), moved(4, 0));
     }
 
     #[test]
