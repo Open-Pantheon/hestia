@@ -1895,16 +1895,16 @@ impl Controller {
                 return;
             }
             let was = input.captured();
-            input.focused = focused;
+            let now = Instant::now();
+            input.set_focused(focused, now);
             if !focused {
                 // The end of a captured glide, before the buttons go up.
-                out.send_all(input.take_motion(Instant::now()));
+                out.send_all(input.take_motion(now));
                 controller_mouse.pause(|event| out.send(&event));
                 input.reset_touch(|event| out.send(&event));
                 out.release_all();
             }
-            let now = input.captured();
-            was != now
+            was != input.captured()
         };
         if capture {
             self.apply_mouse_capture(false);
@@ -2039,7 +2039,8 @@ impl Controller {
     /// its size, `screen` the point in the stream view. Touch goes to the
     /// on-screen controller when it lands on it; otherwise it follows the
     /// touch mode (trackpad, mouse or real touches). Mice position the host
-    /// cursor absolutely inside the video, or only click while captured.
+    /// cursor absolutely inside the video, or only click while captured (and
+    /// do neither while the captured stream waits for the focus).
     ///
     /// Where the platform hands over touches itself
     /// ([`Controller::stream_raw_pointer`]), a touch here only says that the
@@ -2067,6 +2068,9 @@ impl Controller {
                 if let Some(first) = first {
                     self.raw_stream_pointer(first);
                 }
+                return;
+            }
+            if !touch && active.input.keeps_mouse(kind, button, Instant::now()) {
                 return;
             }
             if !touch && active.input.captured() {
@@ -2561,8 +2565,11 @@ impl Controller {
     }
 
     pub fn stream_scroll(&self, dx: f32, dy: f32) {
-        if let Some(event) = stream_input::scroll(dx, dy) {
-            self.send_input(event);
+        if let Some(event) = stream_input::scroll(dx, dy)
+            && let Some(active) = self.active_stream().as_ref()
+            && !active.input.capture_waits()
+        {
+            active.out.send(&event);
         }
     }
 
