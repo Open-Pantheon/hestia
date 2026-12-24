@@ -180,6 +180,11 @@ impl HostRecord {
         self.known_addresses().iter().any(|a| a.is(address))
     }
 
+    /// Whether this host is known at exactly this address and port.
+    fn knows_exactly(&self, address: &HostAddress) -> bool {
+        self.known_addresses().iter().any(|a| a.is_exactly(address))
+    }
+
     fn sync_addresses(&mut self) {
         let active = self.active_address();
         hostaddr::promote(&mut self.addresses, active);
@@ -1048,10 +1053,17 @@ impl HestiaClient {
     fn save_manual_address(&self, typed: HostAddress) -> Result<String> {
         // An address we already know: check that host. A new one gets its own
         // record until the host answers; if it turns out to be a host we know
-        // (its Tailscale address, a new DHCP lease…), `refresh` merges the two
-        // and the pairing carries over.
+        // (its Tailscale address, a new DHCP lease, another port…), `refresh`
+        // merges the two and the pairing carries over. A known address with
+        // another port is new too: it may be a second host on the same PC.
+        // Only one typed before that never answered takes the new port.
         self.update_hosts(|hosts| {
-            if let Some(host) = hosts.iter_mut().find(|host| host.knows(&typed.address)) {
+            let known = hosts.iter().position(|h| h.knows_exactly(&typed)).or_else(|| {
+                hosts
+                    .iter()
+                    .position(|h| h.manual && !h.has_unique_id() && h.knows(&typed.address))
+            });
+            if let Some(host) = known.map(|index| &mut hosts[index]) {
                 host.remember_address(typed);
                 return host.id.clone();
             }
@@ -1071,7 +1083,10 @@ impl HestiaClient {
 
     /// Records a host seen via mDNS: a new record, or its addresses added to
     /// the matching one (they are all tried on the next check, so a new DHCP
-    /// lease doesn't lose the pairing).
+    /// lease doesn't lose the pairing). A known address or name with another
+    /// port gets its own record until it answers: only its unique id tells a
+    /// host that changed its port, which `refresh` merges, from a second one
+    /// on the same PC.
     pub fn note_discovered(&self, found: &DiscoveredHost) -> Result<DiscoveryNote> {
         let addresses: Vec<HostAddress> = found
             .addresses
@@ -1086,10 +1101,17 @@ impl HestiaClient {
             )));
         };
         self.update_hosts(|hosts| {
-            if let Some(h) = hosts
-                .iter_mut()
-                .find(|h| addresses.iter().any(|a| h.knows(&a.address)) || (!h.name.is_empty() && h.name == found.name))
-            {
+            let at_new_address = |h: &HostRecord| {
+                !h.name.is_empty()
+                    && h.name == found.name
+                    && h.known_addresses().iter().any(|a| a.http_port == found.port)
+                    && !addresses.iter().any(|a| h.knows(&a.address))
+            };
+            let index = hosts
+                .iter()
+                .position(|h| addresses.iter().any(|a| h.knows_exactly(a)))
+                .or_else(|| hosts.iter().position(at_new_address));
+            if let Some(h) = index.map(|index| &mut hosts[index]) {
                 let mut learned = false;
                 for a in &addresses {
                     learned |= h.remember_address(a.clone());
@@ -2519,6 +2541,94 @@ mod host_records {
         assert_eq!(hosts[0].id, first);
         assert_eq!(hosts[0].active_address(), address);
         assert_eq!(Store::open(&dir).unwrap().load_hosts().unwrap(), hosts);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn a_second_server_on_the_same_pc_keeps_its_own_record() {
+        let dir = test_dir("two-servers-one-address");
+        let store = Store::open(&dir).unwrap();
+        let mut first = host("FIRST", "192.168.0.10");
+        first.server_cert_pem = Some("CERT".into());
+        store.save_hosts(std::slice::from_ref(&first)).unwrap();
+        let client = HestiaClient::open(&dir).unwrap();
+        let second = HostAddress::new("192.168.0.10", 48489);
+
+        // The address and port we know is that host; another port isn't yet.
+        assert_eq!(client.save_manual_address(first.active_address()).unwrap(), "FIRST");
+        let id = client.save_manual_address(second.clone()).unwrap();
+        assert_ne!(id, "FIRST");
+        assert_eq!(client.host("FIRST").unwrap(), first);
+        assert_eq!(client.host(&id).unwrap().active_address(), second);
+
+        // It answered as a host of its own, on the same PC.
+        let mut pending = client.host(&id).unwrap();
+        pending.name = "cachy".into();
+        client
+            .update_hosts(|hosts| store_merged(hosts, &id, answered(&pending, "SECOND")))
+            .unwrap();
+        assert_eq!(client.hosts().len(), 2);
+        assert_eq!(client.save_manual_address(second.clone()).unwrap(), "SECOND");
+
+        // Both announce themselves by the PC's name.
+        let found = |ip: &str, port| DiscoveredHost {
+            name: "cachy".into(),
+            port,
+            hostname: "cachy.local".into(),
+            addresses: vec![ip.parse().unwrap()],
+        };
+        for (port, id) in [(48489, "SECOND"), (47989, "FIRST")] {
+            let note = client.note_discovered(&found("192.168.0.10", port)).unwrap();
+            assert_eq!((note.id.as_str(), note.learned_address), (id, false));
+        }
+        // The PC's new lease: each server is still told apart by its port.
+        for (port, id) in [(48489, "SECOND"), (47989, "FIRST")] {
+            let note = client.note_discovered(&found("192.168.0.11", port)).unwrap();
+            assert_eq!((note.id.as_str(), note.learned_address), (id, true));
+        }
+        let first = client.host("FIRST").unwrap();
+        assert!(first.is_paired());
+        assert_eq!(
+            first.known_addresses(),
+            [
+                HostAddress::new("192.168.0.10", 47989),
+                HostAddress::new("192.168.0.11", 47989)
+            ]
+        );
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn a_host_on_a_new_port_keeps_its_pairing_once_it_answers() {
+        let dir = test_dir("host-changed-port");
+        let mut paired = host("UUID", "192.168.0.10");
+        paired.server_cert_pem = Some("CERT".into());
+        Store::open(&dir)
+            .unwrap()
+            .save_hosts(std::slice::from_ref(&paired))
+            .unwrap();
+        let client = HestiaClient::open(&dir).unwrap();
+        let moved = HostAddress::new("192.168.0.10", 48000);
+
+        // No answer yet: the pairing and the port that worked are untouched.
+        let id = client.save_manual_address(moved.clone()).unwrap();
+        assert_eq!(client.host("UUID").unwrap(), paired);
+
+        let pending = client.host(&id).unwrap();
+        let merged = client
+            .update_hosts(|hosts| store_merged(hosts, &id, answered(&pending, "UUID")))
+            .unwrap();
+        assert_eq!(client.hosts(), std::slice::from_ref(&merged));
+        assert!(merged.is_paired());
+        assert_eq!(merged.known_addresses(), [moved]);
+
+        // A port mistyped before any answer is corrected, not kept beside it.
+        let typo = client
+            .save_manual_address(HostAddress::new("192.168.0.20", 4798))
+            .unwrap();
+        let retyped = HostAddress::new("192.168.0.20", DEFAULT_HTTP_PORT);
+        assert_eq!(client.save_manual_address(retyped.clone()).unwrap(), typo);
+        assert_eq!(client.host(&typo).unwrap().known_addresses(), [retyped]);
         let _ = std::fs::remove_dir_all(&dir);
     }
 

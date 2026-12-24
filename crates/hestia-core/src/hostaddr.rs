@@ -57,6 +57,12 @@ impl HostAddress {
         self.address.eq_ignore_ascii_case(address)
     }
 
+    /// Same address and port. Two hosts can share an address (two servers on
+    /// one PC, or behind one router), never the port too.
+    pub fn is_exactly(&self, other: &HostAddress) -> bool {
+        self.http_port == other.http_port && self.is(&other.address)
+    }
+
     /// The address as an IP, when it is one rather than a DNS name.
     pub fn ip(&self) -> Option<IpAddr> {
         self.address.trim_start_matches('[').trim_end_matches(']').parse().ok()
