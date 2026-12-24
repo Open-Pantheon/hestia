@@ -1121,6 +1121,7 @@ impl Controller {
                 }
                 report::lock(&session_report).field("Launch", "requested video range", settings.video_range.label());
                 if settings.video_range.is_hdr() {
+                    device.hdr_luminance = platform::hdr_luminance();
                     let controller = c.clone();
                     c.ui(move |ui| {
                         if controller.launch_current(seq) && ui.screen() == Screen::Launching {

@@ -13,7 +13,7 @@ use std::time::{Duration, Instant};
 use hestia_core::diagnosis;
 use hestia_core::report::{StatsSample, StreamReport};
 use hestia_core::stream::{SessionListener, StreamEvent, VideoCodec, VideoFormat, VideoSink};
-use hestia_core::{DeviceInfo, HestiaClient, logcapture};
+use hestia_core::{HestiaClient, logcapture};
 use hestia_media::null::{NullAudioSink, NullVideoSink};
 use hestia_media::{Colorimetry, DecodeStats, DecodedFrame, DecodingSink, dump::DumpVideoSink};
 
@@ -178,7 +178,7 @@ pub fn run(client: &HestiaClient, host_id: &str, opts: Options) -> Result<()> {
 
     let normal_launch = || {
         client
-            .launch_with_video(host_id, app.id, &DeviceInfo::default(), |info| {
+            .launch_with_video(host_id, app.id, &super::device(&settings), |info| {
                 let mut settings = settings.clone();
                 if lacks_hdr(&settings, &formats, info) {
                     eprintln!("The host and client have no compatible HDR codec. Streaming in SDR.");
@@ -196,7 +196,7 @@ pub fn run(client: &HestiaClient, host_id: &str, opts: Options) -> Result<()> {
             return Err("the WebTransport video option requires an H.264-capable decoder".into());
         }
         (
-            client.launch_with_media_mirror(host_id, app.id, &DeviceInfo::default(), settings.clone())?,
+            client.launch_with_media_mirror(host_id, app.id, &hestia_core::DeviceInfo::default(), settings.clone())?,
             vec![MIRROR_FORMAT],
         )
     } else {

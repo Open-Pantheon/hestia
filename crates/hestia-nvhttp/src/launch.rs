@@ -67,6 +67,50 @@ pub enum MediaMirrorRequest {
     BrowserGamepad([u8; 65]),
 }
 
+/// What the client's screen can show of the HDR video it is sent, for the
+/// monitor a host makes for the stream. The units are those of HDR10's static
+/// metadata, and of the kernel's `hdr_output_metadata`.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct HdrLuminance {
+    /// The brightest a small part of the picture may be, in cd/m².
+    pub peak: u16,
+    /// The brightest a whole picture may be, in cd/m². At most `peak`.
+    pub frame_average: Option<u16>,
+    /// The darkest it shows, in 0.0001 cd/m². Below `peak`.
+    pub min: Option<u32>,
+}
+
+impl HdrLuminance {
+    /// PQ's own limit, in cd/m².
+    pub const LIMIT: u32 = 10_000;
+
+    /// From what a screen reports, in the units above. `None` without a peak;
+    /// screens leave the others out, or name values that contradict it.
+    pub fn new(peak: u32, frame_average: Option<u32>, min: Option<u32>) -> Option<Self> {
+        let peak = u16::try_from(peak.min(Self::LIMIT)).ok().filter(|&peak| peak > 0)?;
+        Some(Self {
+            peak,
+            frame_average: frame_average
+                .filter(|&average| average > 0)
+                .map(|average| u16::try_from(average).map_or(peak, |average| average.min(peak))),
+            min: min.filter(|&min| min < u32::from(peak) * 10_000),
+        })
+    }
+}
+
+impl std::fmt::Display for HdrLuminance {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        write!(f, "peak {}", self.peak)?;
+        if let Some(average) = self.frame_average {
+            write!(f, ", frame average {average}")?;
+        }
+        if let Some(min) = self.min {
+            write!(f, ", minimum {}", f64::from(min) / 10_000.0)?;
+        }
+        f.write_str(" cd/m²")
+    }
+}
+
 /// Everything `/launch` (or `/resume`) needs. The remote-input key and key id
 /// are also the AES-GCM key material for the RTSP/control/input streams, so
 /// the streaming layer must reuse the values sent here.
@@ -86,6 +130,9 @@ pub struct LaunchRequest {
     pub persist_gamepads_after_disconnect: bool,
     /// Requests a 10-bit HDR stream.
     pub hdr: bool,
+    /// Hermes: how bright and dark this client's screen gets, for the virtual
+    /// display's EDID. Sent with `hdr` only; hosts that don't know it ignore it.
+    pub hdr_luminance: Option<HdrLuminance>,
     /// Apollo/Hermes: stream from a virtual display sized to this client.
     pub virtual_display: bool,
     /// Ask Hermes Auto to try Vulkan Video first for this stream.
@@ -117,6 +164,7 @@ impl LaunchRequest {
             gamepad_mask: 0,
             persist_gamepads_after_disconnect: false,
             hdr: false,
+            hdr_luminance: None,
             virtual_display: false,
             prefer_vulkan_video: false,
             strict_gpu_only: false,
@@ -147,6 +195,15 @@ impl LaunchRequest {
                 ("clientHdrCapMetaDataId", "NV_STATIC_METADATA_TYPE_1".into()),
                 ("clientHdrCapDisplayData", "0x0x0x0x0x0x0x0x0x0x0".into()),
             ]);
+            if let Some(screen) = self.hdr_luminance {
+                q.push(("hdrMaxLuminance", screen.peak.to_string()));
+                if let Some(average) = screen.frame_average {
+                    q.push(("hdrMaxFrameAverageLuminance", average.to_string()));
+                }
+                if let Some(min) = screen.min {
+                    q.push(("hdrMinLuminance", min.to_string()));
+                }
+            }
         }
         q.extend([
             ("localAudioPlayMode", u8::from(self.play_audio_on_host).to_string()),
@@ -301,6 +358,63 @@ mod tests {
         assert_eq!(get("strictGpuOnly"), None);
         assert_eq!(get("hestiaWebTransportMedia"), None);
         assert_eq!(get("hestiaBrowserWebTransportKey"), None);
+    }
+
+    #[test]
+    fn hdr_luminance_keeps_only_what_fits_together() {
+        let screen = |peak, frame_average, min| {
+            Some(HdrLuminance {
+                peak,
+                frame_average,
+                min,
+            })
+        };
+        assert_eq!(
+            HdrLuminance::new(1300, Some(800), Some(5)),
+            screen(1300, Some(800), Some(5))
+        );
+        assert_eq!(HdrLuminance::new(600, None, Some(0)), screen(600, None, Some(0)));
+        // A whole picture is no brighter than its brightest part.
+        assert_eq!(HdrLuminance::new(500, Some(800), None), screen(500, Some(500), None));
+        assert_eq!(HdrLuminance::new(500, Some(70_000), None), screen(500, Some(500), None));
+        assert_eq!(HdrLuminance::new(500, Some(0), None), screen(500, None, None));
+        // Black isn't as bright as white.
+        assert_eq!(HdrLuminance::new(1, None, Some(9_999)), screen(1, None, Some(9_999)));
+        assert_eq!(HdrLuminance::new(1, None, Some(10_000)), screen(1, None, None));
+        assert_eq!(HdrLuminance::new(20_000, None, None), screen(10_000, None, None));
+        assert_eq!(HdrLuminance::new(0, Some(400), Some(5)), None);
+
+        let text = |luminance: Option<HdrLuminance>| luminance.unwrap().to_string();
+        assert_eq!(
+            text(screen(1300, Some(800), Some(5))),
+            "peak 1300, frame average 800, minimum 0.0005 cd/m²"
+        );
+        assert_eq!(text(screen(600, None, None)), "peak 600 cd/m²");
+    }
+
+    #[test]
+    fn names_the_screens_luminance_for_hdr_only() {
+        let mut request = LaunchRequest::new(1, 1920, 1080, 60);
+        let sent = |request: &LaunchRequest| -> Vec<(&'static str, String)> {
+            let mut query = request.query_pairs();
+            query.retain(|(key, _)| key.contains("Luminance"));
+            query
+        };
+        request.hdr = true;
+        assert_eq!(sent(&request), []);
+        request.hdr_luminance = HdrLuminance::new(1300, Some(800), Some(5));
+        assert_eq!(
+            sent(&request),
+            [
+                ("hdrMaxLuminance", "1300".into()),
+                ("hdrMaxFrameAverageLuminance", "800".into()),
+                ("hdrMinLuminance", "5".into()),
+            ]
+        );
+        request.hdr_luminance = HdrLuminance::new(600, None, None);
+        assert_eq!(sent(&request), [("hdrMaxLuminance", "600".into())]);
+        request.hdr = false;
+        assert_eq!(sent(&request), []);
     }
 
     #[test]

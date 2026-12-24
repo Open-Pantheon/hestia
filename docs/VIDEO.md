@@ -99,6 +99,30 @@ colour information. When the host also sends HDR10 mastering metadata on
 the control stream, Hestia passes it to the running Android decoder. Decoder
 support for this update varies. A rejected update leaves playback running.
 
+### The screen's luminance, for the host
+
+An HDR stream's `/launch` and `/resume` say what this device's screen can
+show, so that the host can give the virtual display it makes the same limits
+and its desktop and games fit the screen from the start:
+
+| Parameter | Unit | Value |
+| --- | --- | --- |
+| `hdrMaxLuminance` | cd/m² | The brightest a small part of the picture may be |
+| `hdrMaxFrameAverageLuminance` | cd/m² | The brightest a whole picture may be, at most the peak |
+| `hdrMinLuminance` | 0.0001 cd/m² | The darkest |
+
+They are the units of HDR10's static metadata. Without a known peak none of
+them is sent, and the other two are left out when unknown. An SDR stream sends
+none. Hosts that don't know them ignore them. They are not part of
+`session/prepare`, since Hermes refuses a request there with a field it doesn't
+know.
+
+On Android the values are the display's `HdrCapabilities`, when it supports
+any kind of HDR. On Linux they come from the compositor and the monitor's EDID,
+converted to the video's own scale as described for HDR10 game tone mapping
+below. Other systems send none yet. The stream report has them under "HDR
+luminance of this screen".
+
 ### HDR on Linux (beta)
 
 In **Settings → High Definition Media**, **HDR (beta)** asks the host for
@@ -159,7 +183,7 @@ is not simply the screen's peak. The compositor shows the video's reference
 white (203 cd/m²) as bright as its own (KDE's "SDR brightness"), so on a
 1000 cd/m² screen with SDR at 400 cd/m² the video reaches the screen's limit at
 507. GNOME does not say how bright a screen gets, so there the peak comes from
-the monitor's EDID. The value is read when the stream starts; with several HDR
+the monitor's EDID. The value is read just before the launch; with several HDR
 screens the dimmest one counts. `hestia check-hdr` prints it, and the stream
 report has it under "HDR10 game tone mapping".
 

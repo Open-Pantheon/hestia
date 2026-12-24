@@ -983,7 +983,7 @@ impl Controller {
         #[cfg(any(target_os = "android", target_os = "linux"))]
         if launched.request.hdr && launched.settings.hdr_game_mapping {
             let status = if standard_hdr {
-                config.hdr_game_peak_nits = crate::platform::hdr_display_peak_nits();
+                config.hdr_game_peak_nits = launched.request.hdr_luminance.map(|screen| screen.peak);
                 match config.hdr_game_peak_nits {
                     Some(peak) => format!("{peak} nits available for the host"),
                     None => "display peak unavailable".into(),

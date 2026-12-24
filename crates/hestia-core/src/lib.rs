@@ -34,8 +34,8 @@ use hestia_api::{
 use hestia_crypto::{ClientIdentity, pem};
 use hestia_discovery::{DiscoveredHost, netif};
 use hestia_nvhttp::{
-    AppInfo, AudioConfig, DEFAULT_HTTP_PORT, DEFAULT_HTTPS_PORT, LaunchRequest, LaunchResponse, NvHttpClient,
-    PairingOutcome, PairingPin, ServerInfo, TlsSessions, launch::MediaMirrorRequest,
+    AppInfo, AudioConfig, DEFAULT_HTTP_PORT, DEFAULT_HTTPS_PORT, HdrLuminance, LaunchRequest, LaunchResponse,
+    NvHttpClient, PairingOutcome, PairingPin, ServerInfo, TlsSessions, launch::MediaMirrorRequest,
 };
 use log::{info, warn};
 use serde::{Deserialize, Serialize};
@@ -541,6 +541,15 @@ impl LaunchedSession {
             "requested",
             format!("{}x{} @ {}", self.request.width, self.request.height, self.request.fps),
         );
+        if self.request.hdr {
+            r.field(
+                "Launch",
+                "HDR luminance of this screen",
+                self.request
+                    .hdr_luminance
+                    .map_or_else(|| "unknown, not sent".into(), |screen| screen.to_string()),
+            );
+        }
         match &self.prepared {
             Some(p) => {
                 let vd = &p.virtual_display;
@@ -715,6 +724,8 @@ pub struct DeviceInfo {
     pub display_width: u32,
     pub display_height: u32,
     pub refresh_rate: u32,
+    /// What an HDR stream may look like on its screen, where that is known.
+    pub hdr_luminance: Option<HdrLuminance>,
 }
 
 impl Default for DeviceInfo {
@@ -734,6 +745,7 @@ impl Default for DeviceInfo {
             display_width: 1920,
             display_height: 1080,
             refresh_rate: 60,
+            hdr_luminance: None,
         }
     }
 }
@@ -1685,6 +1697,7 @@ impl HestiaClient {
             AudioLayout::Surround71 => AudioConfig::Surround71,
         };
         request.hdr = settings.video_range.is_hdr();
+        request.hdr_luminance = device.hdr_luminance.filter(|_| request.hdr);
         request.virtual_display = settings.virtual_display && server_info.virtual_display_capable;
         request.prefer_vulkan_video = settings.prefers_vulkan_encoder();
         request.strict_gpu_only = settings.strict_gpu_only;
@@ -2033,6 +2046,22 @@ mod tests {
                 ..Default::default()
             },
         }
+    }
+
+    #[test]
+    fn launch_report_has_the_screens_luminance_for_hdr_only() {
+        let text = |hdr, hdr_luminance| {
+            let mut launched = session("rtsp://192.168.1.20:48010", CodecPreference::Auto);
+            launched.request.hdr = hdr;
+            launched.request.hdr_luminance = hdr_luminance;
+            let mut report = report::StreamReport::new("test", logcapture::mark());
+            launched.add_to_report(&mut report);
+            report.render()
+        };
+        let screen = HdrLuminance::new(1300, Some(800), Some(5));
+        assert!(text(true, screen).contains("peak 1300, frame average 800, minimum 0.0005 cd/m²"));
+        assert!(text(true, None).contains("unknown, not sent"));
+        assert!(!text(false, screen).contains("HDR luminance"));
     }
 
     #[test]

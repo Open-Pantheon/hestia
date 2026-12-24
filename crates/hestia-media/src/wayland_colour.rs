@@ -39,6 +39,17 @@ pub struct ColourManagement {
     pub outputs: Vec<OutputColour>,
 }
 
+/// How bright and dark something gets.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct Luminance {
+    /// The brightest a small part of the picture may be (cd/m²).
+    pub peak: u32,
+    /// The brightest a whole picture may be (cd/m²).
+    pub frame_average: Option<u32>,
+    /// The darkest (0.0001 cd/m²).
+    pub min: Option<u32>,
+}
+
 /// What one output reports as its current image description.
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
 pub struct OutputColour {
@@ -53,8 +64,10 @@ pub struct OutputColour {
     pub luminances: Option<(u32, u32, u32)>,
     /// The output's own minimum (0.0001 cd/m²) and maximum (cd/m²).
     pub target_luminance: Option<(u32, u32)>,
-    /// The maximum (cd/m²) in the monitor's EDID.
-    pub edid_peak: Option<u32>,
+    /// The brightest a whole picture may be on the output (cd/m²).
+    pub target_frame_average: Option<u32>,
+    /// What the monitor's EDID says.
+    pub edid: Option<Luminance>,
     /// Why the output gave no description.
     pub failed: Option<String>,
 }
@@ -109,36 +122,49 @@ impl OutputColour {
         red.max(green).max(blue).max(1.0)
     }
 
-    /// The output's peak (cd/m²): the compositor's figure, or the monitor's
-    /// own where that is only PQ's limit. GNOME gives every HDR output that.
-    fn peak(&self) -> Option<u32> {
+    /// What the output shows: the compositor's figures, or the monitor's own
+    /// where the peak is only PQ's limit. GNOME gives every HDR output that.
+    fn luminance(&self) -> Option<Luminance> {
         match self.target_luminance {
-            Some((_, peak)) if peak < PQ_LIMIT => Some(peak),
-            Some(_) => self.edid_peak,
+            Some((min, peak)) if peak < PQ_LIMIT => Some(Luminance {
+                peak,
+                frame_average: self
+                    .target_frame_average
+                    .or_else(|| self.edid.and_then(|monitor| monitor.frame_average)),
+                min: Some(min),
+            }),
+            Some(_) => self.edid,
             None => None,
         }
     }
 
-    /// The brightest a PQ video may get before this HDR output has to
-    /// compress it, in the video's own cd/m². This is not the output's peak:
-    /// the compositor shows the video's reference white as bright as the
-    /// output's (KDE's "SDR brightness"), and everything else in proportion.
-    fn video_peak(&self) -> Option<u16> {
+    /// What a PQ video may ask for before this HDR output has to compress it,
+    /// in the video's own cd/m². This is not what the output shows: the
+    /// compositor makes the video's reference white as bright as the output's
+    /// (KDE's "SDR brightness"), and everything else in proportion.
+    fn video_luminance(&self) -> Option<Luminance> {
         if !self.hdr() {
             return None;
         }
-        let peak = self.peak()?;
+        let output = self.luminance()?;
         let reference = self
             .luminances
             .map_or(PQ_REFERENCE_WHITE, |(_, _, reference)| reference.into());
-        let peak = (u64::from(peak) * PQ_REFERENCE_WHITE).checked_div(reference)?;
-        u16::try_from(peak.min(PQ_LIMIT.into())).ok().filter(|&peak| peak > 0)
+        let video = |value: u32, limit: u32| {
+            let value = (u64::from(value) * PQ_REFERENCE_WHITE).checked_div(reference)?;
+            u32::try_from(value.min(limit.into())).ok()
+        };
+        Some(Luminance {
+            peak: video(output.peak, PQ_LIMIT).filter(|&peak| peak > 0)?,
+            frame_average: output.frame_average.and_then(|average| video(average, PQ_LIMIT)),
+            min: output.min.and_then(|min| video(min, u32::MAX)),
+        })
     }
 }
 
-/// The peak in the EDID of the monitor on connector `name` ("DP-1"). Two
+/// What the EDID of the monitor on connector `name` ("DP-1") says. Two
 /// graphics cards may both have one of that name; the lower peak is safe.
-fn monitor_peak(name: &str) -> Option<u32> {
+fn monitor_luminance(name: &str) -> Option<Luminance> {
     let connectors = std::fs::read_dir("/sys/class/drm").ok()?.flatten();
     connectors
         .filter(|c| {
@@ -148,13 +174,14 @@ fn monitor_peak(name: &str) -> Option<u32> {
                 .and_then(|f| f.split_once('-'))
                 .is_some_and(|(_, n)| n == name)
         })
-        .filter_map(|c| edid_peak(&std::fs::read(c.path().join("edid")).ok()?))
-        .min()
+        .filter_map(|c| edid_luminance(&std::fs::read(c.path().join("edid")).ok()?))
+        .min_by_key(|monitor| monitor.peak)
 }
 
-/// The desired maximum luminance (cd/m²) of CTA-861's HDR static metadata
-/// data block, if the EDID has it.
-fn edid_peak(edid: &[u8]) -> Option<u32> {
+/// The desired content luminances of CTA-861's HDR static metadata data
+/// block, if the EDID has them. The peak comes first and the others may be
+/// missing; a zero says nothing.
+fn edid_luminance(edid: &[u8]) -> Option<Luminance> {
     // Extension blocks follow the base one; 2 is CTA-861's tag.
     for block in edid.as_chunks::<128>().0.iter().skip(1).filter(|b| b[0] == 2) {
         // Data blocks lie between byte 4 and the first detailed timing.
@@ -162,10 +189,17 @@ fn edid_peak(edid: &[u8]) -> Option<u32> {
         while let [header, tail @ ..] = rest {
             let (data, next) = tail.split_at_checked(usize::from(header & 0x1f))?;
             // Extended tag 6: EOTFs, descriptor types, then the luminances.
-            if let (7, [6, _, _, code, ..]) = (header >> 5, data)
-                && *code > 0
-            {
-                return Some((50.0 * (f64::from(*code) / 32.0).exp2()).round() as u32);
+            if let (7, [6, _, _, codes @ ..]) = (header >> 5, data) {
+                let code = |index: usize| codes.get(index).filter(|&&code| code > 0).map(|&code| f64::from(code));
+                let bright = |code: f64| 50.0 * (code / 32.0).exp2();
+                if let Some(peak) = code(0).map(bright) {
+                    return Some(Luminance {
+                        peak: peak.round() as u32,
+                        frame_average: code(1).map(|average| bright(average).round() as u32),
+                        // A hundredth of the peak at most.
+                        min: code(2).map(|min| (peak / 100.0 * (min / 255.0).powi(2) * 10_000.0).round() as u32),
+                    });
+                }
             }
             rest = next;
         }
@@ -180,7 +214,7 @@ impl ColourManagement {
         let conn = Connection::connect_to_env().map_err(|e| format!("no Wayland session ({e})"))?;
         let mut answer = Self::query_on(&conn)?;
         for output in &mut answer.outputs {
-            output.edid_peak = monitor_peak(&output.name);
+            output.edid = monitor_luminance(&output.name);
         }
         Ok(answer)
     }
@@ -286,14 +320,34 @@ impl ColourManagement {
             if let Some((_, max)) = o.target_luminance {
                 let _ = write!(s, ", peak {max} cd/m²");
             }
-            if let Some(peak) = o.edid_peak {
+            if let Some(average) = o.target_frame_average {
+                let _ = write!(s, ", frame average {average} cd/m²");
+            }
+            if let Some(Luminance {
+                peak, frame_average, ..
+            }) = o.edid
+            {
                 let _ = write!(s, ", monitor's EDID {peak} cd/m²");
+                if let Some(average) = frame_average {
+                    let _ = write!(s, " and {average} as frame average");
+                }
             }
             if let Some((_, _, reference)) = o.luminances {
                 let _ = write!(s, ", reference white {reference} cd/m²");
             }
-            if let Some(peak) = o.video_peak() {
+            if let Some(Luminance {
+                peak,
+                frame_average,
+                min,
+            }) = o.video_luminance()
+            {
                 let _ = write!(s, ", video up to {peak} cd/m²");
+                if let Some(average) = frame_average {
+                    let _ = write!(s, ", {average} as frame average");
+                }
+                if let Some(min) = min {
+                    let _ = write!(s, ", down to {}", f64::from(min) / 10_000.0);
+                }
             }
             s.push(')');
         }
@@ -326,18 +380,21 @@ impl ColourManagement {
         Ok(())
     }
 
-    /// How bright HDR video may get, for the host to fit a game to. With
+    /// What HDR video may ask for, for the host to fit its picture to. With
     /// several HDR outputs it is the dimmest one's: which of them shows the
     /// window isn't known here, and it may move.
-    pub fn video_peak(&self) -> Option<u16> {
-        self.outputs.iter().filter_map(OutputColour::video_peak).min()
+    pub fn video_luminance(&self) -> Option<Luminance> {
+        self.outputs
+            .iter()
+            .filter_map(OutputColour::video_luminance)
+            .min_by_key(|output| output.peak)
     }
 }
 
-/// See [`ColourManagement::video_peak`]. Asks the compositor anew, as the
+/// See [`ColourManagement::video_luminance`]. Asks the compositor anew, as the
 /// brightness and HDR mode can change between streams.
-pub fn video_peak_nits() -> Option<u16> {
-    ColourManagement::query().ok()?.video_peak()
+pub fn video_luminance() -> Option<Luminance> {
+    ColourManagement::query().ok()?.video_luminance()
 }
 
 static CHECKED: std::sync::OnceLock<String> = std::sync::OnceLock::new();
@@ -500,6 +557,9 @@ impl Dispatch<WpImageDescriptionInfoV1, usize> for Query {
             } => o.luminances = Some((min_lum, max_lum, reference_lum)),
             wp_image_description_info_v1::Event::TargetLuminance { min_lum, max_lum } => {
                 o.target_luminance = Some((min_lum, max_lum));
+            }
+            wp_image_description_info_v1::Event::TargetMaxFall { max_fall } => {
+                o.target_frame_average = Some(max_fall).filter(|&average| average > 0);
             }
             // An ICC file arrives as a descriptor; dropping it closes it.
             _ => {}
@@ -687,6 +747,9 @@ mod tests {
                         info.luminances(min, max, reference);
                         let (min, max) = screen.target_luminance.unwrap();
                         info.target_luminance(min, max);
+                        if let Some(average) = screen.target_frame_average {
+                            info.target_max_fall(average);
+                        }
                         info.done();
                     }
                     display.flush_clients().unwrap();
@@ -709,8 +772,21 @@ mod tests {
             chromaticities: None,
             luminances: Some(luminances),
             target_luminance: Some(target_luminance),
-            edid_peak: None,
+            target_frame_average: None,
+            edid: None,
             failed: None,
+        }
+    }
+
+    fn peak(luminance: Option<Luminance>) -> Option<u32> {
+        luminance.map(|l| l.peak)
+    }
+
+    fn luminance(peak: u32, frame_average: Option<u32>, min: Option<u32>) -> Luminance {
+        Luminance {
+            peak,
+            frame_average,
+            min,
         }
     }
 
@@ -747,7 +823,7 @@ mod tests {
         assert_eq!(o.target_luminance, Some((5, 1000)));
         assert!(o.hdr());
         assert!(c.summary().contains("DP-1: HDR"), "{}", c.summary());
-        assert_eq!(c.video_peak(), Some(1000));
+        assert_eq!(peak(c.video_luminance()), Some(1000));
     }
 
     #[test]
@@ -825,7 +901,7 @@ mod tests {
         use TransferFunction::Gamma22;
         let query = |output| {
             let c = query_compositor(Some(output));
-            (c.hdr_screen().is_ok(), c.video_peak())
+            (c.hdr_screen().is_ok(), peak(c.video_luminance()))
         };
         // HDR on, with KDE's "SDR brightness" at 200 and 400.
         assert_eq!(
@@ -871,7 +947,7 @@ mod tests {
         // 410 cd/m² and "SDR brightness" at 370, both dimmed to about 77 %.
         let c = tinted([RED, GREEN, BLUE], 317, 286);
         assert_eq!(c.hdr_screen(), Ok(()), "{}", c.summary());
-        assert_eq!(c.video_peak(), Some(225), "the dimming cancels out");
+        assert_eq!(peak(c.video_luminance()), Some(225), "the dimming cancels out");
         // Dimmed below SDR's peak, yet above it without the tint.
         assert!(tinted([RED, GREEN, BLUE], 180, 171).hdr_screen().is_ok());
         // An SDR screen with a wide gamut: KWin's 200 cd/m², then HDR at 250.
@@ -886,7 +962,7 @@ mod tests {
     }
 
     #[test]
-    fn video_peak_follows_the_outputs_reference_white() {
+    fn video_luminance_follows_the_outputs_reference_white() {
         let output = |peak, reference| OutputColour {
             transfer_function: Some(TransferFunction::St2084Pq),
             luminances: Some((50, 10_000, reference)),
@@ -894,47 +970,75 @@ mod tests {
             ..OutputColour::default()
         };
         // As bright as the video's own reference white: nothing to convert.
-        assert_eq!(output(1000, 203).video_peak(), Some(1000));
+        assert_eq!(peak(output(1000, 203).video_luminance()), Some(1000));
         // The compositor brightens the video, so the output's peak comes sooner.
-        assert_eq!(output(1000, 400).video_peak(), Some(507));
+        assert_eq!(peak(output(1000, 400).video_luminance()), Some(507));
         // It darkens it, so there is more room.
-        assert_eq!(output(1000, 100).video_peak(), Some(2030));
-        assert_eq!(output(4000, 80).video_peak(), Some(10_000), "PQ's own limit");
+        assert_eq!(peak(output(1000, 100).video_luminance()), Some(2030));
+        assert_eq!(peak(output(4000, 80).video_luminance()), Some(10_000), "PQ's own limit");
         // GNOME names PQ's limit for every HDR output: the monitor knows.
-        assert_eq!(output(10_000, 203).video_peak(), None);
+        assert_eq!(peak(output(10_000, 203).video_luminance()), None);
         let gnome = |reference| OutputColour {
-            edid_peak: Some(591),
+            edid: Some(luminance(591, None, None)),
             ..output(10_000, reference)
         };
-        assert_eq!(gnome(203).video_peak(), Some(591));
-        assert_eq!(gnome(406).video_peak(), Some(295));
+        assert_eq!(peak(gnome(203).video_luminance()), Some(591));
+        assert_eq!(peak(gnome(406).video_luminance()), Some(295));
         let kwin = OutputColour {
-            edid_peak: Some(591),
+            edid: Some(luminance(591, None, None)),
             ..output(450, 203)
         };
-        assert_eq!(kwin.video_peak(), Some(450), "set by the user in KDE's settings");
+        assert_eq!(
+            peak(kwin.video_luminance()),
+            Some(450),
+            "set by the user in KDE's settings"
+        );
         // Nothing to go by.
-        assert_eq!(output(1000, 0).video_peak(), None);
-        assert_eq!(output(0, 203).video_peak(), None);
+        assert_eq!(peak(output(1000, 0).video_luminance()), None);
+        assert_eq!(peak(output(0, 203).video_luminance()), None);
         let unknown = OutputColour {
             target_luminance: None,
             ..output(1000, 203)
         };
-        assert_eq!(unknown.video_peak(), None);
+        assert_eq!(peak(unknown.video_luminance()), None);
         let sdr = OutputColour {
             transfer_function: Some(TransferFunction::Gamma22),
             ..output(1000, 203)
         };
-        assert_eq!(sdr.video_peak(), None);
+        assert_eq!(peak(sdr.video_luminance()), None);
 
         let mut compositor = hdr_compositor();
-        assert_eq!(compositor.video_peak(), None);
+        assert_eq!(peak(compositor.video_luminance()), None);
         compositor.outputs = vec![output(1000, 203), sdr, output(600, 203), unknown];
-        assert_eq!(compositor.video_peak(), Some(600), "the dimmest HDR output");
+        assert_eq!(peak(compositor.video_luminance()), Some(600), "the dimmest HDR output");
     }
 
     #[test]
-    fn edid_peak_reads_the_hdr_metadata_block() {
+    fn video_luminance_has_the_frame_average_and_black_too() {
+        let mut kwin = screen(TransferFunction::Gamma22, Primaries::Bt2020, (0, 1000, 406), (50, 1000));
+        kwin.target_frame_average = Some(400);
+        // All of it on the video's own scale: half as bright here.
+        let c = query_compositor(Some(kwin.clone()));
+        assert_eq!(c.outputs[0].target_frame_average, Some(400));
+        assert_eq!(c.video_luminance(), Some(luminance(500, Some(200), Some(25))));
+        assert!(
+            c.summary()
+                .contains("video up to 500 cd/m², 200 as frame average, down to 0.0025"),
+            "{}",
+            c.summary()
+        );
+        // The monitor fills in what the compositor leaves out, and only that.
+        kwin.edid = Some(luminance(800, Some(300), Some(9)));
+        assert_eq!(kwin.video_luminance(), Some(luminance(500, Some(200), Some(25))));
+        kwin.target_frame_average = None;
+        assert_eq!(kwin.video_luminance(), Some(luminance(500, Some(150), Some(25))));
+        // GNOME's figures are PQ's, not the screen's.
+        kwin.target_luminance = Some((0, 10_000));
+        assert_eq!(kwin.video_luminance(), Some(luminance(400, Some(150), Some(4))));
+    }
+
+    #[test]
+    fn edid_luminance_reads_the_hdr_metadata_block() {
         let edid = |blocks: &[u8]| {
             let mut edid = [0; 256];
             edid[128] = 2;
@@ -942,16 +1046,25 @@ mod tests {
             edid[132..132 + blocks.len()].copy_from_slice(blocks);
             edid
         };
-        // A video block, then HDR metadata: extended tag 6, PQ, type 1, 600 cd/m².
+        // A video block, then HDR metadata: extended tag 6, PQ, type 1, 600,
+        // 400 and 0.15 cd/m².
         let hdr = [0x42, 0x10, 0x1f, 0xe6, 0x06, 0x05, 0x01, 114, 96, 40];
-        assert_eq!(edid_peak(&edid(&hdr)), Some(591));
+        assert_eq!(edid_luminance(&edid(&hdr)), Some(luminance(591, Some(400), Some(1454))));
+        // The last ones left out, then named as unknown.
+        let peak_only = Some(luminance(591, None, None));
+        assert_eq!(edid_luminance(&edid(&[0xe4, 0x06, 0x05, 0x01, 114])), peak_only);
+        assert_eq!(
+            edid_luminance(&edid(&[0xe5, 0x06, 0x05, 0x01, 114, 96])),
+            Some(luminance(591, Some(400), None))
+        );
+        assert_eq!(edid_luminance(&edid(&[0xe6, 0x06, 0x05, 0x01, 114, 0, 0])), peak_only);
         // HDR without luminances, no HDR, and a length that runs out.
-        assert_eq!(edid_peak(&edid(&[0xe3, 0x06, 0x05, 0x01])), None);
-        assert_eq!(edid_peak(&edid(&[0xe6, 0x06, 0x05, 0x01, 0, 0, 0])), None);
-        assert_eq!(edid_peak(&edid(&[0x42, 0x10, 0x1f])), None);
-        assert_eq!(edid_peak(&edid(&[0xff, 0x06, 0x05])), None);
-        assert_eq!(edid_peak(&edid(&hdr)[..128]), None);
-        assert_eq!(edid_peak(&[]), None);
+        assert_eq!(edid_luminance(&edid(&[0xe3, 0x06, 0x05, 0x01])), None);
+        assert_eq!(edid_luminance(&edid(&[0xe6, 0x06, 0x05, 0x01, 0, 0, 0])), None);
+        assert_eq!(edid_luminance(&edid(&[0x42, 0x10, 0x1f])), None);
+        assert_eq!(edid_luminance(&edid(&[0xff, 0x06, 0x05])), None);
+        assert_eq!(edid_luminance(&edid(&hdr)[..128]), None);
+        assert_eq!(edid_luminance(&[]), None);
     }
 
     #[test]
