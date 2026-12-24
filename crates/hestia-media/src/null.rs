@@ -65,7 +65,7 @@ mod tests {
         sink.submit(EncodedFrame {
             frame_number: 1,
             keyframe: true,
-            data: vec![0; 10],
+            data: vec![0; 10].into(),
             received_at: Instant::now(),
             idr_requested_at: None,
             loss_detected_at: None,

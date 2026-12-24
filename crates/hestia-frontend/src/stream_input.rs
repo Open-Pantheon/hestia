@@ -1,6 +1,6 @@
 //! Translates stream input and gestures without depending on the frontend.
 
-use std::time::Instant;
+use std::time::{Duration, Instant};
 
 use hestia_core::stream::InputEvent;
 use hestia_core::stream::input::{Modifiers, MotionSensor, MouseButton, PenTool, TouchPhase, vk};
@@ -10,6 +10,9 @@ use crate::keymap::{self, Mapped};
 use crate::touch::{self, Trackpad};
 use crate::typing;
 use crate::virtual_pad::{PadState, VirtualPad};
+
+/// Shortest gap between two captured-pointer motion packets.
+const MOTION_INTERVAL: Duration = Duration::from_millis(8);
 
 const TOUCH_SCROLL_SPEED: f32 = 2.0;
 const TRACKPAD_SPEED: f32 = 1.4;
@@ -105,6 +108,11 @@ impl Held {
         }
     }
 
+    /// Whether the host has `key` down.
+    pub(crate) fn holds(&self, key: u16) -> bool {
+        self.keys.contains(&key)
+    }
+
     /// The modifiers held right now.
     pub(crate) fn modifiers(&self) -> Modifiers {
         let held = |keys: &[u16]| self.keys.iter().any(|k| keys.contains(k));
@@ -188,6 +196,9 @@ pub(crate) struct StreamInput {
     /// Pointer capture asked for: the host gets relative motion.
     pub(crate) capture: bool,
     motion_remainder: (f64, f64),
+    /// Captured-pointer deltas waiting for the next motion packet.
+    pending_motion: (i32, i32),
+    last_motion: Option<Instant>,
     /// The host takes pen and touch events.
     pub(crate) pen_and_touch: bool,
 }
@@ -215,6 +226,8 @@ impl StreamInput {
             focused: true,
             capture: false,
             motion_remainder: (0.0, 0.0),
+            pending_motion: (0, 0),
+            last_motion: None,
             pen_and_touch: false,
         }
     }
@@ -258,13 +271,37 @@ impl StreamInput {
         self.capture && self.focused
     }
 
-    /// Relative mouse motion while captured, with sub-pixel motion carried over.
-    pub(crate) fn relative_motion(&mut self, dx: f64, dy: f64) -> Option<InputEvent> {
+    /// Relative mouse motion while captured, one packet per `MOTION_INTERVAL`.
+    /// A high-rate mouse reports a sample every 1–2 ms and each one would
+    /// otherwise be its own control packet, so the deltas add up and go out
+    /// together. The last few pixels of a glide ride along with the next
+    /// sample: at most one interval of lag, never a lost delta.
+    pub(crate) fn relative_motion(&mut self, dx: f64, dy: f64, now: Instant) -> Option<InputEvent> {
+        self.collect_motion(dx, dy);
+        if self
+            .last_motion
+            .is_some_and(|sent| now.duration_since(sent) < MOTION_INTERVAL)
+        {
+            return None;
+        }
+        self.take_motion(now)
+    }
+
+    /// Adds one sample to the pending motion, carrying the fraction over.
+    fn collect_motion(&mut self, dx: f64, dy: f64) {
         let (fx, fy) = (dx + self.motion_remainder.0, dy + self.motion_remainder.1);
         let (ix, iy) = (fx.trunc(), fy.trunc());
         self.motion_remainder = (fx - ix, fy - iy);
-        let clamp = |v: f64| v.clamp(i16::MIN as f64, i16::MAX as f64) as i16;
-        let (dx, dy) = (clamp(ix), clamp(iy));
+        self.pending_motion.0 += ix as i32;
+        self.pending_motion.1 += iy as i32;
+    }
+
+    /// Sends what has collected since the last packet.
+    fn take_motion(&mut self, now: Instant) -> Option<InputEvent> {
+        self.last_motion = Some(now);
+        let (dx, dy) = std::mem::take(&mut self.pending_motion);
+        let clamp = |v: i32| v.clamp(i16::MIN as i32, i16::MAX as i32) as i16;
+        let (dx, dy) = (clamp(dx), clamp(dy));
         (dx != 0 || dy != 0).then_some(InputEvent::MouseMove { dx, dy })
     }
 
@@ -879,14 +916,35 @@ mod tests {
     #[test]
     fn relative_motion_keeps_fractions() {
         let mut input = StreamInput::new(1920, (200.0, 100.0), false);
-        assert_eq!(input.relative_motion(0.6, -0.4), None);
+        input.collect_motion(0.6, -0.4);
+        assert_eq!(input.take_motion(Instant::now()), None);
+        input.collect_motion(0.6, -0.8);
         assert_eq!(
-            input.relative_motion(0.6, -0.8),
+            input.take_motion(Instant::now()),
             Some(InputEvent::MouseMove { dx: 1, dy: -1 })
         );
+        input.collect_motion(1e9, 0.0);
         assert_eq!(
-            input.relative_motion(1e9, 0.0),
+            input.take_motion(Instant::now()),
             Some(InputEvent::MouseMove { dx: i16::MAX, dy: 0 })
+        );
+    }
+
+    #[test]
+    fn fast_motion_travels_as_one_packet() {
+        let mut input = StreamInput::new(1920, (200.0, 100.0), false);
+        let now = Instant::now();
+        // The first sample goes at once; the ones inside the interval wait and
+        // arrive together with it once the interval has passed.
+        assert_eq!(
+            input.relative_motion(2.0, 0.0, now),
+            Some(InputEvent::MouseMove { dx: 2, dy: 0 })
+        );
+        assert_eq!(input.relative_motion(1.0, 0.0, now), None);
+        assert_eq!(input.relative_motion(0.5, 3.0, now), None);
+        assert_eq!(
+            input.relative_motion(0.5, 0.0, now + MOTION_INTERVAL),
+            Some(InputEvent::MouseMove { dx: 2, dy: 3 })
         );
     }
 

@@ -25,21 +25,34 @@ pub fn gcm_encrypt(key: &[u8; 16], iv: &[u8; 12], plaintext: &[u8]) -> (Vec<u8>,
     (buf, tag_bytes)
 }
 
-/// Decrypts and authenticates; `None` if the tag doesn't match.
-pub fn gcm_decrypt(key: &[u8; 16], iv: &[u8; 12], ciphertext: &[u8], tag: &[u8]) -> Option<Vec<u8>> {
+/// A keyed cipher, so the AES key schedule is paid once per stream instead of
+/// once per packet.
+pub type GcmSession = Aes128Gcm;
+
+pub fn gcm_session(key: &[u8; 16]) -> GcmSession {
+    Aes128Gcm::new(GenericArray::from_slice(key))
+}
+
+/// Decrypts `ciphertext` in place. On `None` the tag did not match and the
+/// buffer holds unusable bytes, so the caller must not read it again.
+pub fn gcm_decrypt_in_place(cipher: &GcmSession, iv: &[u8; 12], ciphertext: &mut [u8], tag: &[u8]) -> Option<()> {
     if tag.len() != GCM_TAG_LEN {
         return None;
     }
-    let cipher = Aes128Gcm::new(GenericArray::from_slice(key));
-    let mut buf = ciphertext.to_vec();
     cipher
         .decrypt_in_place_detached(
             GenericArray::from_slice(iv),
             b"",
-            &mut buf,
+            ciphertext,
             GenericArray::from_slice(tag),
         )
-        .ok()?;
+        .ok()
+}
+
+/// Decrypts and authenticates; `None` if the tag doesn't match.
+pub fn gcm_decrypt(key: &[u8; 16], iv: &[u8; 12], ciphertext: &[u8], tag: &[u8]) -> Option<Vec<u8>> {
+    let mut buf = ciphertext.to_vec();
+    gcm_decrypt_in_place(&gcm_session(key), iv, &mut buf, tag)?;
     Some(buf)
 }
 
@@ -62,11 +75,21 @@ pub fn cbc_encrypt_pkcs7(key: &[u8; 16], iv: &[u8; 16], plaintext: &[u8]) -> Vec
 
 /// AES-128-CBC decryption with PKCS#7 padding removal.
 pub fn cbc_decrypt_pkcs7(key: &[u8; 16], iv: &[u8; 16], ciphertext: &[u8]) -> Option<Vec<u8>> {
+    let mut out = Vec::with_capacity(ciphertext.len());
+    cbc_decrypt_pkcs7_into(key, iv, ciphertext, &mut out)?;
+    Some(out)
+}
+
+/// The same, writing into a buffer the caller owns so the audio path can
+/// reuse one per packet instead of allocating one per packet. `out` is
+/// cleared first.
+pub fn cbc_decrypt_pkcs7_into(key: &[u8; 16], iv: &[u8; 16], ciphertext: &[u8], out: &mut Vec<u8>) -> Option<()> {
     if ciphertext.is_empty() || ciphertext.len() % 16 != 0 {
         return None;
     }
     let cipher = Aes128::new(GenericArray::from_slice(key));
-    let mut out = ciphertext.to_vec();
+    out.clear();
+    out.extend_from_slice(ciphertext);
     let mut prev = *iv;
     for block in out.chunks_exact_mut(16) {
         let mut this = [0u8; 16];
@@ -82,7 +105,7 @@ pub fn cbc_decrypt_pkcs7(key: &[u8; 16], iv: &[u8; 16], ciphertext: &[u8]) -> Op
         return None;
     }
     out.truncate(out.len() - pad);
-    Some(out)
+    Some(())
 }
 
 #[cfg(test)]

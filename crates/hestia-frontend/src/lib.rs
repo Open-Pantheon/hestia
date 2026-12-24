@@ -29,7 +29,10 @@ pub mod gl_yuv;
 mod hostinfo;
 pub mod input;
 mod keymap;
+#[cfg_attr(not(target_os = "linux"), allow(dead_code))]
+mod navigation;
 mod netroute;
+mod pad_menu;
 #[cfg_attr(not(target_os = "linux"), allow(dead_code))]
 mod padmap;
 pub mod platform;

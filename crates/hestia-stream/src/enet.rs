@@ -45,6 +45,18 @@ const THROTTLE_ACCELERATION: u32 = 2;
 const THROTTLE_DECELERATION: u32 = 2;
 const DEFAULT_RTT: u32 = 500;
 const PING_INTERVAL: u32 = 500;
+/// Datagrams one [`EnetClient::poll`] pass reads. The receive loop and the
+/// thread's sends share one lock with the input path, so a burst cannot keep
+/// an input packet waiting behind the socket; what is left over is read on the
+/// next pass, which the deadline below already promises to come soon.
+const MAX_DATAGRAMS_PER_POLL: usize = 16;
+/// How long [`EnetClient::next_deadline`] lets a thread sleep while nothing
+/// waits for an acknowledgement. The sleeper doesn't see what other threads
+/// send, so this bounds how late it notices that such a packet was lost.
+/// Moonlight's control thread uses the same 10 ms.
+const IDLE_WAIT: u32 = 10;
+/// The most commands ENet puts in one datagram.
+const MAX_PACKET_COMMANDS: usize = 32;
 /// Moonlight sets the peer timeout to 10 s (`enet_peer_timeout(peer, 2, 10000, 10000)`).
 const TIMEOUT_LIMIT: u32 = 2;
 const TIMEOUT_MINIMUM: u32 = 10_000;
@@ -355,6 +367,13 @@ impl EnetClient {
                 "control packet larger than the ENet MTU",
             ));
         }
+        // The receiver drops an unreliable packet whose number is not above the
+        // last one, and the number has 16 bits. A reliable command starts the
+        // count again, so C ENet sends one here too.
+        let delivery = match delivery {
+            Delivery::Unreliable if self.channels[channel as usize].out_unreliable == u16::MAX => Delivery::Reliable,
+            other => other,
+        };
         let mut cmd = Vec::with_capacity(8 + data.len());
         match delivery {
             Delivery::Reliable => {
@@ -399,7 +418,7 @@ impl EnetClient {
         cmd[2..4].copy_from_slice(&seq.to_be_bytes());
         let now = self.now();
         if reliable {
-            let rto = self.rtt + 4 * self.rtt_var;
+            let rto = self.retransmit_timeout();
             self.sent.push(SentCommand {
                 channel,
                 seq,
@@ -440,7 +459,7 @@ impl EnetClient {
         for c in commands {
             packet.extend_from_slice(c);
         }
-        self.socket.send_to(&packet, self.remote)?;
+        self.send_datagram(&packet)?;
         // CONNECT is the only command we transmit while connecting, including retries.
         if self.state == State::Connecting {
             self.handshake.connects_sent += 1;
@@ -464,14 +483,39 @@ impl EnetClient {
         for (channel, seq, sent) in self.acks.drain(..fit) {
             packet.extend_from_slice(&ack_command(channel, seq, sent));
         }
-        self.socket.send_to(&packet, self.remote)?;
+        self.send_datagram(&packet)?;
         self.last_send = self.now();
         Ok(())
     }
 
+    fn send_datagram(&self, packet: &[u8]) -> io::Result<()> {
+        self.check_sent(self.socket.send_to(packet, self.remote))
+    }
+
+    /// A network that goes away for a moment (Wi-Fi roaming, a new route)
+    /// only loses the datagram: reliable commands are sent again, and
+    /// [`check_timeouts`](Self::check_timeouts) ends the connection if the
+    /// network stays away. ENet does the same. While connecting the error
+    /// goes to the caller, because it says more than a timeout.
+    fn check_sent(&self, result: io::Result<usize>) -> io::Result<()> {
+        use io::ErrorKind::{AddrNotAvailable, HostUnreachable, NetworkDown, NetworkUnreachable, WouldBlock};
+        match result {
+            Err(e)
+                if self.state != State::Connecting
+                    && matches!(
+                        e.kind(),
+                        WouldBlock | AddrNotAvailable | NetworkDown | NetworkUnreachable | HostUnreachable
+                    ) =>
+            {
+                Ok(())
+            }
+            result => result.map(drop),
+        }
+    }
+
     /// Receives everything pending, sends acks, retransmits, pings. Never blocks.
     pub fn poll(&mut self) -> io::Result<Vec<Event>> {
-        loop {
+        for _ in 0..MAX_DATAGRAMS_PER_POLL {
             match self.socket.recv_from(&mut self.recv_buf) {
                 Ok((len, from)) => {
                     if from != self.remote && !(from.ip() == self.remote.ip() && from.port() == self.remote.port()) {
@@ -513,7 +557,10 @@ impl EnetClient {
     pub fn next_deadline(&self) -> Duration {
         let now = self.now();
         let mut wait = PING_INTERVAL.saturating_sub(now.wrapping_sub(self.last_send.max(self.last_receive)));
-        for s in &self.sent {
+        if self.sent.is_empty() {
+            wait = wait.min(IDLE_WAIT);
+        }
+        for s in &self.sent[..self.window()] {
             let due = s.sent_time.wrapping_add(s.rto);
             wait = wait.min(due.saturating_sub(now));
         }
@@ -525,10 +572,31 @@ impl EnetClient {
         let _ = wait_readable(&self.socket, timeout);
     }
 
+    /// How long a reliable command waits for its acknowledgement.
+    fn retransmit_timeout(&self) -> u32 {
+        (self.rtt + self.rtt.min(4 * self.rtt_var.max(1))).min(TIMEOUT_MAXIMUM / 5)
+    }
+
+    /// How many of the oldest unacknowledged commands may be sent again: ENet
+    /// keeps at most a window of reliable data in flight. The rest get their
+    /// turn as acknowledgements come in.
+    fn window(&self) -> usize {
+        let mut size = 0;
+        self.sent
+            .iter()
+            .take_while(|s| {
+                size += s.bytes.len();
+                size <= MAX_WINDOW_SIZE as usize
+            })
+            .count()
+    }
+
     fn check_timeouts(&mut self) -> io::Result<()> {
         let now = self.now();
+        let base = self.retransmit_timeout();
+        let window = self.window();
         let mut resend = Vec::new();
-        for s in self.sent.iter_mut() {
+        for s in &mut self.sent[..window] {
             if now.wrapping_sub(s.sent_time) < s.rto {
                 continue;
             }
@@ -543,15 +611,29 @@ impl EnetClient {
                 self.events.push_back(Event::TimedOut);
                 return Ok(());
             }
-            let base = self.rtt + self.rtt.min(4 * self.rtt_var.max(1));
-            let base = base.min(TIMEOUT_MAXIMUM / 5);
             s.rto = base * s.attempts.clamp(1, TIMEOUT_LIMIT);
             s.attempts += 1;
             s.sent_time = now;
             resend.push(s.bytes.clone());
         }
-        for cmd in resend {
-            self.transmit(&[cmd], true)?;
+        // After a gap in the network everything sent meanwhile is due at once.
+        // Share datagrams, or the burst holds up the link that just came back.
+        let room = self.mtu as usize - 4; // the header with its sent time
+        let mut rest = resend.as_slice();
+        while !rest.is_empty() {
+            let mut size = 0;
+            let fit = rest
+                .iter()
+                .take(MAX_PACKET_COMMANDS)
+                .take_while(|cmd| {
+                    size += cmd.len();
+                    size <= room
+                })
+                .count()
+                .max(1);
+            let (datagram, later) = rest.split_at(fit);
+            self.transmit(datagram, true)?;
+            rest = later;
         }
         Ok(())
     }
@@ -982,6 +1064,142 @@ mod tests {
         assert!(
             message.contains(&format!("first unexpected source {unexpected}")),
             "{message}"
+        );
+    }
+
+    /// A connected client and the socket that plays its host.
+    fn connected(channels: usize) -> (EnetClient, UdpSocket) {
+        let host = UdpSocket::bind("127.0.0.1:0").unwrap();
+        host.set_read_timeout(Some(Duration::from_secs(2))).unwrap();
+        let peer = host.local_addr().unwrap();
+        let responder = std::thread::spawn(move || {
+            let mut request = [0; 128];
+            let (_, client) = host.recv_from(&mut request).unwrap();
+            let mut verify = request[..48].to_vec();
+            verify[..4].copy_from_slice(&[0x80, 0, 0, 1]);
+            verify[4] = CMD_VERIFY_CONNECT | FLAG_ACKNOWLEDGE;
+            verify[10..12].fill(0); // The host picks the session ids.
+            host.send_to(&verify, client).unwrap();
+            host
+        });
+        let client = EnetClient::connect(peer, channels, 0, Duration::from_secs(2)).unwrap();
+        (client, responder.join().unwrap())
+    }
+
+    #[test]
+    fn a_network_that_goes_away_only_loses_datagrams() {
+        let (mut client, _host) = connected(1);
+        let failed = |kind: io::ErrorKind| Err(io::Error::from(kind));
+        for kind in [
+            io::ErrorKind::NetworkUnreachable,
+            io::ErrorKind::NetworkDown,
+            io::ErrorKind::HostUnreachable,
+            io::ErrorKind::AddrNotAvailable,
+            io::ErrorKind::WouldBlock,
+        ] {
+            client.state = State::Connected;
+            assert!(client.check_sent(failed(kind)).is_ok(), "{kind}");
+            client.state = State::Connecting;
+            assert_eq!(client.check_sent(failed(kind)).unwrap_err().kind(), kind);
+        }
+        client.state = State::Connected;
+        assert!(client.check_sent(failed(io::ErrorKind::PermissionDenied)).is_err());
+    }
+
+    #[test]
+    fn a_lost_packet_is_noticed_soon() {
+        let (mut client, _host) = connected(1);
+        assert!(client.sent.is_empty());
+        assert!(client.next_deadline() <= Duration::from_millis(IDLE_WAIT.into()));
+
+        // A link with a lot of jitter waits two round trips, not nine.
+        (client.rtt, client.rtt_var) = (20, 40);
+        client.send(0, b"key", Delivery::Reliable).unwrap();
+        assert_eq!(client.sent[0].rto, 40);
+        (client.rtt, client.rtt_var) = (20, 2);
+        assert_eq!(client.retransmit_timeout(), 28);
+    }
+
+    #[test]
+    fn lost_commands_share_datagrams_and_stay_within_the_window() {
+        let (mut client, host) = connected(1);
+        host.set_nonblocking(true).unwrap();
+        let mut datagram = [0; 2048];
+        for _ in 0..3000 {
+            client.send(0, &[0; 30], Delivery::Reliable).unwrap();
+            while host.recv_from(&mut datagram).is_ok() {}
+        }
+        client.sent.iter_mut().for_each(|s| s.rto = 0);
+        client.check_timeouts().unwrap();
+
+        let (mut datagrams, mut next) = (0, 1);
+        while let Ok((len, _)) = host.recv_from(&mut datagram) {
+            assert!(len <= client.mtu as usize);
+            datagrams += 1;
+            for command in datagram[4..len].chunks(36) {
+                assert_eq!((command[0] & CMD_MASK, be16(command, 2)), (CMD_SEND_RELIABLE, next));
+                next += 1;
+            }
+        }
+        // 36 bytes a command: 24 fill a datagram, 1820 fill the window.
+        assert_eq!((datagrams, next - 1), (76, 1820));
+
+        // The next ones go out once the host has the first.
+        assert_eq!(client.sent[1820].attempts, 1);
+        client.sent.drain(..100);
+        client.check_timeouts().unwrap();
+        assert_eq!(client.sent[1820 - 100].attempts, 2);
+    }
+
+    #[test]
+    fn unreliable_packets_go_on_after_65535() {
+        const CHANNEL: u8 = 3;
+        let host = UdpSocket::bind("127.0.0.1:0").unwrap();
+        host.set_read_timeout(Some(Duration::from_secs(2))).unwrap();
+        let peer = host.local_addr().unwrap();
+        let responder = std::thread::spawn(move || {
+            let mut request = [0; 128];
+            let (_, client) = host.recv_from(&mut request).unwrap();
+            let mut verify = request[..48].to_vec();
+            verify[..4].copy_from_slice(&[0x80, 0, 0, 1]);
+            verify[4] = CMD_VERIFY_CONNECT | FLAG_ACKNOWLEDGE;
+            verify[10..12].fill(0); // The host picks the session ids.
+            host.send_to(&verify, client).unwrap();
+            host
+        });
+        let mut client = EnetClient::connect(peer, 4, 0, Duration::from_secs(2)).unwrap();
+        let host = responder.join().unwrap();
+
+        client.channels[CHANNEL as usize].out_unreliable = u16::MAX - 1;
+        for reading in [b"a", b"b", b"c"] {
+            client.send(CHANNEL, reading, Delivery::Unreliable).unwrap();
+        }
+        // (command, reliable number, unreliable number, data) as the host sees them.
+        let mut sent = Vec::new();
+        let mut datagram = [0; 256];
+        while sent.len() < 3 {
+            let (len, _) = host.recv_from(&mut datagram).unwrap();
+            let mut command = &datagram[if datagram[0] & 0x80 != 0 { 4 } else { 2 }..len];
+            // The handshake's acknowledgement can share the first datagram.
+            while command.first().is_some_and(|c| c & CMD_MASK == CMD_ACKNOWLEDGE) {
+                command = &command[command_size(CMD_ACKNOWLEDGE)..];
+            }
+            if command.is_empty() {
+                continue;
+            }
+            let kind = command[0] & CMD_MASK;
+            let unreliable = (kind == CMD_SEND_UNRELIABLE).then(|| be16(command, 4));
+            sent.push((kind, be16(command, 2), unreliable, *command.last().unwrap()));
+        }
+        // The host drops an unreliable number that is not above the last one,
+        // so none may follow 65535 until a reliable packet restarts the count.
+        assert_eq!(
+            sent,
+            [
+                (CMD_SEND_UNRELIABLE, 0, Some(u16::MAX), b'a'),
+                (CMD_SEND_RELIABLE, 1, None, b'b'),
+                (CMD_SEND_UNRELIABLE, 1, Some(1), b'c'),
+            ]
         );
     }
 

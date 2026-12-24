@@ -81,19 +81,28 @@ pub struct SessionUrl {
 }
 
 impl SessionUrl {
-    /// Reuse the paired HTTPS peer when the response refers to the paired
-    /// hostname (including an empty or wildcard authority). An explicit
-    /// alternate media endpoint in the authenticated response takes priority.
-    pub fn use_authenticated_peer(&mut self, paired_host: &str, peer: SocketAddr) {
-        let paired_host = paired_host.trim_matches(['[', ']']).trim_end_matches('.');
-        let session_host = self.host.trim_matches(['[', ']']).trim_end_matches('.');
-        if !session_host.eq_ignore_ascii_case(paired_host) {
-            return;
-        }
+    /// Connect to the peer that answered the authenticated launch request.
+    /// Hosts put the address the request arrived on in `sessionUrl0`. Behind a
+    /// port forward that is the host's private LAN address, which a client on
+    /// another network can't reach. Only the port and scheme of the URL are
+    /// kept, as Moonlight does.
+    pub fn use_authenticated_peer(&mut self, peer: SocketAddr) {
         self.host = match peer {
             SocketAddr::V6(addr) if addr.scope_id() != 0 => format!("{}%{}", addr.ip(), addr.scope_id()),
-            _ => peer.ip().to_string(),
+            _ => peer.ip().to_canonical().to_string(),
         };
+    }
+
+    /// The `host:port` RTSP connects to.
+    pub fn address(&self) -> String {
+        format!("{}:{}", bracketed(&self.host), self.port)
+    }
+
+    /// The `Host` header: the host the URL names, as Moonlight sends, even
+    /// when another address is dialed. Wolf finds the session by it.
+    fn host_header(&self) -> Option<String> {
+        let named = Self::parse(&self.raw, "").ok()?.host;
+        (!named.is_empty()).then(|| bracketed(&named))
     }
 
     /// Parses `rtsp://host:port` / `rtspenc://host:port`. An empty URL (very
@@ -139,6 +148,14 @@ impl SessionUrl {
             encrypted,
             raw: url.to_owned(),
         })
+    }
+}
+
+fn bracketed(host: &str) -> String {
+    if host.contains(':') {
+        format!("[{host}]")
+    } else {
+        host.to_owned()
     }
 }
 
@@ -313,6 +330,9 @@ pub struct HandshakeConfig {
     pub height: u32,
     pub fps: u32,
     pub bitrate_kbps: u32,
+    /// The metered cap for an adaptive session; zero means no cap. See
+    /// [`crate::StreamConfig::metered_cap_kbps`].
+    pub metered_cap_kbps: u32,
     pub packet_size: u32,
     pub formats: Vec<VideoFormat>,
     pub hdr10plus_codecs: Vec<crate::sink::VideoCodec>,
@@ -323,6 +343,9 @@ pub struct HandshakeConfig {
     pub audio_channel_mask: u32,
     pub microphone: bool,
     pub streaming_remotely: bool,
+    /// Ask the host to publish cursor state (cursor mode); see
+    /// [`crate::StreamConfig::cursor_mode`].
+    pub cursor_mode: bool,
 }
 
 /// What the handshake negotiated; everything the UDP/ENet streams need.
@@ -705,7 +728,7 @@ pub(crate) fn handshake_with_decoder(
     };
     let mut client = RtspClient {
         remote,
-        host_header: host_for_url.clone(),
+        host_header: url.host_header().unwrap_or_else(|| host_for_url.clone()),
         cipher: url.encrypted.then(|| RtspCipher::new(&cfg.remote_input_key)),
         seq: 1,
         session: None,
@@ -736,8 +759,18 @@ pub(crate) fn handshake_with_decoder(
     let encryption = negotiate_encryption(&host_sdp, cfg.media_encryption, accelerated_video_encryption())?;
     let (video_format, hdr10plus, hevc_dolby_vision) =
         timed("rtsp_decoder", "prepare", || select_video(cfg, &host_sdp, prepare))?;
+    // Adaptive bitrate: the settings' zero asks for a format-appropriate
+    // starting rate, which the session then steers (see crate::bitrate). A
+    // codec without a band (PyroWave) starts at zero, which the host reads as
+    // "use your own configured bitrate". On a metered network the cap pulls
+    // the start down with it, so the session never asks for more than the cap.
+    let effective_bitrate_kbps = if cfg.bitrate_kbps == 0 {
+        crate::bitrate::auto_start_capped(&video_format, cfg.width, cfg.height, cfg.fps, cfg.metered_cap_kbps)
+    } else {
+        cfg.bitrate_kbps
+    };
     let (normal_audio, high_audio) = host_sdp.opus_configs(cfg.audio_channels);
-    let high_quality_audio = cfg.bitrate_kbps >= 15_000 && cfg.audio_channels > 2 && high_audio.is_some();
+    let high_quality_audio = effective_bitrate_kbps >= 15_000 && cfg.audio_channels > 2 && high_audio.is_some();
     let audio_format = if high_quality_audio { high_audio } else { normal_audio }
         .ok_or(RtspError::Malformed("host offered no usable audio layout"))?;
 
@@ -838,7 +871,7 @@ pub(crate) fn handshake_with_decoder(
         height: cfg.height & !1,
         fps: cfg.fps,
         packet_size,
-        bitrate_kbps: cfg.bitrate_kbps,
+        bitrate_kbps: effective_bitrate_kbps,
         format: video_format,
         hdr10plus: negotiated.hdr10plus,
         hevc_dolby_vision: negotiated.hevc_dolby_vision,
@@ -854,6 +887,7 @@ pub(crate) fn handshake_with_decoder(
         host_address: remote.ip().to_string(),
         video_port: negotiated.video_port,
         refresh_rate_x100: cfg.fps * 100,
+        cursor_mode: cfg.cursor_mode,
         encoder_csc_mode: if video_format.codec == crate::sink::VideoCodec::PyroWave {
             2
         } else {
@@ -981,6 +1015,7 @@ mod tests {
             height: 1080,
             fps: 60,
             bitrate_kbps: 15000,
+            metered_cap_kbps: 0,
             packet_size: 1024,
             formats: vec![AV1_HDR, HEVC_HDR, SDR],
             hdr10plus_codecs: vec![AV1_HDR.codec, HEVC_HDR.codec],
@@ -991,6 +1026,7 @@ mod tests {
             audio_channel_mask: 3,
             microphone: false,
             streaming_remotely: false,
+            cursor_mode: false,
         }
     }
 
@@ -1121,19 +1157,48 @@ mod tests {
     }
 
     #[test]
-    fn keep_the_authenticated_route_for_the_paired_authority() {
+    fn connect_to_the_authenticated_peer_whatever_the_url_names() {
         let peer = "[fe80::1%7]:47984".parse().unwrap();
         for url in ["", "rtspenc://[::]:48010", "rtspenc://home.example:48010"] {
             let mut session = SessionUrl::parse(url, "Home.Example.").unwrap();
-            session.use_authenticated_peer("Home.Example.", peer);
+            session.use_authenticated_peer(peer);
             assert_eq!(session.host, "fe80::1%7");
             assert_eq!(session.port, 48010);
             assert_eq!(session.raw, url);
         }
-        let mut session = SessionUrl::parse("rtspenc://other.example:48011", "home.example").unwrap();
-        session.use_authenticated_peer("home.example", peer);
-        assert_eq!(session.host, "other.example");
+        // Through a port forward, the host reports its private address.
+        let peer = "203.0.113.7:47984".parse().unwrap();
+        let mut session = SessionUrl::parse("rtspenc://192.168.1.20:48011", "203.0.113.7").unwrap();
+        session.use_authenticated_peer(peer);
+        assert_eq!(session.host, "203.0.113.7");
         assert_eq!(session.port, 48011);
+        assert!(session.encrypted);
+        assert_eq!(session.raw, "rtspenc://192.168.1.20:48011");
+        assert_eq!(session.address(), "203.0.113.7:48011");
+        session.use_authenticated_peer("[::ffff:203.0.113.7]:47984".parse().unwrap());
+        assert_eq!(session.host, "203.0.113.7");
+        session.use_authenticated_peer("[2001:db8::7]:47984".parse().unwrap());
+        assert_eq!(session.address(), "[2001:db8::7]:48011");
+    }
+
+    #[test]
+    fn handshake_dials_the_peer_and_names_the_host_from_the_url() {
+        // (host in the session URL, Host header). Nothing answers on 192.0.2.1.
+        for (named, header) in [
+            ("192.0.2.1", "192.0.2.1"),
+            ("[2001:db8::1]", "[2001:db8::1]"),
+            ("0.0.0.0", "127.0.0.1"),
+        ] {
+            let host = crate::mock_host::MockHost::stall_video([0; 16], Vec::new(), 1024);
+            let url = format!("rtsp://{named}:{}", host.rtsp_addr.port());
+            let mut cfg = fallback_offer();
+            cfg.session_url = SessionUrl::parse(&url, "localhost").unwrap();
+            cfg.session_url.use_authenticated_peer(host.rtsp_addr);
+            handshake_with_decoder(&cfg, |_, _| Ok(())).unwrap();
+            let sent = host.host_headers.lock().unwrap().clone();
+            assert!(sent.len() > 5, "{sent:?}");
+            assert!(sent.iter().all(|h| h == header), "{url}: {sent:?}");
+        }
     }
 
     #[test]

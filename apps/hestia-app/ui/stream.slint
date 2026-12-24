@@ -166,6 +166,8 @@ component QuickTile inherits Focusable {
 export component StreamView inherits Rectangle {
     in property <image> frame;
     in property <bool> picture-in-picture: false;
+    // The host is this PC and gets no input.
+    in property <bool> view-only: false;
     // The picture is on the direct video surface behind the window.
     in property <bool> direct-video: false;
     in property <string> stats;
@@ -193,6 +195,14 @@ export component StreamView inherits Rectangle {
     callback toggle-pad();
     // The view's size, for the controller's layout.
     callback view-size(float, float);
+    // Where the picture is drawn in the view (x, y, width, height): the stream
+    // report says so, which is how a black border the client drew is told apart
+    // from one that arrived inside the stream.
+    callback video-geometry(float, float, float, float);
+
+    function report-video-geometry() {
+        root.video-geometry(video.x / 1px, video.y / 1px, video.width / 1px, video.height / 1px);
+    }
     // Pinch-to-zoom and pan (two fingers) while zoom mode is on.
     in property <bool> zoom-mode: false;
     in property <float> zoom: 1;
@@ -202,6 +212,17 @@ export component StreamView inherits Rectangle {
     // 0 fit, 1 fill (crop), 2 stretch.
     in property <int> video-scale: 0;
     callback cycle-scale();
+    // Cursor mode: the host-cursor overlay's visibility and its position
+    // normalized (0..1) against the captured output. The overlay is placed
+    // against the video rectangle, so it tracks the picture through resizes,
+    // zoom and pan.
+    in property <bool> cursor-visible: false;
+    in property <float> cursor-nx: 0;
+    in property <float> cursor-ny: 0;
+    // The overlay arrow: displayed size (logical px) and where the tip sits
+    // in the 48px source canvas (the tip is at pixel (4, 4)).
+    private property <length> cursor-size: 24px;
+    private property <float> cursor-hotspot: 4.0 / 48.0;
     // The on-screen keyboard (Android) is up; the shortcut row shows.
     in-out property <bool> keyboard-open: false;
     // Always show the menu button (otherwise Back / Escape open the menu).
@@ -223,6 +244,7 @@ export component StreamView inherits Rectangle {
     // The view has the keyboard and mouse: its window is focused and the
     // menu is closed. Losing them lets go of whatever the host holds.
     callback input-focus(bool);
+    callback menu-changed(bool);
 
     // text, pressed, repeat, ctrl, alt, shift, meta
     callback key-event(string, bool, bool, bool, bool, bool, bool);
@@ -301,6 +323,7 @@ export component StreamView inherits Rectangle {
             focus.focus();
         }
         root.input-focus(!root.picture-in-picture && !root.menu-open && focus.has-focus);
+        root.menu-changed(root.menu-open);
     }
     changed picture-in-picture => {
         root.input-focus(!root.picture-in-picture && !root.menu-open && focus.has-focus);
@@ -369,8 +392,14 @@ export component StreamView inherits Rectangle {
                 }
                 return accept;
             }
-            // Menu open: the first arrow key focuses Disconnect.
-            if (root.menu-open && (event.text == Key.UpArrow || event.text == Key.DownArrow || event.text == Key.LeftArrow || event.text == Key.RightArrow)) {
+            // Menu open: Escape closes it. The first arrow key (or Return,
+            // which has nothing to press yet) focuses Disconnect.
+            if (root.menu-open && event.text == Key.Escape) {
+                Nav.activated(true);
+                root.menu-open = false;
+                return accept;
+            }
+            if (root.menu-open && (event.text == Key.Return || event.text == Key.UpArrow || event.text == Key.DownArrow || event.text == Key.LeftArrow || event.text == Key.RightArrow)) {
                 root.menu-focus = 1;
                 Nav.moved();
                 return accept;
@@ -396,6 +425,24 @@ export component StreamView inherits Rectangle {
                 ? (self.height / root.picture-zoom - self.height) / 2
                 : (parent.height - self.height) / 2) + (root.transform-picture ? root.pan-y * 1px : 0px);
 
+            // What the view really shows, as opposed to what the host sent:
+            // the difference is the border the viewer sees.
+            init => {
+                root.report-video-geometry();
+            }
+            changed width => {
+                root.report-video-geometry();
+            }
+            changed height => {
+                root.report-video-geometry();
+            }
+            changed x => {
+                root.report-video-geometry();
+            }
+            changed y => {
+                root.report-video-geometry();
+            }
+
             Image {
                 width: 100%;
                 height: 100%;
@@ -404,11 +451,23 @@ export component StreamView inherits Rectangle {
             }
         }
 
+        // Cursor mode: the host's cursor, drawn locally from the state
+        // messages the host publishes. Placed against the video rectangle so
+        // it tracks the picture through resizes, zoom and pan; the arrow's
+        // tip (its hotspot) lands on the host's cursor position.
+        if root.cursor-visible: Image {
+            width: root.cursor-size;
+            height: root.cursor-size;
+            x: video.x + root.cursor-nx * video.width - root.cursor-size * root.cursor-hotspot;
+            y: video.y + root.cursor-ny * video.height - root.cursor-size * root.cursor-hotspot;
+            source: @image-url("../artwork/cursor-arrow.png");
+        }
+
         // The whole view takes input: in trackpad mode the black bars are
         // part of the pad, and absolute positions are clamped to the video.
         TouchArea {
             enabled: !root.picture-in-picture;
-            mouse-cursor: none;
+            mouse-cursor: root.view-only ? default : none;
             pointer-event(event) => {
                 root.pointer(
                     event.kind == PointerEventKind.down ? 0

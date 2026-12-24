@@ -280,7 +280,7 @@ fn settings_follow_the_decoder_and_platform() {
     ui.set_screen(3);
     ui.show().unwrap();
     // Slint excludes clipped controls from accessibility queries.
-    ui.window().set_size(slint::LogicalSize::new(1180.0, 3200.0));
+    ui.window().set_size(slint::LogicalSize::new(1180.0, 3400.0));
     row(&ui, "Orientation", false);
     row(&ui, "Direct video", false);
     row(&ui, "Zero-copy video", false);
@@ -340,7 +340,7 @@ fn hdr_switches_share_one_selection_and_leave_audio_independent() {
     ui.set_is_android(true);
     ui.set_screen(3);
     ui.show().unwrap();
-    ui.window().set_size(slint::LogicalSize::new(1180.0, 3200.0));
+    ui.window().set_size(slint::LogicalSize::new(1180.0, 3400.0));
     i_slint_backend_testing::mock_elapsed_time(Duration::from_millis(400));
     slint::platform::update_timers_and_animations();
     ui.set_cfg_audio(1);
@@ -775,11 +775,15 @@ fn controller_shortcuts_work_without_a_keyboard_and_follow_pointer_support() {
     tap("Cancel");
     tap("Toggle controller mouse");
     assert_eq!(recording.get(), 2);
+    tap("Cancel");
+    tap("Open the stream menu");
+    assert_eq!(recording.get(), 3);
     ui.set_gamepad_recording(-1);
     ui.set_cfg_gamepad_shortcuts(
         Rc::new(slint::VecModel::from(vec![
             "".into(),
             "Back+X".into(),
+            "".into(),
             "".into(),
             "".into(),
         ]))
@@ -793,7 +797,7 @@ fn controller_shortcuts_work_without_a_keyboard_and_follow_pointer_support() {
     ui.set_stream_pointer_capture_available(true);
     settle();
     tap("Toggle mouse capture");
-    assert_eq!(recording.get(), 3);
+    assert_eq!(recording.get(), 4);
     ui.set_screen(0);
     settle();
     assert_eq!(recording.get(), -1);
@@ -961,6 +965,56 @@ fn linux_controller_source_can_be_changed_with_a_gamepad_and_saved() {
         .mock_single_click(PointerEventButton::Left);
     settle();
     assert_eq!(saved.get(), Some(GamepadSource::All.index()));
+}
+
+#[test]
+fn system_keys_follow_the_keyboard_shortcuts_on_the_desktop_only() {
+    use slint::platform::{Key, WindowEvent};
+    use std::time::Duration;
+
+    i_slint_backend_testing::init_no_event_loop();
+    let ui = AppWindow::new().unwrap();
+    ui.set_starting(false);
+    ui.set_cfg_physical_keyboard(true);
+    ui.set_screen(3);
+    ui.show().unwrap();
+    ui.window().set_size(slint::LogicalSize::new(1180.0, 6000.0));
+    ui.window().dispatch_event(WindowEvent::WindowActiveChanged(true));
+    let press = |key: Key| {
+        ui.window().dispatch_event(WindowEvent::KeyPressed { text: key.into() });
+        ui.window()
+            .dispatch_event(WindowEvent::KeyReleased { text: key.into() });
+        i_slint_backend_testing::mock_elapsed_time(Duration::from_millis(400));
+        slint::platform::update_timers_and_animations();
+    };
+    row(&ui, "Open the stream menu", true);
+    row(&ui, "Send system keys to the host", true);
+    assert!(ui.get_cfg_system_keys());
+
+    // To Keyboard shortcuts, then past its four fields.
+    press(Key::DownArrow);
+    for _ in 0..7 {
+        press(Key::PageDown);
+    }
+    for _ in 0..4 {
+        press(Key::DownArrow);
+    }
+    press(Key::Return);
+    assert!(!ui.get_cfg_system_keys());
+    // The controller shortcuts are next, by arrow and by page.
+    press(Key::DownArrow);
+    press(Key::UpArrow);
+    press(Key::Return);
+    assert!(ui.get_cfg_system_keys());
+    press(Key::PageDown);
+    press(Key::UpArrow);
+    press(Key::Return);
+    assert!(!ui.get_cfg_system_keys());
+
+    // Android's system keys cannot be handed over.
+    ui.set_is_android(true);
+    row(&ui, "Open the stream menu", true);
+    row(&ui, "Send system keys to the host", false);
 }
 
 #[test]

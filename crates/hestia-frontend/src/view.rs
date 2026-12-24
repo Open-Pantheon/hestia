@@ -187,21 +187,31 @@ pub fn decode_art(bytes: &[u8]) -> Option<(Vec<u8>, u32, u32)> {
     Some((rgba.into_raw(), w, h))
 }
 
-// The Android package ships the Vulkan codec on its two 64-bit ABIs only.
+// Every build lists every codec. Whether PyroWave is actually usable on this
+// device is a runtime question (`pyrowave_supported` below): an unsupported
+// device keeps the entry, greyed out and marked, rather than losing it.
 fn client_codecs() -> impl Iterator<Item = CodecPreference> {
-    CodecPreference::ALL
-        .into_iter()
-        .filter(|&codec| codec != CodecPreference::PyroWave || hestia_media::video_decoder::PYROWAVE_SUPPORTED)
+    CodecPreference::ALL.into_iter()
 }
 
+/// The codec a persisted or imported preference resolves to on this device.
+/// Only PyroWave can be unavailable: the runtime probe answers that, and an
+/// unusable preference lands on the default (Auto).
 pub(crate) fn client_codec(codec: CodecPreference) -> CodecPreference {
-    client_codecs()
-        .find(|&available| available == codec)
-        .unwrap_or_default()
+    if codec == CodecPreference::PyroWave && !hestia_media::video_decoder::pyrowave_device_supported() {
+        return CodecPreference::default();
+    }
+    codec
 }
 
 /// The settings form for `s` on a display whose native mode is `native`.
 pub fn settings_form(s: &StreamSettings, native: Option<(u32, u32, u32)>) -> SettingsForm {
+    settings_form_with(s, native, hestia_media::video_decoder::pyrowave_device_supported())
+}
+
+/// Like [`settings_form`], with the PyroWave device probe result supplied by
+/// the caller so tests do not depend on this machine's GPU.
+fn settings_form_with(s: &StreamSettings, native: Option<(u32, u32, u32)>, pyrowave_supported: bool) -> SettingsForm {
     let (sizes, rates) = mode_options(native, s);
     let index = |found: Option<usize>| found.unwrap_or(0) as i32;
     SettingsForm {
@@ -216,11 +226,23 @@ pub fn settings_form(s: &StreamSettings, native: Option<(u32, u32, u32)>) -> Set
         metered_bitrate_mbps: s.metered_bitrate_kbps as f32 / 1000.0,
         codec_options: client_codecs()
             .map(|codec| match codec {
+                CodecPreference::PyroWave if !pyrowave_supported => "PyroWave (unsupported)".into(),
                 CodecPreference::PyroWave => "PyroWave (SDR)".into(),
                 _ => codec.label().into(),
             })
             .collect(),
-        codec: index(client_codecs().position(|c| c == s.codec)),
+        // A stale PyroWave selection on a device that cannot use it shows as
+        // Auto; the entry stays in the list, greyed out, for future devices.
+        codec: index(match s.codec {
+            CodecPreference::PyroWave if !pyrowave_supported => None,
+            other => client_codecs().position(|c| c == other),
+        }),
+        // Always the index into codec_options now; the UI blocks Auto for
+        // that codec and greys the entry out when unsupported.
+        pyrowave_index: client_codecs()
+            .position(|c| c == CodecPreference::PyroWave)
+            .map(|i| i as i32),
+        pyrowave_supported,
         audio: index(AUDIO_LAYOUTS.iter().position(|&a| a == s.audio)),
         video_range: index(VideoRange::ALL.iter().position(|&mode| mode == s.video_range)),
         hdr_game_mapping: s.hdr_game_mapping,
@@ -246,18 +268,34 @@ pub fn settings_form(s: &StreamSettings, native: Option<(u32, u32, u32)>) -> Set
         gpu_video: s.gpu_video,
         direct_video: s.direct_video,
         allow_tearing: s.allow_tearing,
+        system_keys: s.system_keys,
         controller_model: s.controller_model.map_or(0, |model| model as i32),
         device_motion: s.device_motion,
         frame_pacing: index(hestia_core::FramePacing::ALL.iter().position(|&p| p == s.frame_pacing)),
         show_video_through_loss: s.show_video_through_loss,
         strict_gpu_only: s.strict_gpu_only,
         vulkan_decode: s.vulkan_decode,
+        draw_host_cursor: s.draw_host_cursor,
         orientation: index(
             hestia_core::StreamOrientation::ALL
                 .iter()
                 .position(|&o| o == s.orientation),
         ),
     }
+}
+
+/// The provisional fixed rate for a PyroWave session that would otherwise be
+/// adaptive. PyroWave has no measured bpp band (intra-only), so the settings
+/// UI blocks Auto for it; switching to it while adaptive lands here instead.
+/// One bit per pixel per second of geometry — sized for at least a gigabit or
+/// WiFi 6 link, PyroWave's assumed home (the codec's author works at 100+
+/// Mbit/s with ~1.5 bpp as "hard to tell artifacts"): ~31 Mbps at 1080p60,
+/// ~55 at 1440p60, ~124 at 4K60. Replace with a measured band once one
+/// exists; the metered cap still applies downstream in fixed mode.
+fn pyrowave_fallback_kbps(width: u32, height: u32, fps: u32) -> u32 {
+    const PYROWAVE_FALLBACK_BPP: f64 = 1.0;
+    let kbps = f64::from(width) * f64::from(height) * f64::from(fps) * PYROWAVE_FALLBACK_BPP / 1000.0;
+    ((kbps / 100.0).round() * 100.0) as u32
 }
 
 /// The settings `form` describes, over `base` (fields the form lacks).
@@ -277,11 +315,30 @@ pub fn settings_from_form(form: &SettingsForm, base: &StreamSettings) -> StreamS
         [f, ..] if f > 0 => f,
         _ => base.fps,
     };
+    // An unsupported device never reaches a PyroWave stream, even from a
+    // stale form or an imported profile: the probe result on the form gates
+    // the choice.
+    let codec = match client_codecs().nth(form.codec.max(0) as usize) {
+        Some(CodecPreference::PyroWave) if !form.pyrowave_supported => CodecPreference::default(),
+        other => other.unwrap_or_default(),
+    };
+    let mut bitrate_kbps = if form.bitrate_mbps > 0.0 {
+        bitrate_from_mbps(form.bitrate_mbps)
+    } else {
+        0
+    };
+    // PyroWave has no adaptive band, and the UI blocks Auto for it: a session
+    // reaching here with the adaptive marker lands on a provisional rate.
+    if codec == CodecPreference::PyroWave && bitrate_kbps == 0 {
+        bitrate_kbps = pyrowave_fallback_kbps(width, height, fps).max(MIN_BITRATE_KBPS);
+    }
     StreamSettings {
         width,
         height,
         fps,
-        bitrate_kbps: bitrate_from_mbps(form.bitrate_mbps),
+        // Zero is the adaptive marker: the form's "0.0 Mbps" (the slider's
+        // left end, or the editor's Adaptive button) must survive the clamp.
+        bitrate_kbps,
         metered_bitrate_kbps: if form.metered_bitrate_mbps > 0.0 {
             bitrate_from_mbps(form.metered_bitrate_mbps)
         } else {
@@ -289,7 +346,7 @@ pub fn settings_from_form(form: &SettingsForm, base: &StreamSettings) -> StreamS
         },
         preset: Preset::ALL[pick(form.preset, Preset::ALL.len())],
         video_scale: VIDEO_SCALES[pick(form.video_scale, VIDEO_SCALES.len())],
-        codec: client_codecs().nth(form.codec.max(0) as usize).unwrap_or_default(),
+        codec,
         audio: AUDIO_LAYOUTS[pick(form.audio, AUDIO_LAYOUTS.len())],
         video_range: VideoRange::ALL
             .get(form.video_range as usize)
@@ -330,6 +387,7 @@ pub fn settings_from_form(form: &SettingsForm, base: &StreamSettings) -> StreamS
         gpu_video: form.gpu_video,
         direct_video: form.direct_video,
         allow_tearing: form.allow_tearing,
+        system_keys: form.system_keys,
         controller_model: hestia_core::stream::input::ControllerModel::ALL
             .into_iter()
             .find(|m| *m as i32 == form.controller_model),
@@ -341,17 +399,17 @@ pub fn settings_from_form(form: &SettingsForm, base: &StreamSettings) -> StreamS
         show_video_through_loss: form.show_video_through_loss,
         strict_gpu_only: form.strict_gpu_only,
         vulkan_decode: form.vulkan_decode,
+        draw_host_cursor: form.draw_host_cursor,
         orientation: hestia_core::StreamOrientation::ALL
             [pick(form.orientation, hestia_core::StreamOrientation::ALL.len())],
         ..base.clone()
     }
 }
 
-/// Shows `s` in the settings form, and the stream options that follow it.
+/// Shows `s` in the settings form and updates the picture scale.
 pub fn load_settings_into(ui: &dyn View, s: &StreamSettings, native: Option<(u32, u32, u32)>) {
     ui.show_settings(settings_form(s, native));
     ui.set_stream_video_scale(s.video_scale.index());
-    ui.set_stream_show_menu_button(s.show_menu_button);
 }
 
 /// The settings as the form shows them now, over `base`.
@@ -418,6 +476,7 @@ mod mode_tests {
         s.gpu_video = false;
         s.direct_video = false;
         s.allow_tearing = true;
+        s.system_keys = false;
         s.frame_pacing = hestia_core::FramePacing::Balanced;
         s.controller_model = Some(hestia_core::stream::input::ControllerModel::DualShock4);
         s.device_motion = true;
@@ -431,7 +490,7 @@ mod mode_tests {
         s.launch_mode = LaunchMode::Gamescope;
         s.gamepad_source = hestia_core::settings::GamepadSource::All;
         s.media_encryption = MediaEncryptionPolicy::Require;
-        let form = settings_form(&s, native);
+        let form = settings_form_with(&s, native, true);
         assert_eq!(
             form.resolution_options[form.resolution as usize],
             "2400 × 1080 (native)"
@@ -461,5 +520,54 @@ mod mode_tests {
         assert_eq!(bitrate_from_mbps(0.0), 500);
         assert_eq!(bitrate_from_mbps(3_000.0), 3_000_000);
         assert_eq!(bitrate_from_mbps(3_000.5), 3_000_000);
+    }
+
+    #[test]
+    fn pyrowave_selection_lands_adaptive_on_a_fallback_rate() {
+        // PyroWave has no adaptive band: the adaptive marker (0 kbps) cannot
+        // survive a form that selects it, and lands on the provisional
+        // format-aware rate instead.
+        let base = StreamSettings::default();
+        let mut form = settings_form_with(&base, None, true);
+        let pyrowave_index = form.pyrowave_index.expect("the entry is always listed");
+        form.codec = pyrowave_index;
+        form.bitrate_mbps = 0.0; // the adaptive marker
+        let s = settings_from_form(&form, &base);
+        assert_eq!(s.codec, CodecPreference::PyroWave);
+        assert_eq!(
+            s.bitrate_kbps,
+            pyrowave_fallback_kbps(base.width, base.height, base.fps)
+        );
+        assert_ne!(s.bitrate_kbps, 0, "the marker must not survive a PyroWave selection");
+        // A fixed rate is untouched, and other codecs keep the marker.
+        form.bitrate_mbps = 15.0;
+        assert_eq!(settings_from_form(&form, &base).bitrate_kbps, 15_000);
+        form.codec = 0; // Auto
+        form.bitrate_mbps = 0.0;
+        assert_eq!(settings_from_form(&form, &base).bitrate_kbps, 0);
+    }
+
+    #[test]
+    fn unsupported_pyrowave_stays_listed_but_cannot_be_chosen() {
+        // The runtime probe result gates usability, not visibility: the entry
+        // remains in the list, marked, and every path that could still name
+        // PyroWave (a stale form, an imported profile) lands on Auto.
+        let base = StreamSettings::default();
+        let mut stale = base.clone();
+        stale.codec = CodecPreference::PyroWave;
+        let form = settings_form_with(&stale, None, false);
+        let pyrowave_index = form.pyrowave_index.expect("the entry is always listed");
+        assert_eq!(form.codec_options[pyrowave_index as usize], "PyroWave (unsupported)");
+        assert_eq!(form.codec, 0, "a stale selection shows as Auto");
+        let mut forced = form.clone();
+        forced.codec = pyrowave_index;
+        forced.bitrate_mbps = 15.0;
+        let s = settings_from_form(&forced, &base);
+        assert_eq!(s.codec, CodecPreference::Auto);
+        // The supported path keeps the normal label and choice.
+        let ok = settings_form_with(&base, None, true);
+        assert_eq!(ok.codec_options[pyrowave_index as usize], "PyroWave (SDR)");
+        assert!(ok.pyrowave_supported);
+        assert!(!form.pyrowave_supported);
     }
 }

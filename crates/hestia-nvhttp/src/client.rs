@@ -19,6 +19,8 @@ use crate::timing::Timing;
 use crate::xml::{self, Element};
 use crate::{NvHttpError, Result, tls, url};
 
+use crate::tls::TlsSessions;
+
 pub const DEFAULT_HTTP_PORT: u16 = 47989;
 pub const DEFAULT_HTTPS_PORT: u16 = 47984;
 
@@ -53,6 +55,7 @@ pub struct NvHttpClient {
     tls: OnceLock<Arc<ClientConfig>>,
     idle_reads: Mutex<Vec<IdleReadConnection>>,
     gamestream_keep_alive: AtomicBool,
+    sessions: TlsSessions,
     timeout: Duration,
 }
 
@@ -78,8 +81,16 @@ impl NvHttpClient {
             tls: OnceLock::new(),
             idle_reads: Mutex::new(Vec::new()),
             gamestream_keep_alive: AtomicBool::new(false),
+            sessions: tls::session_cache(),
             timeout: REQUEST_TIMEOUT,
         }
+    }
+
+    /// Shares a TLS session cache with this client, so requests made through
+    /// separately built clients for the same host can still resume.
+    pub fn with_session_store(mut self, sessions: TlsSessions) -> Self {
+        self.sessions = sessions;
+        self
     }
 
     /// Pins the host certificate obtained at pairing time.
@@ -109,6 +120,8 @@ impl NvHttpClient {
         self.tls = OnceLock::new();
         self.idle_reads = Mutex::new(Vec::new());
         *self.gamestream_keep_alive.get_mut() = false;
+        // A new pin invalidates every ticket we hold for the old host.
+        self.sessions = tls::session_cache();
     }
 
     pub fn set_timeout(&mut self, timeout: Duration) {
@@ -162,7 +175,7 @@ impl NvHttpClient {
             return Ok(cfg.clone());
         }
         let cert = self.server_cert.as_deref().ok_or(NvHttpError::NotPaired)?;
-        let mut cfg = tls::client_config(&self.identity, cert)?;
+        let mut cfg = tls::client_config_with_sessions(&self.identity, cert, self.sessions.clone())?;
         // Some GameStream hosts reject resumed handshakes. Authenticate each new
         // socket in full and reuse the established HTTP connection when supported.
         Arc::make_mut(&mut cfg).resumption = rustls::client::Resumption::disabled();

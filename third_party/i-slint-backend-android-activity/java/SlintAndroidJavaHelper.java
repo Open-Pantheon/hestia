@@ -503,9 +503,10 @@ public class SlintAndroidJavaHelper {
     }
 
     private void attachInputView() {
-        FrameLayout.LayoutParams params = new FrameLayout.LayoutParams(FrameLayout.LayoutParams.MATCH_PARENT,
-                FrameLayout.LayoutParams.MATCH_PARENT);
-        mActivity.addContentView(mInputView, params);
+        // The input view is created eagerly but attached lazily in show_keyboard:
+        // a text editor parked in the window from startup is what the TV's remote
+        // service reacts to with its "use the keyboard on your mobile device"
+        // prompt. The window-level callbacks below still register here.
         View rootView = rootView();
         if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.R) {
             rootView.setOnApplyWindowInsetsListener((v, insets) -> dispatchInsets(insets));
@@ -594,6 +595,10 @@ public class SlintAndroidJavaHelper {
 
     public void show_keyboard() {
         mActivity.runOnUiThread(() -> {
+            if (mInputView.getParent() == null) {
+                mActivity.addContentView(mInputView, new FrameLayout.LayoutParams(
+                        FrameLayout.LayoutParams.MATCH_PARENT, FrameLayout.LayoutParams.MATCH_PARENT));
+            }
             mInputView.requestFocus();
             mActivity.getSystemService(InputMethodManager.class).showSoftInput(mInputView, 0);
         });
@@ -601,6 +606,9 @@ public class SlintAndroidJavaHelper {
 
     public void hide_keyboard() {
         mActivity.runOnUiThread(() -> {
+            if (mInputView.getWindowToken() == null) {
+                return; // never attached — the keyboard was never shown
+            }
             mActivity.getSystemService(InputMethodManager.class)
                     .hideSoftInputFromWindow(mInputView.getWindowToken(), 0);
             mInputView.clearFocus();

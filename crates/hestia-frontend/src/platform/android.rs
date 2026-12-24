@@ -79,6 +79,24 @@ pub(crate) fn compressed_audio_summary() -> Result<String, String> {
     Ok(summary)
 }
 
+/// Cursor mode: hides or restores the Android system pointer while the
+/// client draws the host's cursor itself — otherwise the platform arrow is a
+/// second cursor on top of the drawn one. The stock `NativeActivity` of a
+/// cargo-apk quick build has no such method; the failed call is ignored.
+pub(crate) fn set_pointer_hidden(hidden: bool) {
+    use jni::objects::JValue;
+
+    let _ = with_activity(|env, activity| {
+        env.call_method(
+            activity,
+            "setPointerHidden",
+            "(Z)V",
+            &[JValue::Bool(hidden as jni::sys::jboolean)],
+        )?;
+        Ok(())
+    });
+}
+
 pub(crate) fn hdr_display_peak_nits() -> Option<u16> {
     let mut peak = None;
     with_helper(|env, activity, class| {

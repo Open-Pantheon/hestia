@@ -239,6 +239,14 @@ impl<D: AudioDecoder, O: PcmOutput> AudioSink for PlaybackSink<D, O> {
     }
 
     fn cleanup(&mut self) {
+        // The packets have stopped and the output is closing. Whatever is left
+        // in the buffer still plays, and the silence after it is the end of the
+        // stream rather than a dropout: a closing output keeps asking for frames
+        // for a moment, and counting those made every stream look like it lost
+        // audio.
+        if let Some(fifo) = &self.fifo {
+            lock(fifo).end();
+        }
         self.format = None;
         self.fifo = None;
         self.output.stop();

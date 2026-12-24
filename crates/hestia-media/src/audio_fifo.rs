@@ -4,11 +4,16 @@
 //! The buffer aims to hold [`TARGET_LATENCY_MS`] before it plays. Each time
 //! it runs dry while playing (a Wi-Fi stall, Bluetooth sharing the radio) it
 //! aims for more, up to [`MAX_TARGET_LATENCY_MS`], and gives that back
-//! slowly once the link has been steady. Lost packets are faded around
-//! instead of cut, and skipping ahead after a burst crossfades.
+//! slowly once the link has been steady. It starts up again after a dry run
+//! on [`REPRIME_MS`] rather than a whole new target, because the packets are
+//! still arriving and the wait would be a dropout of its own. Lost packets
+//! are faded around instead of cut, and skipping ahead after a burst
+//! crossfades.
 
 use std::collections::VecDeque;
 use std::sync::{Arc, Mutex, MutexGuard, TryLockError};
+
+use log::info;
 
 use crate::audio_stats::AudioStats;
 
@@ -28,7 +33,14 @@ const HEADROOM_FRAMES: usize = HEADROOM_MS * FRAMES_PER_MS;
 const GROW_FRAMES: usize = 15 * FRAMES_PER_MS;
 /// ...and each 10 s played without one lowers it by this much.
 const SHRINK_FRAMES: usize = 5 * FRAMES_PER_MS;
+/// What a buffer that ran dry mid-stream needs before it plays again.
+const REPRIME_MS: usize = 10;
+const REPRIME_FRAMES: usize = REPRIME_MS * FRAMES_PER_MS;
 const QUIET_FRAMES: u64 = 10 * SAMPLE_RATE as u64;
+/// How much has to have been played before a dropout is worth buying latency
+/// for. The first seconds of a stream are its decoder warming up, and a dry
+/// buffer then says nothing about the link the packets arrive over.
+const WARMUP_FRAMES: u64 = 3 * SAMPLE_RATE as u64;
 /// Fades around gaps and skips: 2 ms, short enough not to be heard as one.
 const FADE_FRAMES: usize = 2 * FRAMES_PER_MS;
 /// How long the output callback tries for the lock before playing silence.
@@ -41,10 +53,17 @@ pub struct Fifo {
     priming: bool,
     /// Played at least once: running dry after that is an underrun.
     started: bool,
+    /// The packets stopped and the output is closing: what comes after the
+    /// last samples is the end of the stream, not a dropout.
+    ending: bool,
     /// Frames the buffer aims to hold before playing.
     target: usize,
+    /// Frames the last output callback asked for.
+    callback_frames: usize,
     /// Frames played since the last underrun (or target reduction).
     steady: u64,
+    /// Frames the output has taken since it started.
+    played: u64,
     /// The next decoded audio follows a gap and fades in.
     fade_in: bool,
     stats: Arc<AudioStats>,
@@ -62,8 +81,11 @@ impl Fifo {
             channels,
             priming: true,
             started: false,
+            ending: false,
             target: TARGET_FRAMES,
+            callback_frames: 0,
             steady: 0,
+            played: 0,
             fade_in: false,
             stats,
         }
@@ -163,24 +185,65 @@ impl Fifo {
             .fetch_add(skip as u64, std::sync::atomic::Ordering::Relaxed);
     }
 
+    /// Converts as many whole buffered frames as `out` can take into it, in
+    /// one contiguous run, and returns how many samples it wrote.
+    fn drain_into<T: Copy>(&mut self, out: &mut [T], channels: usize, convert: &impl Fn(f32) -> T) -> usize {
+        let frames = (out.len() / channels).min(self.samples.len() / channels);
+        let samples = frames * channels;
+        let source = self.samples.make_contiguous();
+        for (dst, src) in out[..samples].iter_mut().zip(source[..samples].iter()) {
+            *dst = convert(*src);
+        }
+        self.samples.drain(..samples);
+        samples
+    }
+
     /// The buffer ran dry while playing: aim for more next time.
     fn underrun(&mut self) {
         self.stats.underruns.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
-        self.set_target(self.target + GROW_FRAMES);
+        // Only a dropout once the stream is running is worth extra latency for.
+        // While it is starting the decoder has not produced enough to fill the
+        // buffer, and paying 15 ms for the rest of the session fixes nothing.
+        if self.played >= WARMUP_FRAMES {
+            self.set_target(self.target + GROW_FRAMES);
+        }
         self.steady = 0;
     }
 
     /// An output that asks for big blocks (Bluetooth) needs at least two of
     /// them buffered, or every callback runs dry.
     fn fit_callback(&mut self, frames: usize) {
+        self.callback_frames = frames;
         if self.target < frames * 2 {
             self.set_target(frames * 2);
+        }
+    }
+
+    /// The packets stopped and the output is closing: play what is left
+    /// without waiting for a buffer that can never fill again, and count the
+    /// silence after it as the end of the stream, not as a dropout.
+    pub fn end(&mut self) {
+        self.ending = true;
+    }
+
+    /// Frames that must be waiting before the callback plays again. The
+    /// first start waits for the whole target, so sound begins with some
+    /// room around it. After the buffer ran dry mid-stream it waits for
+    /// [`REPRIME_MS`] at most and one callback block at least: the packets
+    /// are still arriving, the grown target fills in behind playback, and
+    /// the longer wait is silence piled on the dropout that just happened.
+    fn prime_floor(&self) -> usize {
+        if self.started {
+            REPRIME_FRAMES.max(self.callback_frames).min(self.target)
+        } else {
+            self.target
         }
     }
 
     /// Played steadily for a while: give some latency back.
     fn relax(&mut self, played: usize) {
         self.steady += played as u64;
+        self.played += played as u64;
         if self.steady >= QUIET_FRAMES {
             self.steady = 0;
             if self.target > TARGET_FRAMES {
@@ -190,7 +253,15 @@ impl Fifo {
     }
 
     fn set_target(&mut self, frames: usize) {
-        self.target = frames.clamp(TARGET_FRAMES, MAX_TARGET_FRAMES);
+        let frames = frames.clamp(TARGET_FRAMES, MAX_TARGET_FRAMES);
+        if frames != self.target {
+            info!(
+                "audio buffer target {} ms after {} s of play",
+                frames / FRAMES_PER_MS,
+                self.played / SAMPLE_RATE as u64
+            );
+        }
+        self.target = frames;
         self.stats.note_target(self.target);
     }
 }
@@ -231,7 +302,8 @@ pub fn fill<T: Copy>(
     }
     let wanted = out.len() / stride;
     fifo.fit_callback(wanted);
-    if fifo.priming && fifo.samples.len() < fifo.target * source {
+    let floor = fifo.prime_floor();
+    if fifo.priming && !fifo.ending && fifo.samples.len() < floor * source {
         if fifo.started {
             fifo.stats.underrun_silence_frames.fetch_add(wanted as u64, Relaxed);
         }
@@ -240,15 +312,42 @@ pub fn fill<T: Copy>(
     }
     fifo.priming = false;
     fifo.started = true;
+    // The common case: the device wants the layout the decoder produced, so
+    // the callback copies one contiguous run instead of popping a sample at a
+    // time. A 10 ms stereo callback is 960 pops otherwise, and a pop is a
+    // VecDeque bounds check the compiler cannot get rid of.
+    if stride == channels && source == channels {
+        let whole = fifo.drain_into(out, channels, &convert);
+        let played = whole / channels;
+        if played < wanted {
+            let dry = (wanted - played) as u64;
+            if fifo.ending {
+                fifo.stats.ending_silence_frames.fetch_add(dry, Relaxed);
+            } else {
+                if !fifo.priming {
+                    fifo.priming = true;
+                    fifo.underrun();
+                }
+                fifo.stats.underrun_silence_frames.fetch_add(dry, Relaxed);
+            }
+            out[played * channels..].fill(silence);
+        }
+        fifo.relax(played);
+        return;
+    }
     let mut played = 0;
     let mut frames = out.chunks_exact_mut(stride);
     for frame in &mut frames {
         if fifo.samples.len() < source {
-            if !fifo.priming {
-                fifo.priming = true;
-                fifo.underrun();
+            if fifo.ending {
+                fifo.stats.ending_silence_frames.fetch_add(1, Relaxed);
+            } else {
+                if !fifo.priming {
+                    fifo.priming = true;
+                    fifo.underrun();
+                }
+                fifo.stats.underrun_silence_frames.fetch_add(1, Relaxed);
             }
-            fifo.stats.underrun_silence_frames.fetch_add(1, Relaxed);
             frame.fill(silence);
             continue;
         }
@@ -397,21 +496,28 @@ mod tests {
     fn an_underrun_raises_the_target_and_steady_play_lowers_it() {
         let (fifo, stats) = fifo(2);
         lock(&fifo).push(&vec![0.5; TARGET_FRAMES * 2], 2);
+        // Past the stream's warm-up, where a dry buffer says something about
+        // the link the packets come over.
+        for _ in 0..(WARMUP_FRAMES as usize / 96) {
+            lock(&fifo).push(&vec![0.5; 96 * 2], 2);
+            assert!(read(&fifo, &stats, 96, 2).iter().all(|&s| s == 0.5));
+        }
+        // Then play out what is buffered.
         for _ in 0..TARGET_FRAMES / 96 {
             assert!(read(&fifo, &stats, 96, 2).iter().all(|&s| s == 0.5));
         }
-        // Dry: silence, an underrun, and 15 ms more to buffer next time.
+        // Dry: silence, an underrun, and 15 ms more to aim for.
         let out = read(&fifo, &stats, 96, 2);
         assert!(out.iter().all(|&s| s == 0.0));
         assert_eq!(stats.underruns.load(Relaxed), 1);
         assert_eq!(lock(&fifo).target, TARGET_FRAMES + GROW_FRAMES);
-        // Still priming: the old target isn't enough any more.
-        lock(&fifo).push(&vec![0.5; TARGET_FRAMES * 2], 2);
-        assert!(read(&fifo, &stats, 96, 2).iter().all(|&s| s == 0.0));
-        assert_eq!(stats.underruns.load(Relaxed), 1, "one underrun, however long");
-        lock(&fifo).push(&vec![0.5; GROW_FRAMES * 2], 2);
+        // Playing again needs 10 ms, not the whole new target: waiting for
+        // 45 ms would be a dropout piled on the one that just happened.
+        lock(&fifo).push(&vec![0.5; REPRIME_FRAMES * 2], 2);
         assert!(read(&fifo, &stats, 96, 2).iter().all(|&s| s == 0.5));
-        assert!(stats.underrun_silence_frames.load(Relaxed) >= 192);
+        assert_eq!(stats.underruns.load(Relaxed), 1, "one underrun, however long");
+        let silence = stats.underrun_silence_frames.load(Relaxed);
+        assert!(silence < TARGET_FRAMES as u64, "the gap stayed short: {silence} frames");
 
         // Ten quiet seconds give 5 ms back, never below the start.
         for _ in 0..(QUIET_FRAMES as usize / 96) {
@@ -427,6 +533,21 @@ mod tests {
     }
 
     #[test]
+    fn a_dropout_while_the_stream_starts_costs_no_latency() {
+        let (fifo, stats) = fifo(2);
+        lock(&fifo).push(&vec![0.5; TARGET_FRAMES * 2], 2);
+        for _ in 0..TARGET_FRAMES / 96 {
+            assert!(read(&fifo, &stats, 96, 2).iter().all(|&s| s == 0.5));
+        }
+        // The buffer ran dry seconds into the stream, while the Opus decoder
+        // is still warming up: counted as a dropout, but it buys no latency
+        // for the rest of the session.
+        assert!(read(&fifo, &stats, 96, 2).iter().all(|&s| s == 0.0));
+        assert_eq!(stats.underruns.load(Relaxed), 1);
+        assert_eq!(lock(&fifo).target, TARGET_FRAMES);
+    }
+
+    #[test]
     fn the_target_covers_two_large_callbacks_up_to_the_cap() {
         let (fifo, stats) = fifo(2);
         read(&fifo, &stats, 960, 2);
@@ -435,6 +556,53 @@ mod tests {
         assert_eq!(lock(&fifo).target, MAX_TARGET_FRAMES);
         assert_eq!(stats.underruns.load(Relaxed), 0, "priming is not an underrun");
         assert_eq!(stats.underrun_silence_frames.load(Relaxed), 0);
+    }
+
+    #[test]
+    fn a_big_callback_restarts_on_its_own_block() {
+        let (fifo, stats) = fifo(2);
+        lock(&fifo).push(&vec![0.5; 1_920 * 2], 2);
+        read(&fifo, &stats, 960, 2);
+        read(&fifo, &stats, 960, 2);
+        assert!(read(&fifo, &stats, 960, 2).iter().all(|&s| s == 0.0));
+        assert_eq!(stats.underruns.load(Relaxed), 1);
+        // 10 ms is less than one block of this output, so it waits for a
+        // block: a restart that runs dry again is no shorter in the end.
+        lock(&fifo).push(&vec![0.5; 480 * 2], 2);
+        assert!(read(&fifo, &stats, 960, 2).iter().all(|&s| s == 0.0));
+        lock(&fifo).push(&vec![0.5; 480 * 2], 2);
+        assert!(read(&fifo, &stats, 960, 2).iter().all(|&s| s == 0.5));
+    }
+
+    #[test]
+    fn the_end_of_a_stream_is_not_an_underrun() {
+        let (fifo, stats) = fifo(1);
+        lock(&fifo).push(&[0.5; TARGET_FRAMES], 1);
+        // Two callbacks of a sane size, so the buffer is empty by the third.
+        assert!(read(&fifo, &stats, TARGET_FRAMES / 2, 1).iter().all(|&s| s == 0.5));
+        assert!(read(&fifo, &stats, TARGET_FRAMES / 2, 1).iter().all(|&s| s == 0.5));
+        assert!(read(&fifo, &stats, TARGET_FRAMES / 2, 1).iter().all(|&s| s == 0.0));
+        assert_eq!(stats.underruns.load(Relaxed), 1, "an empty buffer mid-stream is one");
+        // The packets stopped and the output is closing: a closing output
+        // keeps asking for frames for a moment.
+        lock(&fifo).end();
+        let grown = stats.target_frames.load(Relaxed);
+        assert!(read(&fifo, &stats, TARGET_FRAMES / 2, 1).iter().all(|&s| s == 0.0));
+        assert_eq!(
+            stats.underruns.load(Relaxed),
+            1,
+            "the silence at the end is not a dropout"
+        );
+        assert_eq!(stats.ending_silence_frames.load(Relaxed), TARGET_FRAMES as u64 / 2);
+        assert_eq!(
+            stats.target_frames.load(Relaxed),
+            grown,
+            "there is no point in keeping more ahead when nothing more arrives"
+        );
+        // What is left when the packets stop still plays: the closing
+        // callbacks do not wait for a buffer that can never fill again.
+        lock(&fifo).push(&[0.25; 100], 1);
+        assert!(read(&fifo, &stats, 100, 1).iter().all(|&s| s == 0.25));
     }
 
     #[test]
@@ -454,6 +622,25 @@ mod tests {
         fifo.push_gap(240, 1);
         fifo.push_gap(240, 1);
         assert!(fifo.fade_in);
+    }
+
+    #[test]
+    fn a_short_buffer_is_copied_then_filled_with_silence() {
+        // The batched copy must account for a dry callback exactly as the
+        // sample-at-a-time path did: what is buffered plays, the rest is one
+        // underrun and silence.
+        let (fifo, stats) = fifo(2);
+        lock(&fifo).push(&vec![0.5; TARGET_FRAMES * 2], 2);
+        // One small callback first, so the buffer is started and the priming
+        // floor is short enough to get past with what is left.
+        assert!(read(&fifo, &stats, 480, 2).iter().all(|&s| s == 0.5));
+        // Then a callback bigger than what is buffered: 960 frames play, the
+        // remaining 240 are silence.
+        let out = read(&fifo, &stats, 1_200, 2);
+        assert!(out[..1_920].iter().all(|&s| s == 0.5));
+        assert!(out[1_920..].iter().all(|&s| s == 0.0));
+        assert_eq!(stats.underruns.load(Relaxed), 1);
+        assert_eq!(stats.underrun_silence_frames.load(Relaxed), 240);
     }
 
     #[test]

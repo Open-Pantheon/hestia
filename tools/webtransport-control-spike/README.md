@@ -383,10 +383,12 @@ decoder work disabled.
 
 ### Exercise one decoder pair with GameStream fallback
 
-Add `--failover` to the native software-decode invocation. Once WebTransport
-delivers a keyframe, the probe feeds its H.264 and stereo Opus into one decoder
-pair. During an unavailable offer or a 250 ms video stall, it takes the next
-GameStream keyframe. Once mirrored video has played and fallback begins,
+Add `--failover` to the native software-decode invocation. GameStream feeds
+one H.264 and stereo Opus decoder pair from the start. Once WebTransport
+delivers a keyframe and is at most two pictures behind, it takes over video at
+the next picture, then audio at the next packet. The probe matches the routes
+by their encoded bytes, because each numbers its media separately. During a
+250 ms video stall, it takes the next GameStream keyframe. Once mirrored video has played and fallback begins,
 healthy WebTransport Opus can continue while video waits. If mirror Opus has
 been silent for at least 120 ms, the next GameStream Opus packet switches
 audio early and resets the decoder. Each track keeps GameStream once it
@@ -415,6 +417,13 @@ directions 500 ms after the probe starts decoding both mirror tracks. The
 existing GameStream session continues directly to the host. The report
 includes relayed packets dropped during the interruption and packets
 forwarded after the interval. The option requires a loopback media offer.
+
+With a loopback offer, use `--failover --rebind-webtransport` to change the
+relay's host-facing UDP port 500 ms after both tracks start. The client
+keeps its original session and the GameStream route remains direct. The
+report includes both port numbers, packets the host sent to the new port,
+and the amount of video and Opus received before and after the change.
+The rebinding and interruption options are mutually exclusive.
 
 ## Receive a browser-owned media offer
 
@@ -475,11 +484,21 @@ sampling window.
 Add `--playout` to the sample command to decode the arriving H.264 and
 stereo Opus with WebCodecs. The probe draws video to a canvas and schedules
 audio on a silent Web Audio sink. Both tracks use the source timestamps
-and the same Web Audio clock. The report includes decoder output counts
+and the same Web Audio clock. Chromium's Opus decoder numbers its output
+continuously across missing packets, so each decoded block takes the source
+time of the packet it came from. Opus packets whose start time has already
+passed are skipped before decoding, and the report counts them as
+`audioExpiredBeforeDecode`. The report also includes decoder output counts
 and timing, canvas draws and drops, audio blocks scheduled or missed, and
 audio onset relative to the first canvas draw. The timing ends at the
 canvas and silent Web Audio sink. Encoded-arrival counters remain available
 alongside the playback report.
+
+Add `--verify-video-repair` to a Chromium sample against a repair-capable
+host with fragmented video. After the shared WASM receiver emits a picture,
+the fixture drops the first data fragment of the next one. It succeeds when
+the receiver emits that same picture with the missing bytes restored.
+Combine this with `--playout` to exercise WebCodecs in the same sample.
 
 Add `--video-worker` with `--playout` to decode video and draw to an
 OffscreenCanvas in a dedicated worker. The main thread receives
@@ -491,13 +510,18 @@ Add `--audio-worklet` with `--playout` to send decoded PCM to an
 AudioWorklet on the browser's audio rendering thread. The worklet keeps
 source timestamps, preserves gaps, drops blocks whose deadlines have
 passed, and renders the usable tail of partially late blocks. The
-transfer and worklet queue share a 128-block limit. This mode skips
-encoded packets that are at least 120 ms past their source time on the
-playout clock. Even the longest Opus packet would have ended by then.
-The report distinguishes those skips from decoder queue drops and
-render misses. It also records trimmed sample frames and signal onset
-measured in the worklet. Without the flag the probe uses Web Audio
-buffer sources.
+transfer and worklet queue share a 128-block limit. The report also records
+trimmed sample frames and signal onset measured in the worklet. Without the
+flag the probe uses Web Audio buffer sources.
+
+Use `--expect-transport quic` or `--expect-transport websocket` to require
+an authenticated browser media session on that transport and both encoded
+tracks. With `--playout` the check requires decoded video and audio as well.
+Use `--expect-transport gamestream` to require a host with no browser offer
+and a GameStream session that receives both tracks. On failure the JSON keeps
+the observed metrics and includes a `validation_error`. Add `--websocket-only`
+to exercise the advertised WSS endpoint directly. The normal sample still
+races the approved endpoints.
 
 ## Sample a browser controller
 
@@ -528,3 +552,19 @@ The queue average and maximum cover admission to the start of submission. The
 submission average and maximum cover packetization through the final datagram's
 admission to Quinn. Both sets of timings use microseconds and cover complete
 units. Compare these with the receiver and playout timings from the same run.
+
+### Browser fallback during a paired probe
+
+Set `hestia_browser_websocket_url`, `hestia_browser_websocket_certificate`
+and `hestia_browser_websocket_private_key` in Hermes to offer WSS alongside
+the browser's QUIC endpoint. When the paired launch returns a
+`websocket_url`, the browser starts QUIC first and starts the separate,
+browser-trusted WSS endpoint 150 ms later if needed. Only the session that
+becomes ready first receives the key proof and launch ticket. A denied proof
+or claim ends that attempt. The report records the selected transport in
+`browser_transport`.
+
+The WSS path delivers ordered H.264 and Opus streams to the same playout
+callbacks. Controller input needs the QUIC path. The browser must already
+trust the TLS certificate configured for WSS. The probe only uses the WSS
+URL supplied in its paired launch offer.

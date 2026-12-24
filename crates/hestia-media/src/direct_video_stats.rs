@@ -8,10 +8,15 @@ use std::collections::VecDeque;
 use std::sync::{Mutex, MutexGuard};
 use std::time::{Duration, Instant};
 
+use log::warn;
+
 use crate::decode::LatencyHistogram;
 
 const MAX_PENDING: usize = 1024;
 const CALLBACK_GRACE: Duration = Duration::from_secs(5);
+/// A release gap at least this long is a visible hitch: the log names the
+/// moment so a report can be matched against the host log.
+const HITCH_INTERVAL: Duration = Duration::from_millis(100);
 /// A render time further than this from its release time is on another
 /// clock (some devices' codecs report one), not a measurement.
 const PLAUSIBLE_RENDER_DELAY: Duration = Duration::from_secs(1);
@@ -192,33 +197,43 @@ impl DirectVideoStats {
     }
 
     pub(crate) fn release_result(&self, id: usize, pts: i64, visible: bool, ok: bool, now: Instant) {
-        let mut s = self.lock();
-        if s.codec != Some(id) {
-            return;
+        let mut hitch_ms: Option<u128> = None;
+        {
+            let mut s = self.lock();
+            if s.codec != Some(id) {
+                return;
+            }
+            match (visible, ok) {
+                (true, true) => {
+                    s.released += 1;
+                    if let Some(previous) = s.last_visible_release.replace(now) {
+                        let interval = now.saturating_duration_since(previous);
+                        s.visible_release_intervals.record(interval);
+                        s.longest_visible_release_interval = s.longest_visible_release_interval.max(interval);
+                        let hitch = interval >= HITCH_INTERVAL;
+                        s.visible_release_intervals_over_100ms += u64::from(hitch);
+                        hitch_ms = hitch.then(|| interval.as_millis());
+                    }
+                    if s.callbacks {
+                        s.tracked += 1;
+                    }
+                }
+                (false, true) => {
+                    s.hidden += 1;
+                    s.last_visible_release = None;
+                }
+                (_, false) => {
+                    s.failed += 1;
+                    if visible {
+                        s.pending.retain(|pending| pending.pts != pts);
+                    }
+                }
+            }
         }
-        match (visible, ok) {
-            (true, true) => {
-                s.released += 1;
-                if let Some(previous) = s.last_visible_release.replace(now) {
-                    let interval = now.saturating_duration_since(previous);
-                    s.visible_release_intervals.record(interval);
-                    s.longest_visible_release_interval = s.longest_visible_release_interval.max(interval);
-                    s.visible_release_intervals_over_100ms += u64::from(interval >= Duration::from_millis(100));
-                }
-                if s.callbacks {
-                    s.tracked += 1;
-                }
-            }
-            (false, true) => {
-                s.hidden += 1;
-                s.last_visible_release = None;
-            }
-            (_, false) => {
-                s.failed += 1;
-                if visible {
-                    s.pending.retain(|pending| pending.pts != pts);
-                }
-            }
+        if let Some(ms) = hitch_ms {
+            // The line's own UTC time pins the hitch so the report can be
+            // matched against the host log; logged outside the lock.
+            warn!("video hitch: no picture on the display for {ms} ms (picture {pts} ends the gap)");
         }
     }
 

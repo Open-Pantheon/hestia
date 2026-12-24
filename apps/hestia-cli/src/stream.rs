@@ -49,7 +49,7 @@ pub struct Options {
 enum Msg {
     Event(StreamEvent),
     #[cfg(feature = "webtransport-video")]
-    RoutedFirstFrame(Instant),
+    RoutedFirstFrame,
     Stop,
 }
 
@@ -75,6 +75,16 @@ fn all_formats() -> Vec<VideoFormat> {
         yuv444: false,
     })
     .collect()
+}
+
+/// HDR is asked for, but the host and `formats` have no 10-bit mode in common.
+fn lacks_hdr(
+    settings: &hestia_core::StreamSettings,
+    formats: &[VideoFormat],
+    host: &hestia_core::nvhttp::ServerInfo,
+) -> bool {
+    settings.video_range.is_hdr()
+        && !hestia_core::stream::sdp::can_negotiate_hdr(formats, host.codec_mode_support, host.pyrowave_hdr10)
 }
 
 /// Saves one decoded picture as a binary PPM (any image viewer opens it).
@@ -170,10 +180,7 @@ pub fn run(client: &HestiaClient, host_id: &str, opts: Options) -> Result<()> {
         client
             .launch_with_video(host_id, app.id, &DeviceInfo::default(), |info| {
                 let mut settings = settings.clone();
-                if settings.video_range.is_hdr()
-                    && settings.codec != hestia_core::CodecPreference::PyroWave
-                    && !hestia_core::stream::sdp::can_negotiate_hdr(&formats, info.codec_mode_support)
-                {
+                if lacks_hdr(&settings, &formats, info) {
                     eprintln!("The host and client have no compatible HDR codec. Streaming in SDR.");
                     settings.video_range = hestia_core::VideoRange::Sdr;
                 }
@@ -228,12 +235,12 @@ pub fn run(client: &HestiaClient, host_id: &str, opts: Options) -> Result<()> {
         config.height,
         config.fps,
         config.bitrate_kbps,
-        config.session_url.raw
+        config.session_url.address()
     );
 
     let fps = config.fps;
     let (tx, rx) = mpsc::channel();
-    let (audio_sink, audio_stats) = if opts.play_audio {
+    let (audio_sink, audio_stats) = if opts.play_audio && !hestia_core::host_is_this_pc(&config.session_url) {
         let (sink, stats) = hestia_media::default_audio_sink_with_stats();
         (sink, Some(stats))
     } else {
@@ -252,8 +259,8 @@ pub fn run(client: &HestiaClient, host_id: &str, opts: Options) -> Result<()> {
                 video_sink,
                 audio_sink,
                 opts.webtransport_media,
-                move |at| {
-                    let _ = first.send(Msg::RoutedFirstFrame(at));
+                move || {
+                    let _ = first.send(Msg::RoutedFirstFrame);
                 },
             );
             let offer = if opts.webtransport_media {
@@ -372,7 +379,9 @@ pub fn run(client: &HestiaClient, host_id: &str, opts: Options) -> Result<()> {
                         decode_ms: decode_stats.as_ref().map(|d| d.mean_decode_ms()),
                         dropped: decode_stats.as_ref().map(|d| d.dropped.load(Ordering::Relaxed)),
                         host_ms,
+                        input_rtt_ms: (stats.input_rtt_us > 0).then(|| stats.input_rtt_us as f64 / 1000.0),
                         verdict: verdict.as_ref().map(|verdict| verdict.bottleneck.label()),
+                        target_kbps: stats.target_kbps,
                     });
                     let source = if has_mirror { "GameStream " } else { "" };
                     let mut line = format!(
@@ -409,9 +418,11 @@ pub fn run(client: &HestiaClient, host_id: &str, opts: Options) -> Result<()> {
                 report.event(format!("{stage:?} failed: {e}"));
             }
             #[cfg(feature = "webtransport-video")]
-            Ok(Msg::RoutedFirstFrame(at)) => {
+            Ok(Msg::RoutedFirstFrame) => {
                 eprintln!("first routed video frame ready");
-                super::log_timing("first_frame_ready", at.duration_since(startup), true);
+                // Timed here like the GameStream frame below, so the two compare.
+                // The report keeps the time the picture reached the sink.
+                super::log_timing("first_frame_ready", startup.elapsed(), true);
                 report.first_frame();
             }
             Ok(Msg::Event(StreamEvent::FirstFrame)) => {
@@ -436,6 +447,8 @@ pub fn run(client: &HestiaClient, host_id: &str, opts: Options) -> Result<()> {
             Err(RecvTimeoutError::Disconnected) => break None,
         }
     };
+    // Before anything stops: the silence while the session ends isn't an underrun.
+    let audio_playback = audio_stats.map(|stats| stats.report()).unwrap_or_default();
     #[cfg(feature = "webtransport-video")]
     if let Some(mirror) = &mut mirror {
         mirror.stop();
@@ -451,7 +464,7 @@ pub fn run(client: &HestiaClient, host_id: &str, opts: Options) -> Result<()> {
     if let Some(audio) = totals.audio {
         report.audio_transport(&audio);
     }
-    for (label, value) in audio_stats.iter().flat_map(|stats| stats.report()) {
+    for (label, value) in audio_playback {
         report.field("Audio playback", label, value);
     }
     if let Some(d) = &decode_stats {
@@ -503,5 +516,30 @@ pub fn run(client: &HestiaClient, host_id: &str, opts: Options) -> Result<()> {
             Ok(())
         }
         None => Ok(()),
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn pyrowave_streams_in_sdr_whatever_the_host_offers() {
+        let mut settings = hestia_core::StreamSettings {
+            codec: hestia_core::CodecPreference::PyroWave,
+            video_range: hestia_core::VideoRange::Hdr,
+            ..Default::default()
+        };
+        for pyrowave_hdr10 in [false, true] {
+            let host = hestia_core::nvhttp::ServerInfo {
+                codec_mode_support: u32::MAX,
+                pyrowave_hdr10,
+                ..Default::default()
+            };
+            settings.video_range = hestia_core::VideoRange::Hdr;
+            assert!(lacks_hdr(&settings, &all_formats(), &host));
+            settings.video_range = hestia_core::VideoRange::Sdr;
+            assert!(!lacks_hdr(&settings, &all_formats(), &host));
+        }
     }
 }

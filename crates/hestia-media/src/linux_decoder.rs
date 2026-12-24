@@ -117,6 +117,10 @@ impl FrameDecoder for LinuxDecoder {
         self.decoder.reset()
     }
 
+    fn resumes_at_keyframe(&self) -> bool {
+        self.decoder.resumes_at_keyframe()
+    }
+
     fn terminal_error(&self) -> Option<&str> {
         self.decoder.terminal_error()
     }
@@ -181,7 +185,9 @@ mod tests {
         let frame = EncodedFrame {
             frame_number: 1,
             keyframe: true,
-            data: crate::benchmark::reference_access_units(VideoCodec::H264, 1280, 720).unwrap()[0].to_vec(),
+            data: crate::benchmark::reference_access_units(VideoCodec::H264, 1280, 720).unwrap()[0]
+                .to_vec()
+                .into(),
             received_at: Instant::now(),
             idr_requested_at: None,
             loss_detected_at: None,
@@ -205,5 +211,30 @@ mod tests {
         assert!(decoder.decode(&frame, &mut out).unwrap());
         assert_eq!((out.width, out.height), (1280, 720));
         assert!(decoder.name().starts_with("OpenH264"));
+    }
+
+    /// Whether a backlog reopens a decoder is asked of this wrapper, not of
+    /// the decoder inside it.
+    #[test]
+    fn passes_on_whether_a_keyframe_alone_restarts_the_decoder() {
+        struct Resumes(bool);
+        impl FrameDecoder for Resumes {
+            fn name(&self) -> &'static str {
+                "resumes"
+            }
+            fn supports(&self, _: VideoFormat) -> bool {
+                true
+            }
+            fn resumes_at_keyframe(&self) -> bool {
+                self.0
+            }
+            fn decode(&mut self, _: &EncodedFrame, _: &mut DecodedFrame) -> Result<bool, String> {
+                Ok(false)
+            }
+        }
+        for resumes in [true, false] {
+            let (decoder, _) = with_fallback((Box::new(Resumes(resumes)), vec![]), Colorimetry::default(), None);
+            assert_eq!(decoder.resumes_at_keyframe(), resumes);
+        }
     }
 }

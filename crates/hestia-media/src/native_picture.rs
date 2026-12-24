@@ -27,6 +27,10 @@ pub enum NativePicture {
     Android(crate::gpu_video::GpuPicture),
     /// 4:2:0 planes in CPU memory, converted to RGB by the renderer.
     Planar(PlanarPicture),
+    /// The same planes a [`PlanarPicture`] holds, but still in the decoder's
+    /// image reader: the renderer uploads them where they lie.
+    #[cfg(target_os = "android")]
+    Reader(crate::gpu_video::ReaderPicture),
     /// An NV12 picture in GPU memory, shared as a DMA-BUF (VA-API).
     #[cfg(target_os = "linux")]
     Dmabuf(DmabufPicture),
@@ -48,12 +52,14 @@ pub struct DmabufPlane {
     pub modifier: u64,
 }
 
-/// An NV12 picture decoded into GPU memory, for the renderer to import as
-/// EGL images (`R8` luma, `GR88` chroma) without copying it.
+/// A picture decoded into GPU memory, for the renderer to import as EGL
+/// images without copying it: NV12 (`R8` luma, `GR88` chroma), P010 (`R16`,
+/// `GR1616`), or planar (three `R8` planes, `R16` in 10 bits).
 #[cfg(target_os = "linux")]
 pub struct DmabufPicture {
     /// Y, then interleaved UV. Compressed buffers (Intel CCS) have their two
-    /// compression planes after these, in the same order (4 planes).
+    /// compression planes after these, in the same order (4 planes). Exactly
+    /// three planes are Y, U and V on their own.
     pub planes: Vec<DmabufPlane>,
     /// The buffer's size; the picture is its top-left `width` × `height`.
     pub coded_width: u32,
@@ -64,8 +70,12 @@ pub struct DmabufPicture {
     /// The same for every picture decoded into the same buffer, so a
     /// renderer can keep its imports.
     pub buffer_id: u64,
-    /// P010 (16-bit samples, 10 used) instead of NV12.
+    /// 16-bit samples with the 10-bit value in the top bits (P010 or
+    /// planar) instead of NV12.
     pub ten_bit: bool,
+    /// 10-bit video the host sent as SDR (its HDR mode is off): drawn with
+    /// `colorimetry`'s matrix like 8-bit video, never as PQ.
+    pub sdr: bool,
     /// The host's HDR10 static metadata when the picture was decoded.
     pub hdr_metadata: Option<hestia_stream::sink::HdrStaticMetadata>,
     /// Keeps the memory out of the decoder's reach while the picture lives.
@@ -91,6 +101,7 @@ impl DmabufPicture {
             colorimetry,
             buffer_id,
             ten_bit: false,
+            sdr: false,
             hdr_metadata: None,
             _owner: owner,
         }
@@ -102,6 +113,14 @@ impl DmabufPicture {
         match self.planes[..] {
             [y, uv] => Some([(y, None), (uv, None)]),
             [y, uv, y_aux, uv_aux] => Some([(y, Some(y_aux)), (uv, Some(uv_aux))]),
+            _ => None,
+        }
+    }
+
+    /// The planes of a picture whose chroma isn't interleaved: Y, U, V.
+    pub fn split_planes(&self) -> Option<[DmabufPlane; 3]> {
+        match self.planes[..] {
+            [y, u, v] => Some([y, u, v]),
             _ => None,
         }
     }
@@ -246,6 +265,9 @@ pub struct P010Picture {
     pub width: u32,
     pub height: u32,
     pub colorimetry: Colorimetry,
+    /// 10-bit video the host sent as SDR (its HDR mode is off): drawn with
+    /// `colorimetry`'s matrix like 8-bit video, never as PQ.
+    pub sdr: bool,
     /// The host's HDR10 static metadata when the picture was decoded.
     pub hdr_metadata: Option<hestia_stream::sink::HdrStaticMetadata>,
 }
@@ -277,6 +299,36 @@ impl P010Picture {
             width: width as u32,
             height: height as u32,
             colorimetry,
+            sdr: false,
+            hdr_metadata: None,
+        })
+    }
+
+    /// Interleaves the U and V of a picture in three planes of 16-bit
+    /// samples (PyroWave's), all with their own stride (bytes).
+    pub(crate) fn copy_from_split(
+        pool: &Arc<PlanePool>,
+        [y, u, v]: [&[u8]; 3],
+        [y_stride, u_stride, v_stride]: [usize; 3],
+        width: usize,
+        height: usize,
+        colorimetry: Colorimetry,
+    ) -> Result<Self, String> {
+        let (cw, ch) = (width.div_ceil(2), height.div_ceil(2));
+        let (luma, chroma) = (2 * width * height, 4 * cw * ch);
+        let mut data = pool.take(luma + chroma);
+        let (dy, duv) = data.split_at_mut(luma);
+        if !(copy_plane(y, y_stride, 2 * width, dy) && join_chroma((u, v), (u_stride, v_stride), cw, duv)) {
+            pool.put(data);
+            return Err(format!("16-bit planes too short for {width}x{height}"));
+        }
+        Ok(Self {
+            data,
+            pool: pool.clone(),
+            width: width as u32,
+            height: height as u32,
+            colorimetry,
+            sdr: false,
             hdr_metadata: None,
         })
     }
@@ -372,6 +424,30 @@ fn split_chroma(src: &[u8], stride: usize, width: usize, u: &mut [u8], v: &mut [
     true
 }
 
+/// Interleaves separate U and V planes of 16-bit samples, `width` per row,
+/// in parallel like [`copy_plane`].
+#[cfg(target_os = "linux")]
+fn join_chroma((u, v): (&[u8], &[u8]), (u_stride, v_stride): (usize, usize), width: usize, dst: &mut [u8]) -> bool {
+    if width == 0 {
+        return true;
+    }
+    let (row_bytes, rows) = (2 * width, dst.len() / (4 * width));
+    if !holds_rows(u, u_stride, row_bytes, rows) || !holds_rows(v, v_stride, row_bytes, rows) {
+        return false;
+    }
+    dst.par_chunks_exact_mut(2 * row_bytes)
+        .with_min_len(ROWS_PER_TASK)
+        .enumerate()
+        .for_each(|(row, out)| {
+            let u = u[row * u_stride..][..row_bytes].as_chunks::<2>().0;
+            let v = v[row * v_stride..][..row_bytes].as_chunks::<2>().0;
+            for (pair, (&[u0, u1], &[v0, v1])) in out.as_chunks_mut::<4>().0.iter_mut().zip(u.iter().zip(v)) {
+                *pair = [u0, u1, v0, v1];
+            }
+        });
+    true
+}
+
 impl Drop for PlanarPicture {
     fn drop(&mut self) {
         self.pool.put(std::mem::take(&mut self.data));
@@ -383,9 +459,23 @@ impl Drop for PlanarPicture {
 pub struct GpuRendererStatus {
     ready: AtomicBool,
     failure: Mutex<Option<String>>,
+    /// The renderer's EGL cannot import a decoder's own hardware buffer. It
+    /// still draws the planes a decoder reads back into memory.
+    no_imports: AtomicBool,
+    /// Uploading a decoder's planes where they lie failed once, so the
+    /// renderer wants them copied into a buffer it can upload. The colour
+    /// conversion stays on the GPU; only the copy-free route is off.
+    copies_planes: AtomicBool,
     /// The renderer imports DMA-BUF pictures (Linux, EGL).
     #[cfg(target_os = "linux")]
     dmabuf: AtomicBool,
+    /// It imports 8-bit ones with separate chroma planes too (Linux).
+    #[cfg(target_os = "linux")]
+    planar_dmabuf: AtomicBool,
+    /// It imports linear `R16` images: 10-bit pictures with separate chroma
+    /// planes (Linux).
+    #[cfg(target_os = "linux")]
+    planar_ten_bit_dmabuf: AtomicBool,
     /// The DRM render node of the renderer's GPU, when it knows it.
     #[cfg(target_os = "linux")]
     render_node: Mutex<Option<PathBuf>>,
@@ -436,12 +526,38 @@ impl GpuRendererStatus {
         }
     }
 
+    /// The renderer imports 10-bit [`DmabufPicture`]s with separate chroma
+    /// planes (three linear `R16` images), with no copy.
+    #[cfg(target_os = "linux")]
+    pub fn set_planar_ten_bit_dmabuf(&self, imports: bool) {
+        self.planar_ten_bit_dmabuf.store(imports, Ordering::Release);
+    }
+
+    /// Importing one of those failed: only their decoder reads its pictures
+    /// back instead.
+    #[cfg(target_os = "linux")]
+    pub fn planar_ten_bit_dmabuf_failed(&self, why: String) {
+        if self.planar_ten_bit_dmabuf.swap(false, Ordering::AcqRel) {
+            log::warn!("10-bit PyroWave DMA-BUF import failed, its pictures are copied instead: {why}");
+        }
+    }
+
     /// The renderer can draw [`DmabufPicture`]s from buffers on its GPU
     /// (`render_node`, when known: a hardware decoder there shares them).
     #[cfg(target_os = "linux")]
     pub fn set_dmabuf(&self, render_node: Option<PathBuf>) {
         *self.render_node.lock().unwrap_or_else(|p| p.into_inner()) = render_node;
+        self.planar_dmabuf.store(true, Ordering::Release);
         self.dmabuf.store(true, Ordering::Release);
+    }
+
+    /// Importing an 8-bit DMA-BUF picture with separate chroma planes failed:
+    /// its decoder reads pictures back instead. Others stay zero-copy.
+    #[cfg(target_os = "linux")]
+    pub fn planar_dmabuf_failed(&self, why: String) {
+        if self.planar_dmabuf.swap(false, Ordering::AcqRel) {
+            log::warn!("PyroWave DMA-BUF import failed, its pictures are copied instead: {why}");
+        }
     }
 
     /// Importing DMA-BUFs failed: decoders read their pictures back instead.
@@ -460,6 +576,34 @@ impl GpuRendererStatus {
 
     pub fn pause(&self) {
         self.ready.store(false, Ordering::Release);
+    }
+
+    /// The renderer's EGL lacks the entry points that import a decoder's own
+    /// hardware buffer. Decoders keep their pictures in memory instead, and
+    /// the renderer uploads them; only the direct buffer route is off.
+    pub fn no_imports(&self) {
+        self.no_imports.store(true, Ordering::Release);
+    }
+
+    /// Whether a decoder may hand over a hardware buffer for the renderer to
+    /// import, as opposed to the planes it reads back.
+    pub fn imports_hardware_buffers(&self) -> bool {
+        !self.no_imports.load(Ordering::Acquire)
+    }
+
+    /// The renderer refused a picture whose planes it would have uploaded
+    /// where they lie. Decoders copy the planes instead; that is a shape the
+    /// renderer will not sample, not a broken GPU path, so colour conversion
+    /// on the shader goes on working.
+    pub fn copies_planes_instead(&self, why: String) {
+        if !self.copies_planes.swap(true, Ordering::AcqRel) {
+            log::warn!("renderer cannot upload the codec's planes where they lie, copying them instead: {why}");
+        }
+    }
+
+    /// Whether a decoder may hand the renderer its planes to upload in place.
+    pub fn uploads_planes_in_place(&self) -> bool {
+        !self.copies_planes.load(Ordering::Acquire)
     }
 
     pub fn fail(&self, why: String) {
@@ -606,14 +750,37 @@ impl GpuOutput {
         }
     }
 
+    /// A decoder may hand this output a picture the renderer imports itself.
     pub fn available(&self) -> bool {
-        !self.retired.load(Ordering::Acquire) && self.renderer.ready.load(Ordering::Acquire)
+        !self.retired.load(Ordering::Acquire)
+            && self.renderer.ready.load(Ordering::Acquire)
+            && self.renderer.imports_hardware_buffers()
+    }
+
+    /// The window's renderer is drawing, so a picture copied to it in memory
+    /// is worth producing even where the buffer import above is not available
+    /// or this output was retired for it.
+    pub fn renderer_up(&self) -> bool {
+        self.renderer.ready.load(Ordering::Acquire)
+    }
+
+    /// The renderer will upload this output's planes where they lie, rather
+    /// than asking for a copy of them first.
+    pub fn uploads_planes_in_place(&self) -> bool {
+        self.renderer.uploads_planes_in_place()
     }
 
     /// The renderer draws [`DmabufPicture`]s now.
     #[cfg(target_os = "linux")]
     pub fn dmabuf(&self) -> bool {
         self.available() && self.renderer.dmabuf.load(Ordering::Acquire)
+    }
+
+    /// The renderer draws 8-bit [`DmabufPicture`]s with separate chroma
+    /// planes now.
+    #[cfg(target_os = "linux")]
+    pub fn planar_dmabuf(&self) -> bool {
+        self.dmabuf() && self.renderer.planar_dmabuf.load(Ordering::Acquire)
     }
 
     /// The renderer draws [`P010Picture`]s now.
@@ -626,6 +793,13 @@ impl GpuOutput {
     #[cfg(target_os = "linux")]
     pub fn ten_bit_dmabuf(&self) -> bool {
         self.dmabuf() && self.ten_bit() && self.renderer.ten_bit_dmabuf.load(Ordering::Acquire)
+    }
+
+    /// The renderer draws 10-bit [`DmabufPicture`]s with separate chroma
+    /// planes now.
+    #[cfg(target_os = "linux")]
+    pub fn planar_ten_bit_dmabuf(&self) -> bool {
+        self.dmabuf() && self.ten_bit() && self.renderer.planar_ten_bit_dmabuf.load(Ordering::Acquire)
     }
 
     /// The renderer's GPU, as a DRM render node, when it knows it.
@@ -652,6 +826,69 @@ impl GpuOutput {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn three_planes_are_split_chroma() {
+        let plane = |offset| DmabufPlane {
+            fd: -1,
+            offset,
+            pitch: 256,
+            modifier: 0,
+        };
+        let picture = |count: u32, ten_bit| {
+            let planes = (0..count).map(plane).collect();
+            let mut picture = DmabufPicture::new(Arc::new(()), planes, (64, 64), (64, 64), Colorimetry::default(), 0);
+            picture.ten_bit = ten_bit;
+            picture
+        };
+        assert_eq!(picture(3, true).split_planes(), Some([plane(0), plane(1), plane(2)]));
+        assert_eq!(picture(3, true).luma_chroma(), None);
+        assert_eq!(picture(3, false).split_planes(), Some([plane(0), plane(1), plane(2)]));
+        // Two planes, and four (with compression planes), are interleaved.
+        for count in [2, 4] {
+            assert_eq!(picture(count, true).split_planes(), None);
+            assert!(picture(count, true).luma_chroma().is_some());
+        }
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn a_failed_planar_import_leaves_other_dmabufs_alone() {
+        let status = Arc::new(GpuRendererStatus::default());
+        let output = GpuOutput::new(status.clone());
+        status.set_dmabuf(None);
+        assert!(!output.planar_dmabuf(), "not ready yet");
+        status.ready();
+        assert!(output.dmabuf() && output.planar_dmabuf());
+        status.planar_dmabuf_failed("test".into());
+        assert!(output.dmabuf() && !output.planar_dmabuf());
+        // A new renderer gets a new try.
+        status.set_dmabuf(None);
+        assert!(output.planar_dmabuf());
+        status.dmabuf_failed("test".into());
+        assert!(!output.planar_dmabuf());
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn linear_r16_import_is_a_capability_of_its_own() {
+        let status = Arc::new(GpuRendererStatus::default());
+        let output = GpuOutput::new(status.clone());
+        status.set_dmabuf(None);
+        status.set_ten_bit(true);
+        status.set_ten_bit_dmabuf(true);
+        status.ready();
+        assert!(output.planar_dmabuf() && output.ten_bit_dmabuf());
+        assert!(!output.planar_ten_bit_dmabuf(), "R8 and P010 say nothing about it");
+        status.set_planar_ten_bit_dmabuf(true);
+        assert!(output.planar_ten_bit_dmabuf());
+        status.planar_dmabuf_failed("test".into());
+        assert!(output.planar_ten_bit_dmabuf());
+        status.planar_ten_bit_dmabuf_failed("test".into());
+        assert!(!output.planar_ten_bit_dmabuf());
+        assert!(output.ten_bit_dmabuf(), "other 10-bit pictures stay zero-copy");
+    }
 
     #[test]
     fn planes_are_packed_and_storage_is_reused() {
@@ -714,6 +951,25 @@ mod tests {
         assert_eq!(*samples(&odd[1..]), [0x1040, 0x3A80]);
     }
 
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn split_16_bit_planes_become_p010() {
+        let pool = Arc::new(PlanePool::default());
+        let le = |samples: &[u16]| samples.iter().flat_map(|s| s.to_le_bytes()).collect::<Vec<u8>>();
+        // 4x2: luma rows of 4 samples at stride 10, one chroma row.
+        let y = le(&[1, 2, 3, 0x1234, 0xEEEE, 5, 6, 7, 0xFFFF]);
+        let (u, v) = (le(&[0x8000, 0x0102]), le(&[0x4000, 0x0304]));
+        let copy = |v: &[u8]| {
+            let color = Colorimetry::Bt2020Limited;
+            P010Picture::copy_from_split(&pool, [&y, &u, v], [10, 4, 4], 4, 2, color)
+        };
+        let picture = copy(&v).unwrap();
+        let (py, puv) = picture.planes();
+        assert_eq!(*py, [1, 2, 3, 0x1234, 5, 6, 7, 0xFFFF]);
+        assert_eq!(*puv, [0x8000, 0x4000, 0x0102, 0x0304]);
+        assert!(copy(&v[..3]).is_err());
+    }
+
     #[test]
     fn nv12_chroma_is_split_into_planes() {
         let pool = Arc::new(PlanePool::default());
@@ -749,5 +1005,22 @@ mod tests {
         status.fail("lost".into());
         assert!(!other.available());
         assert_eq!(other.failure().as_deref(), Some("lost"));
+    }
+
+    #[test]
+    fn planes_only_renderers_stay_up_for_read_back_pictures() {
+        // A driver that cannot import a decoder's buffer can still be shown
+        // the planes the decoder read back, and for as long as its renderer
+        // draws: retirement is about the buffer route.
+        let status = Arc::new(GpuRendererStatus::default());
+        let output = GpuOutput::new(status.clone());
+        status.ready();
+        status.no_imports();
+        assert!(!output.available());
+        assert!(output.renderer_up());
+        output.retire();
+        assert!(output.renderer_up());
+        status.pause();
+        assert!(!output.renderer_up());
     }
 }

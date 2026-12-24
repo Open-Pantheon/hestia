@@ -16,7 +16,7 @@ use std::time::{Duration, Instant};
 use log::info;
 
 use crate::decode::FrameTiming;
-use crate::{DecodedFrame, EncodedFrame, FrameDecoder, VideoCodec, VideoFormat};
+use crate::{DecodedFrame, EncodedFrame, FrameDecoder, LiveOutput, VideoCodec, VideoFormat};
 
 /// Includes setup and teardown of all candidates. Never join a codec driver
 /// on the launch thread: synchronous vendor calls can outlive their deadline.
@@ -25,6 +25,10 @@ pub const BUDGET: Duration = Duration::from_secs(3);
 const RELEASE_MARGIN: Duration = Duration::from_millis(75);
 /// Frame intervals a decoder gets after the last input to deliver it.
 const DRAIN_PERIODS: u32 = 3;
+/// Longest wait while polling for output in a scored trial. A millisecond
+/// step would add up to a millisecond to every measured picture, which is a
+/// large share of a hardware decoder's latency and shifts which codec wins.
+const POLL_STEP: Duration = Duration::from_micros(150);
 static PROBE_DEVICE: Mutex<()> = Mutex::new(());
 
 struct Clip {
@@ -93,7 +97,7 @@ fn ten_bit_clip(codec: VideoCodec) -> Option<Clip> {
 
 /// The 10-bit reference clip as access units (IDR first), for decoders
 /// configured for a 10-bit stream to check themselves on.
-#[cfg(all(target_os = "linux", feature = "vaapi"))]
+#[cfg(all(target_os = "linux", any(feature = "vaapi", all(test, feature = "vulkan-video"))))]
 pub(crate) fn ten_bit_reference_access_units(codec: VideoCodec) -> Result<Vec<&'static [u8]>, String> {
     ten_bit_clip(codec).ok_or("no 10-bit reference clip")?.access_units()
 }
@@ -201,7 +205,13 @@ pub fn check_reference(
         format,
         sample,
         fps,
-        surface_output,
+        // A native backend decodes to images the app samples; software and
+        // readback land in the decoder's own buffers.
+        if surface_output {
+            LiveOutput::Texture
+        } else {
+            LiveOutput::Cpu
+        },
         Instant::now() + BUDGET,
         &AtomicBool::new(false),
     )
@@ -293,7 +303,7 @@ impl Benchmark {
     pub fn start(
         formats: &[VideoFormat],
         mode: (u32, u32, u32),
-        surface_output: bool,
+        live: LiveOutput,
         deadline: Instant,
         make_decoder: impl Fn() -> Result<Box<dyn FrameDecoder>, String> + Send + 'static,
     ) -> Option<Self> {
@@ -338,7 +348,7 @@ impl Benchmark {
                     let until = now + (end - now) / (count - index) as u32;
                     let result = make_decoder().and_then(|mut decoder| {
                         let sample = clip(format.codec, width, height).ok_or("no sample")?;
-                        measure(decoder.as_mut(), format, sample, fps, surface_output, until, &stop)
+                        measure(decoder.as_mut(), format, sample, fps, live, until, &stop)
                     });
                     if Instant::now() > deadline
                         || send
@@ -426,7 +436,7 @@ fn measure(
     format: VideoFormat,
     sample: Clip,
     fps: u32,
-    surface_output: bool,
+    live: LiveOutput,
     deadline: Instant,
     cancelled: &AtomicBool,
 ) -> Result<Score, String> {
@@ -438,7 +448,7 @@ fn measure(
         return Err(format!("{} cannot decode it", decoder.name()));
     }
     let packets = sample.access_units()?;
-    decoder.configure_offscreen(format, sample.width, sample.height, fps, surface_output)?;
+    decoder.configure_offscreen(format, sample.width, sample.height, fps, live)?;
 
     let period = Duration::from_secs_f64(1.0 / f64::from(fps));
     let start = Instant::now();
@@ -452,32 +462,39 @@ fn measure(
     let mut input = 0;
     let mut picture = DecodedFrame::default();
     let mut latencies = Vec::with_capacity(target as usize);
+    // The access units are copied up front. Copying one inside the loop would
+    // add an allocation to every measured picture and inflate the p50 the
+    // trial ranks codecs by.
+    let frames: Vec<EncodedFrame> = (0..target)
+        .map(|input| {
+            let index = input as usize % packets.len();
+            EncodedFrame {
+                frame_number: input + 1,
+                keyframe: index == 0,
+                data: packets[index].to_vec().into(),
+                received_at: start + period * input,
+                idr_requested_at: None,
+                loss_detected_at: None,
+                host_latency: None,
+            }
+        })
+        .collect();
     let drain_until = (start + period * (target + DRAIN_PERIODS)).min(deadline);
     while active() && Instant::now() < drain_until && latencies.len() < target as usize {
         let due = start + period * input;
         let result = if input < target && Instant::now() >= due {
-            let index = input as usize % packets.len();
-            let frame = EncodedFrame {
-                frame_number: input + 1,
-                keyframe: index == 0,
-                data: packets[index].to_vec(),
-                received_at: due,
-                idr_requested_at: None,
-                loss_detected_at: None,
-                host_latency: None,
-            };
+            let frame = &frames[input as usize];
             input += 1;
-            let timing = FrameTiming::new(&frame, due, Instant::now());
-            decoder.decode_timed(&frame, &mut picture, timing)?
+            let timing = FrameTiming::new(frame, due, Instant::now());
+            decoder.decode_timed(frame, &mut picture, timing)?
         } else {
             let drained = decoder.drain_output(&mut picture)?;
             if drained.is_none() {
-                // Poll pending output, but feed the next input on time.
+                // Poll pending output, but feed the next input on time. The
+                // poll step is well below a frame period so the wait for an
+                // output is not quantized upward by a millisecond at a time.
                 let next = if input < target { due } else { drain_until };
-                thread::sleep(
-                    next.saturating_duration_since(Instant::now())
-                        .min(Duration::from_millis(1)),
-                );
+                thread::sleep(next.saturating_duration_since(Instant::now()).min(POLL_STEP));
             }
             drained
         };
@@ -664,12 +681,12 @@ mod tests {
         let decoder = || -> Result<Box<dyn FrameDecoder>, String> { panic!("no trial expected") };
         let later = Instant::now() + BUDGET;
         let mode = (1920, 1080, 60);
-        assert!(Benchmark::start(&[H264], mode, false, later, decoder).is_none());
-        assert!(Benchmark::start(&[H264, H264], mode, false, later, decoder).is_none());
-        assert!(Benchmark::start(&[H264, HEVC], (1920, 1080, 0), false, later, decoder).is_none());
-        assert!(Benchmark::start(&[H264, HEVC], mode, false, Instant::now(), decoder).is_none());
+        assert!(Benchmark::start(&[H264], mode, LiveOutput::Cpu, later, decoder).is_none());
+        assert!(Benchmark::start(&[H264, H264], mode, LiveOutput::Cpu, later, decoder).is_none());
+        assert!(Benchmark::start(&[H264, HEVC], (1920, 1080, 0), LiveOutput::Cpu, later, decoder).is_none());
+        assert!(Benchmark::start(&[H264, HEVC], mode, LiveOutput::Cpu, Instant::now(), decoder).is_none());
         let main10 = VideoFormat { ten_bit: true, ..HEVC };
-        assert!(Benchmark::start(&[main10, H264, HEVC], mode, false, later, decoder).is_none());
+        assert!(Benchmark::start(&[main10, H264, HEVC], mode, LiveOutput::Cpu, later, decoder).is_none());
     }
 
     /// H.264 decodes too slowly for the frame rate, HEVC instantly, and AV1
@@ -691,6 +708,22 @@ mod tests {
             self.0 = Some(format.codec);
             Ok(())
         }
+        // Like MediaCodec with direct video on a device whose renderer cannot
+        // import the decoder's buffer: the route the stream will use needs a
+        // window, so it cannot be set up for a trial.
+        fn configure_offscreen(
+            &mut self,
+            format: VideoFormat,
+            width: u32,
+            height: u32,
+            fps: u32,
+            live: LiveOutput,
+        ) -> Result<(), String> {
+            if live == LiveOutput::Surface {
+                return Err("no surface to decode into yet".into());
+            }
+            self.configure(format, width, height, fps)
+        }
         fn decode(&mut self, _: &EncodedFrame, _: &mut DecodedFrame) -> Result<bool, String> {
             if self.0 == Some(VideoCodec::H264) {
                 thread::sleep(Duration::from_millis(40));
@@ -704,9 +737,13 @@ mod tests {
     #[test]
     fn keeping_up_beats_falling_behind_beats_failing() {
         let mut formats = [H264, HEVC, AV1];
-        let benchmark = Benchmark::start(&formats, (1280, 720, 60), true, Instant::now() + BUDGET, || {
-            Ok(Box::new(Fake::default()))
-        })
+        let benchmark = Benchmark::start(
+            &formats,
+            (1280, 720, 60),
+            LiveOutput::Texture,
+            Instant::now() + BUDGET,
+            || Ok(Box::new(Fake::default())),
+        )
         .unwrap();
         let report = benchmark.finish(&mut formats);
         assert_eq!(
@@ -720,6 +757,30 @@ mod tests {
         assert!(report.contains("Offering Hevc first"), "{report}");
     }
 
+    // Measured directly: only one probe thread may run at a time, and tests
+    // run in parallel.
+    #[test]
+    fn a_route_that_cannot_be_measured_is_reported_and_not_scored() {
+        let sample = clip(VideoCodec::Hevc, 3_840, 2_160).expect("a 4K clip");
+        let mut decoder = Fake::default();
+        let why = measure(
+            &mut decoder,
+            HEVC,
+            sample,
+            60,
+            LiveOutput::Surface,
+            Instant::now() + BUDGET,
+            &AtomicBool::new(false),
+        )
+        .err();
+        assert_eq!(why.as_deref(), Some("no surface to decode into yet"));
+        // Nothing measured: the platform's own order stands, and Android
+        // lists the more efficient HEVC before H.264.
+        let mut formats = [HEVC, H264];
+        order(&mut formats, &[]);
+        assert_eq!(codecs(&formats), [VideoCodec::Hevc, VideoCodec::H264]);
+    }
+
     #[cfg(feature = "openh264")]
     #[test]
     fn openh264_decodes_the_looped_sample() {
@@ -730,11 +791,31 @@ mod tests {
         // 15 pictures at 30 fps: the clip's IDR comes round again.
         let sample = clip(VideoCodec::H264, 1280, 720).unwrap();
         let later = Instant::now() + Duration::from_secs(10);
-        let score = measure(&mut decoder, H264, sample, 30, false, later, &AtomicBool::new(false)).unwrap();
+        let score = measure(
+            &mut decoder,
+            H264,
+            sample,
+            30,
+            LiveOutput::Cpu,
+            later,
+            &AtomicBool::new(false),
+        )
+        .unwrap();
         assert_eq!(score.target, 15);
         assert!(score.outputs >= 3, "{score:?}");
         let sample = clip(VideoCodec::Hevc, 1280, 720).unwrap();
-        assert!(measure(&mut decoder, HEVC, sample, 30, false, later, &AtomicBool::new(false)).is_err());
+        assert!(
+            measure(
+                &mut decoder,
+                HEVC,
+                sample,
+                30,
+                LiveOutput::Cpu,
+                later,
+                &AtomicBool::new(false)
+            )
+            .is_err()
+        );
     }
 
     #[cfg(feature = "openh264")]
@@ -769,7 +850,7 @@ mod tests {
                     let shards = payload.chunks(payload_size).map(<[u8]>::to_vec).collect::<Vec<_>>();
                     let frame_number = index as u32 + 1;
                     let assembled = depacketize(frame_number, &shards, VideoCodec::H264).unwrap();
-                    assert_eq!(&assembled.data, unit);
+                    assert_eq!(assembled.data.as_slice(), *unit);
                     assert_eq!(assembled.keyframe, keyframe);
                     let frame = EncodedFrame {
                         frame_number,
@@ -811,7 +892,7 @@ mod tests {
             let benchmark = Benchmark::start(
                 &formats,
                 (width, height, 60),
-                true,
+                LiveOutput::Texture,
                 Instant::now() + BUDGET,
                 probe.clone(),
             )

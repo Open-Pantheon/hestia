@@ -7,11 +7,42 @@ use crate::mediacodec::MediaCodecDecoder;
 use crate::native_picture::GpuOutput;
 use crate::{Colorimetry, FrameDecoder, VideoFormat};
 
-/// Whether this build can open the PyroWave runtime. Device and driver support
-/// are checked when the user explicitly selects the codec.
+/// Whether this build can open the PyroWave runtime. Device and driver
+/// support is a separate question, answered at runtime by
+/// [`pyrowave_device_supported`].
 pub const PYROWAVE_SUPPORTED: bool = cfg!(any(
     target_os = "linux",
     all(target_os = "android", target_pointer_width = "64")
+));
+
+/// Whether this device can open a PyroWave decode device right now.
+/// [`PYROWAVE_SUPPORTED`] only says the build ships the runtime; the device
+/// still needs a loadable Vulkan loader new enough for the SDK and a hardware
+/// GPU. The first call pays the probe (one library load and device creation);
+/// later calls read the cached result.
+pub fn pyrowave_device_supported() -> bool {
+    pyrowave_device_support().is_ok()
+}
+
+/// Like [`pyrowave_device_supported`], but with the probe's failure reason
+/// for a report or a log line. The result is cached for the process lifetime.
+pub fn pyrowave_device_support() -> Result<(), String> {
+    #[cfg(any(target_os = "linux", target_os = "android"))]
+    {
+        static CACHE: std::sync::OnceLock<Result<(), String>> = std::sync::OnceLock::new();
+        CACHE.get_or_init(crate::pyrowave::probe).clone()
+    }
+    #[cfg(not(any(target_os = "linux", target_os = "android")))]
+    {
+        Err("PyroWave is available on Linux and Android".into())
+    }
+}
+
+/// Whether this build tries GStreamer's decoders: Linux on ARM boards, which
+/// rarely have VA-API.
+pub(crate) const USES_GSTREAMER: bool = cfg!(all(
+    target_os = "linux",
+    any(target_arch = "aarch64", target_arch = "arm")
 ));
 
 /// The decoder and the formats it can announce to the host.
@@ -37,6 +68,30 @@ pub fn pyrowave_decoder(
         let _ = (width, height, gpu);
         Err("PyroWave is available on Linux and Android".into())
     }
+}
+
+/// [`pyrowave_decoder`] for an HDR launch: it offers PyroWave in 10 bits
+/// only. The error says what this client is missing for it; the stream can
+/// still be SDR then. `strict_gpu_only`: pictures must stay in GPU memory.
+#[cfg(target_os = "linux")]
+pub fn pyrowave_ten_bit_decoder(
+    width: u32,
+    height: u32,
+    hardware: bool,
+    gpu: Option<Arc<GpuOutput>>,
+    strict_gpu_only: bool,
+) -> Result<DecoderChoice, String> {
+    if !hardware {
+        return Err("Enable hardware decoding to use PyroWave".into());
+    }
+    crate::pyrowave::open_ten_bit(width, height, gpu, strict_gpu_only)
+}
+
+/// The last HDR launch's answer from [`pyrowave_ten_bit_decoder`], for the
+/// stream report.
+#[cfg(target_os = "linux")]
+pub fn pyrowave_ten_bit_offer() -> Option<String> {
+    crate::pyrowave::ten_bit_offer()
 }
 
 /// Select hardware for this session when requested. The platform supplies its
@@ -153,7 +208,7 @@ pub fn probe_linux_decoders(
     if let Some(choice) = crate::vaapi::probe(colorimetry, output.clone()) {
         return Some(choice);
     }
-    if cfg!(any(target_arch = "aarch64", target_arch = "arm")) {
+    if USES_GSTREAMER {
         return crate::gst_decoder::probe(colorimetry, output);
     }
     let _ = (hdr, strict_gpu_only);

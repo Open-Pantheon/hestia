@@ -22,9 +22,15 @@ mod reports;
 #[cfg(target_os = "linux")]
 pub use crate::desktop_pads::tester::{controller_tester_active, controller_tester_preview, controller_tester_report};
 #[cfg(target_os = "android")]
+pub(crate) use android::set_pointer_hidden;
+#[cfg(target_os = "android")]
 pub(crate) use android::{compressed_audio_summary, hdr_display_luminance, stream_video_decoders};
 #[cfg(target_os = "android")]
 pub use android::{set_android_app, video_decoders};
+/// Cursor mode off other platforms: the toolkit draws its own cursor, and
+/// there is no platform pointer to hide behind the stream.
+#[cfg(not(target_os = "android"))]
+pub(crate) fn set_pointer_hidden(_hidden: bool) {}
 pub use clipboard::{clipboard_stamp, clipboard_text, set_clipboard_text};
 #[cfg(target_os = "android")]
 pub use controller_tester::{controller_tester_active, controller_tester_preview, controller_tester_report};

@@ -22,6 +22,7 @@ pub mod shortcuts;
 pub mod store;
 pub mod wol;
 
+use std::collections::HashMap;
 use std::path::PathBuf;
 use std::sync::{Arc, Mutex, mpsc};
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
@@ -34,7 +35,7 @@ use hestia_crypto::{ClientIdentity, pem};
 use hestia_discovery::{DiscoveredHost, netif};
 use hestia_nvhttp::{
     AppInfo, AudioConfig, DEFAULT_HTTP_PORT, DEFAULT_HTTPS_PORT, LaunchRequest, LaunchResponse, NvHttpClient,
-    PairingOutcome, PairingPin, ServerInfo, launch::MediaMirrorRequest,
+    PairingOutcome, PairingPin, ServerInfo, TlsSessions, launch::MediaMirrorRequest,
 };
 use log::{info, warn};
 use serde::{Deserialize, Serialize};
@@ -370,6 +371,24 @@ pub struct LaunchedSession {
     pub settings: StreamSettings,
 }
 
+/// The address a session connects to.
+fn session_ip(url: &stream::SessionUrl) -> Option<std::net::IpAddr> {
+    use std::net::ToSocketAddrs;
+    url.host.parse().ok().or_else(|| {
+        let mut addresses = (url.host.as_str(), url.port).to_socket_addrs().ok()?;
+        addresses.next().map(|a| a.ip())
+    })
+}
+
+/// Whether the host is this very computer. Its desktop would hand the input
+/// it gets back to our own window, which would send it again, without end,
+/// and it would record the sound we play. `HESTIA_SAME_PC_INPUT=1` treats it
+/// like any other host, for a session with its own desktop, input and sound.
+pub fn host_is_this_pc(url: &stream::SessionUrl) -> bool {
+    session_ip(url).is_some_and(|ip| netif::is_own(ip, &netif::local_addresses()))
+        && std::env::var_os("HESTIA_SAME_PC_INPUT").is_none_or(|v| v != "1")
+}
+
 /// Owns the host-side preparation while the data plane is being opened.
 pub struct StreamHost {
     // Keep the already paired client so cleanup needs only one API call.
@@ -384,8 +403,16 @@ impl StreamHost {
         audio: Box<dyn stream::AudioSink>,
         listener: Arc<dyn stream::SessionListener>,
     ) -> std::result::Result<ManagedStream, stream::StreamError> {
+        let view_only = host_is_this_pc(&config.session_url);
+        if view_only {
+            info!("the host is this PC: showing the picture without input or sound");
+        }
         let stream = stream::StreamSession::start(config, video, audio, listener)?;
-        Ok(ManagedStream { _host: self, stream })
+        Ok(ManagedStream {
+            _host: self,
+            stream,
+            view_only,
+        })
     }
 }
 
@@ -408,6 +435,7 @@ pub struct SessionTotals {
 pub struct ManagedStream {
     _host: StreamHost,
     stream: stream::StreamSession,
+    view_only: bool,
 }
 
 /// The agreed media formats and encryption state, independent of the handshake.
@@ -450,8 +478,16 @@ impl ManagedStream {
         add_negotiated_to_report(self.stream.negotiated(), report);
     }
 
+    /// The host is this PC, so it gets no keyboard, mouse, touch or
+    /// controller input ([`Self::send_input`] drops it).
+    pub fn view_only(&self) -> bool {
+        self.view_only
+    }
+
     pub fn send_input(&self, event: &stream::InputEvent) {
-        self.stream.send_input(event);
+        if !self.view_only {
+            self.stream.send_input(event);
+        }
     }
 
     pub fn request_keyframe(&self) {
@@ -551,16 +587,9 @@ impl LaunchedSession {
         let mut session_url = SessionUrl::parse(&self.response.session_url, &self.host.address)
             .map_err(|e| CoreError::Invalid(format!("bad session URL {:?}: {e}", self.response.session_url)))?;
         if let Some(peer) = self.response.authenticated_peer {
-            session_url.use_authenticated_peer(&self.host.address, peer);
+            session_url.use_authenticated_peer(peer);
         }
-        let remote_ip = session_url.host.parse::<std::net::IpAddr>().ok().or_else(|| {
-            use std::net::ToSocketAddrs;
-            (session_url.host.as_str(), session_url.port)
-                .to_socket_addrs()
-                .ok()?
-                .next()
-                .map(|a| a.ip())
-        });
+        let remote_ip = session_ip(&session_url);
         // On a network we're attached to (an IPv6 global address of the home
         // network included), the stream stays local.
         let streaming_remotely =
@@ -577,7 +606,12 @@ impl LaunchedSession {
             .iter()
             .copied()
             .filter(|f| (f.codec == VideoCodec::PyroWave) == (preferred == Some(VideoCodec::PyroWave)))
-            .filter(|f| self.request.hdr || !f.ten_bit)
+            .filter(|f| match f.codec {
+                // The host's display may be in HDR by now, and an 8-bit
+                // stream of that has wrong colours: 10-bit or nothing.
+                VideoCodec::PyroWave if self.request.hdr => f.ten_bit && self.server_info.pyrowave_hdr10,
+                _ => self.request.hdr || !f.ten_bit,
+            })
             .collect();
         video_formats.sort_by_key(|f| (!f.ten_bit, preferred.is_some_and(|codec| f.codec != codec)));
         if video_formats.is_empty() {
@@ -591,6 +625,7 @@ impl LaunchedSession {
             height: self.request.height,
             fps: self.request.fps,
             bitrate_kbps: self.settings.bitrate_kbps,
+            metered_cap_kbps: self.settings.metered_cap_kbps,
             packet_size: if streaming_remotely {
                 StreamConfig::WAN_PACKET_SIZE
             } else {
@@ -609,6 +644,7 @@ impl LaunchedSession {
             remote_input_key_id: self.request.remote_input_key_id,
             streaming_remotely,
             show_video_through_loss: self.settings.show_video_through_loss,
+            cursor_mode: self.settings.draw_host_cursor,
         })
     }
 }
@@ -661,6 +697,17 @@ fn check_prepare_limits(limits: &hestia_api::Limits, s: &StreamSettings) -> std:
     Ok(())
 }
 
+/// The rate a session preparation names. Hermes 0.8 refuses the zero that
+/// stands for the adaptive bitrate, and without a preparation it doesn't
+/// learn the launch mode. It doesn't use the number: the stream asks for its
+/// own rate later.
+fn prepare_bitrate_kbps(s: &StreamSettings) -> u32 {
+    match s.bitrate_kbps {
+        0 => StreamSettings::suggested_bitrate_kbps(s.width, s.height, s.fps),
+        kbps => kbps,
+    }
+}
+
 /// Facts about this device that go into Hermes' session preparation.
 #[derive(Debug, Clone)]
 pub struct DeviceInfo {
@@ -696,6 +743,10 @@ pub struct HestiaClient {
     identity: Arc<ClientIdentity>,
     hosts: Mutex<Vec<HostRecord>>,
     settings: Mutex<StreamSettings>,
+    /// TLS tickets per host, kept for the life of the pin: hosts are polled
+    /// repeatedly (serverinfo, clipboard) through fresh clients, and without a
+    /// shared cache every one of those requests runs a full mTLS handshake.
+    tls_sessions: Mutex<HashMap<String, (Vec<u8>, TlsSessions)>>,
 }
 
 fn now_secs() -> u64 {
@@ -734,6 +785,7 @@ impl HestiaClient {
             identity: Arc::new(identity),
             hosts: Mutex::new(hosts),
             settings: Mutex::new(settings),
+            tls_sessions: Mutex::new(HashMap::new()),
         })
     }
 
@@ -1126,6 +1178,24 @@ impl HestiaClient {
         NvHttpClient::new(address.address.clone(), address.http_port, self.identity.clone())
             .with_https_port(record.https_port)
             .with_server_cert(record.server_cert_der())
+            .with_session_store(self.tls_sessions(record))
+    }
+
+    /// The ticket cache for a host, valid while its pinned certificate is the
+    /// same. Re-pairing starts a new one, so an old ticket can't resume a
+    /// connection to a host that changed its certificate.
+    fn tls_sessions(&self, record: &HostRecord) -> TlsSessions {
+        let Some(cert) = record.server_cert_der() else {
+            return hestia_nvhttp::tls::session_cache();
+        };
+        let mut cache = self.tls_sessions.lock().unwrap_or_else(|e| e.into_inner());
+        let entry = cache
+            .entry(record.id.clone())
+            .or_insert_with(|| (cert.clone(), hestia_nvhttp::tls::session_cache()));
+        if entry.0 != cert {
+            *entry = (cert.clone(), hestia_nvhttp::tls::session_cache());
+        }
+        entry.1.clone()
     }
 
     /// Asks every known address of the host for `/serverinfo` at once and
@@ -1594,7 +1664,7 @@ impl HestiaClient {
 
         let (settings, video) = select(&server_info)?;
         if settings.codec == CodecPreference::PyroWave {
-            if settings.video_range.is_hdr() {
+            if settings.video_range.is_hdr() && !server_info.pyrowave_hdr10 {
                 return Err(CoreError::Invalid(
                     "PyroWave requires SDR. Turn off HDR in stream settings.".into(),
                 ));
@@ -1703,7 +1773,7 @@ impl HestiaClient {
                 requested_height: settings.height,
                 requested_fps: settings.fps,
                 codec: settings.codec.api_name().into(),
-                bitrate_kbps: settings.bitrate_kbps,
+                bitrate_kbps: prepare_bitrate_kbps(settings),
                 hdr_mode: if hdr { "hdr" } else { "sdr" }.into(),
                 scale_factor: if features.scale_factor {
                     settings.scale_factor
@@ -1796,7 +1866,19 @@ impl HestiaClient {
 
 /// Adds the stream parameters a session asked for to a report.
 pub fn add_stream_config_to_report(c: &hestia_stream::StreamConfig, decoder: &str, r: &mut report::StreamReport) {
-    r.field("Stream", "RTSP", &c.session_url.raw);
+    // The address actually dialed, then the host's URL, which can name its
+    // private address behind a port forward.
+    let url = &c.session_url;
+    let target = url.address();
+    r.field(
+        "Stream",
+        "RTSP",
+        if url.raw.is_empty() {
+            target
+        } else {
+            format!("{target} (host sent {})", url.raw)
+        },
+    );
     r.field("Stream", "decoder", decoder);
     r.field("Stream", "offered formats", format!("{:?}", c.video_formats));
     r.field("Stream", "packet size", c.packet_size);
@@ -1904,6 +1986,18 @@ mod tests {
         s.width = 8000;
         assert!(check_prepare_limits(&limits, &s).is_err());
         assert_eq!(check_prepare_limits(&hestia_api::Limits::default(), &s), Ok(()));
+    }
+
+    #[test]
+    fn hermes_prepare_never_names_a_zero_bitrate() {
+        let mut s = StreamSettings {
+            bitrate_kbps: 35_000,
+            ..Default::default()
+        };
+        assert_eq!(prepare_bitrate_kbps(&s), 35_000);
+        s.bitrate_kbps = 0; // adaptive
+        (s.width, s.height, s.fps) = (1920, 1080, 60);
+        assert_eq!(prepare_bitrate_kbps(&s), 20_000);
     }
     use hestia_stream::{StreamConfig, VideoCodec, VideoFormat};
 
@@ -2048,6 +2142,27 @@ mod tests {
     }
 
     #[test]
+    fn an_hdr_launch_offers_pyrowave_in_ten_bits_only() {
+        let pyro = VideoFormat {
+            codec: VideoCodec::PyroWave,
+            ..H264
+        };
+        let ten = VideoFormat { ten_bit: true, ..pyro };
+        let offered = |hdr, capable, formats: &[VideoFormat]| {
+            let mut launched = session("", CodecPreference::PyroWave);
+            launched.request.hdr = hdr;
+            launched.server_info.pyrowave_hdr10 = capable;
+            launched.stream_config(formats).ok().map(|c| c.video_formats)
+        };
+        assert_eq!(offered(true, true, &[pyro, ten, HEVC10]), Some(vec![ten]));
+        assert_eq!(offered(true, true, &[pyro]), None);
+        assert_eq!(offered(true, false, &[pyro, ten]), None);
+        for capable in [true, false] {
+            assert_eq!(offered(false, capable, &[pyro, ten]), Some(vec![pyro]));
+        }
+    }
+
+    #[test]
     fn host_records_saved_before_addresses_load() {
         let json = r#"{"id":"UUID","name":"cachy","address":"192.168.0.10","http_port":47989,"manual":true}"#;
         let record: HostRecord = serde_json::from_str(json).unwrap();
@@ -2071,6 +2186,29 @@ mod tests {
         );
 
         assert!(session("", CodecPreference::Auto).stream_config(&[HEVC10]).is_err());
+    }
+
+    #[test]
+    fn stream_through_a_port_forward_uses_the_address_that_answered() {
+        // Through a port forward, the host reports its private LAN address.
+        let mut s = session("rtspenc://192.168.1.20:48010", CodecPreference::Auto);
+        s.host.address = "203.0.113.9".into();
+        s.response.authenticated_peer = Some("203.0.113.9:47984".parse().unwrap());
+        let c = s.stream_config(&[H264]).unwrap();
+        assert_eq!(
+            (c.session_url.host.as_str(), c.session_url.port),
+            ("203.0.113.9", 48010)
+        );
+        assert!(c.session_url.encrypted);
+        assert!(c.streaming_remotely);
+        let mut r = report::StreamReport::new("Desktop", 0);
+        add_stream_config_to_report(&c, "test", &mut r);
+        assert!(
+            r.render()
+                .contains("203.0.113.9:48010 (host sent rtspenc://192.168.1.20:48010)"),
+            "{}",
+            r.render()
+        );
     }
 }
 

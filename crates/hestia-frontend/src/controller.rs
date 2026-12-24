@@ -133,7 +133,7 @@ fn spawn(name: &str, f: impl FnOnce() + Send + 'static) {
 }
 
 /// The shortcut editor's labels, in [`ShortcutAction::ALL`] order.
-fn shortcut_labels(shortcuts: Shortcuts) -> [String; 3] {
+fn shortcut_labels(shortcuts: Shortcuts) -> [String; 4] {
     ShortcutAction::ALL.map(|action| shortcuts.get(action).label())
 }
 
@@ -331,6 +331,10 @@ impl Controller {
                     return;
                 }
             };
+            // The screens use this on the UI thread. Look it up here first:
+            // the compositor may take its time to answer.
+            #[cfg(target_os = "linux")]
+            platform::native_display();
             let _ = c.core.set(core.clone());
             // Keep the log on disk too, so a killed app leaves it behind.
             if let Err(e) = hestia_core::logcapture::persist(&platform::reports_dir(core.data_dir())) {
@@ -1065,6 +1069,15 @@ impl Controller {
                         platform::route_for(&std::net::SocketAddr::new(ip, host.http_port));
                     }
                     let metered = platform::stream_network_metered();
+                    // Resolve this launch's cap once. Fixed mode bakes it into
+                    // bitrate_kbps below; the adaptive controller clamps its
+                    // start and ceiling to metered_cap_kbps via the stream
+                    // config (zero = the network is not metered, or no cap set).
+                    settings.metered_cap_kbps = if metered == Some(true) {
+                        settings.metered_bitrate_kbps
+                    } else {
+                        0
+                    };
                     let mut report = report::lock(&session_report);
                     report.field("Settings", "normal bitrate", format!("{} kbps", settings.bitrate_kbps));
                     report.field(
@@ -1077,8 +1090,31 @@ impl Controller {
                         "metered network",
                         metered.map_or("unknown", |v| if v { "yes" } else { "no" }),
                     );
+                    if settings.bitrate_kbps == 0 {
+                        report.field(
+                            "Settings",
+                            "auto bitrate cap",
+                            if settings.metered_cap_kbps > 0 {
+                                format!("{} kbps", settings.metered_cap_kbps)
+                            } else {
+                                "none (not metered)".to_string()
+                            },
+                        );
+                    }
                     settings.bitrate_kbps = settings.bitrate_for_network(metered == Some(true));
                 }
+                // The rate request the session launches with: a fixed number,
+                // or adaptive — the controller then starts from the negotiated
+                // format's band and steers it (see hestia-stream::bitrate).
+                report::lock(&session_report).field(
+                    "Settings",
+                    "video bitrate request",
+                    if settings.bitrate_kbps == 0 {
+                        "adaptive (auto)".to_string()
+                    } else {
+                        format!("{} kbps", settings.bitrate_kbps)
+                    },
+                );
                 if let Some(name) = profile {
                     info!("launching with stream profile “{name}”");
                     report::lock(&session_report).field("Settings", "profile", name);
@@ -1098,9 +1134,9 @@ impl Controller {
                         use hestia_core::CoreError;
 
                         let mut effective = settings.clone();
-                        let decoder = StreamVideo::for_launch(&mut effective, &c.gpu_window, info.codec_mode_support)
-                            .map_err(CoreError::Invalid)?;
-                        launch.apply_hdr_limit(&mut effective, &decoder.decoder.1, info.codec_mode_support);
+                        let decoder =
+                            StreamVideo::for_launch(&mut effective, &c.gpu_window, info).map_err(CoreError::Invalid)?;
+                        launch.apply_hdr_limit(&mut effective, &decoder.decoder.1, info);
                         if launch.hdr_fallback {
                             report::lock(&session_report).field("Launch", "HDR fallback", launch::HDR_FALLBACK_NOTICE);
                         }

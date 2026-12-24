@@ -115,3 +115,32 @@ fn stream_keys_are_silent_until_the_local_menu_opens() {
     assert_eq!(sounds.take(), [MenuSound::Navigate, MenuSound::Back]);
     assert!(!ui.get_stream_menu_open());
 }
+
+#[test]
+fn escape_closes_a_stream_menu_nothing_was_picked_in() {
+    use std::{cell::Cell, rc::Rc};
+    let (ui, sounds) = window(4);
+    let disconnected = Rc::new(Cell::new(0));
+    let count = disconnected.clone();
+    ui.on_stream_disconnect(move || count.set(count.get() + 1));
+    let keys = Rc::new(Cell::new(0));
+    let count = keys.clone();
+    ui.on_stream_key(move |_, pressed, _, _, _, _, _| count.set(count.get() + i32::from(pressed)));
+
+    ui.set_stream_menu_open(true);
+    settle();
+    press(&ui, Key::Escape);
+    settle();
+    assert!(!ui.get_stream_menu_open());
+    assert_eq!(sounds.take(), [MenuSound::Back]);
+
+    // Return has nothing to press yet: it shows where the focus is.
+    ui.set_stream_menu_open(true);
+    settle();
+    press(&ui, Key::Return);
+    assert!(ui.get_stream_menu_open());
+    assert_eq!((disconnected.get(), keys.get()), (0, 0));
+    press(&ui, Key::Return);
+    assert_eq!(disconnected.get(), 1);
+    assert!(!ui.get_stream_menu_open());
+}

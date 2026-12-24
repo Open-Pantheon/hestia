@@ -86,7 +86,12 @@ opus = "0.3"
 cpal = "0.15"
 
 [profile.release]
-lto = "thin"
+# Whole-program optimisation: the frame path crosses crate boundaries
+# (receive -> assemble -> decode -> present) that thin LTO will not inline
+# across, and the shipped binary is what matters here rather than the build
+# box. This costs a slower rebuild.
+lto = "fat"
+codegen-units = 1
 
 # RSA key generation is painfully slow without optimizations; keep the crypto
 # crates optimized even in debug builds so first launch doesn't stall.

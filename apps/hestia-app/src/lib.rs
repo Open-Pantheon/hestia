@@ -22,6 +22,8 @@ mod menu_sounds;
 mod slint_ui;
 mod theme_file;
 #[cfg(target_os = "linux")]
+mod wl_inhibit;
+#[cfg(target_os = "linux")]
 mod wl_surface;
 
 use std::path::PathBuf;
@@ -95,6 +97,8 @@ fn run_window(
     desktop_input::connect(&controller);
     controller.start(data_dir);
     let result = ui.run();
+    #[cfg(target_os = "linux")]
+    wl_inhibit::release();
     #[cfg(target_os = "linux")]
     hestia_frontend::desktop_pads::set_window_focused(false);
     #[cfg(any(target_os = "android", target_os = "linux"))]

@@ -13,11 +13,13 @@ pub enum ShortcutAction {
     Disconnect,
     Stats,
     MouseCapture,
+    /// Opens the stream menu, which has the keyboard and mouse while open.
+    Menu,
 }
 
 impl ShortcutAction {
     /// Every action, in the order the settings page lists them.
-    pub const ALL: [Self; 3] = [Self::Disconnect, Self::Stats, Self::MouseCapture];
+    pub const ALL: [Self; 4] = [Self::Disconnect, Self::Stats, Self::MouseCapture, Self::Menu];
 
     /// By its place in [`ShortcutAction::ALL`].
     pub fn from_index(index: i32) -> Option<Self> {
@@ -136,10 +138,11 @@ pub enum GamepadAction {
 }
 
 impl GamepadAction {
-    pub const ALL: [Self; 4] = [
+    pub const ALL: [Self; 5] = [
         Self::Shortcut(ShortcutAction::Disconnect),
         Self::Shortcut(ShortcutAction::Stats),
         Self::ControllerMouse,
+        Self::Shortcut(ShortcutAction::Menu),
         Self::Shortcut(ShortcutAction::MouseCapture),
     ];
 
@@ -157,6 +160,7 @@ pub struct GamepadShortcuts {
     stats: u32,
     mouse_capture: u32,
     controller_mouse: u32,
+    menu: u32,
 }
 
 impl GamepadShortcuts {
@@ -168,6 +172,7 @@ impl GamepadShortcuts {
             GamepadAction::Shortcut(ShortcutAction::Disconnect) => self.disconnect,
             GamepadAction::Shortcut(ShortcutAction::Stats) => self.stats,
             GamepadAction::Shortcut(ShortcutAction::MouseCapture) => self.mouse_capture,
+            GamepadAction::Shortcut(ShortcutAction::Menu) => self.menu,
             GamepadAction::ControllerMouse => self.controller_mouse,
         }
     }
@@ -224,6 +229,7 @@ impl GamepadShortcuts {
             GamepadAction::Shortcut(ShortcutAction::Disconnect) => self.disconnect = mask,
             GamepadAction::Shortcut(ShortcutAction::Stats) => self.stats = mask,
             GamepadAction::Shortcut(ShortcutAction::MouseCapture) => self.mouse_capture = mask,
+            GamepadAction::Shortcut(ShortcutAction::Menu) => self.menu = mask,
             GamepadAction::ControllerMouse => self.controller_mouse = mask,
         }
         Ok(())
@@ -236,6 +242,7 @@ pub struct Shortcuts {
     pub disconnect: ShortcutBinding,
     pub stats: ShortcutBinding,
     pub mouse_capture: ShortcutBinding,
+    pub menu: ShortcutBinding,
     pub gamepad: GamepadShortcuts,
 }
 
@@ -245,6 +252,7 @@ impl Default for Shortcuts {
             disconnect: ShortcutBinding::default_for(u16::from(b'Q')),
             stats: ShortcutBinding::default_for(u16::from(b'S')),
             mouse_capture: ShortcutBinding::default_for(u16::from(b'Z')),
+            menu: ShortcutBinding::default_for(u16::from(b'M')),
             gamepad: GamepadShortcuts::default(),
         }
     }
@@ -257,6 +265,7 @@ impl Shortcuts {
             ShortcutAction::Disconnect => self.disconnect,
             ShortcutAction::Stats => self.stats,
             ShortcutAction::MouseCapture => self.mouse_capture,
+            ShortcutAction::Menu => self.menu,
         }
     }
 
@@ -265,6 +274,7 @@ impl Shortcuts {
             ShortcutAction::Disconnect => &mut self.disconnect,
             ShortcutAction::Stats => &mut self.stats,
             ShortcutAction::MouseCapture => &mut self.mouse_capture,
+            ShortcutAction::Menu => &mut self.menu,
         }
     }
 
@@ -321,6 +331,10 @@ mod tests {
             .assign(ControllerMouse, buttons::BACK | buttons::RS_CLICK)
             .unwrap();
         assert_eq!(keys.gamepad.label(ControllerMouse), "Back+R3");
+        keys.gamepad
+            .assign(Shortcut(Menu), buttons::BACK | buttons::PLAY)
+            .unwrap();
+        assert_eq!(keys.gamepad.action(buttons::BACK | buttons::PLAY), Some(Shortcut(Menu)));
         assert_eq!(keys.stats.label(), "F9");
         assert_eq!(
             serde_json::from_str::<Shortcuts>(&serde_json::to_string(&keys).unwrap()).unwrap(),
@@ -362,7 +376,8 @@ mod tests {
     fn actions_by_index() {
         assert_eq!(ShortcutAction::from_index(0), Some(ShortcutAction::Disconnect));
         assert_eq!(ShortcutAction::from_index(2), Some(ShortcutAction::MouseCapture));
-        assert_eq!(ShortcutAction::from_index(3), None);
+        assert_eq!(ShortcutAction::from_index(3), Some(ShortcutAction::Menu));
+        assert_eq!(ShortcutAction::from_index(4), None);
         assert_eq!(ShortcutAction::from_index(-1), None);
     }
 

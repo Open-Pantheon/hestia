@@ -82,8 +82,6 @@ pub(crate) fn start_gamepads(ui: &crate::AppWindow) {
 fn navigate(ui: &crate::AppWindow, focused: bool, pressed: u32, repeat: bool) {
     use hestia_core::stream::input::buttons;
     use hestia_frontend::ui::Screen;
-    use slint::ComponentHandle;
-    use slint::platform::{Key, WindowEvent};
 
     if !focused
         || ui.get_starting()
@@ -93,25 +91,22 @@ fn navigate(ui: &crate::AppWindow, focused: bool, pressed: u32, repeat: bool) {
     {
         return;
     }
-    // Use the same focus traversal and activation as a keyboard or TV remote.
-    let key = match pressed {
-        buttons::UP => Key::UpArrow,
-        buttons::DOWN => Key::DownArrow,
-        buttons::LEFT => Key::LeftArrow,
-        buttons::RIGHT => Key::RightArrow,
-        buttons::A => Key::Return,
-        buttons::B => Key::Escape,
-        buttons::X => Key::Menu,
-        buttons::LB => Key::PageUp,
-        buttons::RB => Key::PageDown,
-        _ => return,
+    let Some(key) = crate::slint_ui::menu_key(pressed) else {
+        return;
     };
     if !repeat && menu_keys::duplicate_pad(pressed) {
         return;
     }
-    ui.window().dispatch_event(WindowEvent::KeyPressed { text: key.into() });
-    ui.window()
-        .dispatch_event(WindowEvent::KeyReleased { text: key.into() });
+    crate::slint_ui::tap_key(ui, key);
+}
+
+/// Whether the stream's menu takes this press: its window is in front, and a
+/// desktop layout didn't already type the same thing.
+#[cfg(target_os = "linux")]
+pub(crate) fn menu_hears_pad(ui: &crate::AppWindow, button: u32, repeat: bool) -> bool {
+    use slint::ComponentHandle;
+
+    ui.window().with_winit_window(Window::has_focus).unwrap_or(false) && (repeat || !menu_keys::duplicate_pad(button))
 }
 
 /// Locks the pointer where it is (Wayland pointer constraints; confines it
@@ -245,6 +240,10 @@ impl CustomApplicationHandler for Handler {
                 _ => {}
             }
         }
+        #[cfg(target_os = "linux")]
+        if let (WindowEvent::Resized(_), Some(window)) = (event, _winit_window) {
+            crate::wl_inhibit::set_fullscreen(window.fullscreen().is_some());
+        }
         let Some(controller) = CONTROLLER.get() else {
             return EventResult::Propagate;
         };
@@ -252,6 +251,8 @@ impl CustomApplicationHandler for Handler {
             WindowEvent::KeyboardInput {
                 event, is_synthetic, ..
             } => {
+                #[cfg(target_os = "linux")]
+                crate::wl_inhibit::log_answers();
                 if *is_synthetic {
                     // Keys already held when the window gets the focus back
                     // (the Alt of an Alt+Tab): not pressed in the stream.
@@ -262,7 +263,7 @@ impl CustomApplicationHandler for Handler {
                     };
                 }
                 #[cfg(target_os = "linux")]
-                if !controller.stream_active()
+                if !controller.stream_has_keyboard()
                     && menu_keys::duplicate_key(&event.logical_key, event.state == ElementState::Pressed, event.repeat)
                 {
                     return EventResult::PreventDefault;
@@ -516,6 +517,66 @@ mod tests {
                 MenuSound::Back
             ]
         );
+    }
+
+    #[cfg(all(target_os = "linux", debug_assertions))]
+    #[test]
+    fn gamepad_walks_the_stream_menu_and_leaves_it() {
+        use crate::AppWindow;
+        use crate::slint_ui::press_stream_menu;
+        use hestia_core::stream::input::buttons;
+        use hestia_frontend::ui::Screen;
+        use slint::platform::WindowEvent;
+        use slint::{ComponentHandle, LogicalSize};
+        use std::cell::RefCell;
+        use std::rc::Rc;
+
+        i_slint_backend_testing::init_no_event_loop();
+        let ui = AppWindow::new().unwrap();
+        ui.set_starting(false);
+        ui.window().set_size(LogicalSize::new(1280.0, 720.0));
+        ui.set_screen(Screen::Stream.index());
+        ui.show().unwrap();
+        ui.window().dispatch_event(WindowEvent::WindowActiveChanged(true));
+        let calls = Rc::new(RefCell::new(Vec::new()));
+        let log = calls.clone();
+        ui.on_stream_input_focus(move |on| log.borrow_mut().push(("focus", on)));
+        let log = calls.clone();
+        ui.on_stream_menu_changed(move |open| log.borrow_mut().push(("menu", open)));
+        let log = calls.clone();
+        ui.on_stream_key(move |_, pressed, _, _, _, _, _| log.borrow_mut().push(("key", pressed)));
+        let log = calls.clone();
+        ui.on_stream_disconnect(move || log.borrow_mut().push(("disconnect", true)));
+        let press = |button| {
+            press_stream_menu(&ui, button);
+            i_slint_backend_testing::mock_elapsed_time(std::time::Duration::from_millis(400));
+            slint::platform::update_timers_and_animations();
+        };
+        let open = || {
+            ui.set_stream_menu_open(true);
+            press(0);
+        };
+        press(0);
+        calls.take();
+
+        // Closed, the stream has the controller.
+        press(buttons::A);
+        super::navigate(&ui, true, buttons::A, false);
+        assert_eq!(calls.take(), []);
+
+        open();
+        assert_eq!(calls.take(), [("focus", false), ("menu", true)]);
+        press(buttons::B);
+        assert!(!ui.get_stream_menu_open());
+        // The stream has its input back before the controllers return to it.
+        assert_eq!(calls.take(), [("focus", true), ("menu", false), ("key", false)]);
+
+        open();
+        calls.take();
+        press(buttons::DOWN);
+        press(buttons::A);
+        assert!(!ui.get_stream_menu_open());
+        assert!(calls.take().contains(&("disconnect", true)));
     }
 
     #[cfg(all(target_os = "linux", debug_assertions))]

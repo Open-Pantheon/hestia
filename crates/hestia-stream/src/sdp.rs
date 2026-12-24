@@ -87,6 +87,12 @@ impl HostSdp {
             .any(|line| line.trim_end() == "a=x-hermes-video[0].gameHdrMapping:1")
     }
 
+    fn supports_ten_bit_pyrowave(&self) -> bool {
+        self.raw
+            .lines()
+            .any(|line| line.trim_end() == TEN_BIT_PYROWAVE_ATTRIBUTE)
+    }
+
     pub fn supports_av1(&self) -> bool {
         self.raw.contains("AV1/90000")
     }
@@ -223,11 +229,13 @@ impl HostSdp {
                 VideoCodec::H264 => true, // Legacy GameStream hosts always support baseline H.264.
                 VideoCodec::Hevc => self.supports_hevc(),
                 VideoCodec::Av1 => self.supports_av1(),
-                VideoCodec::PyroWave => self
-                    .raw
-                    .lines()
-                    .filter_map(|line| line.trim().strip_prefix("a=rtpmap:"))
-                    .any(|mapping| mapping.split_whitespace().nth(1) == Some("PYROWAVE/90000")),
+                VideoCodec::PyroWave => {
+                    self.raw
+                        .lines()
+                        .filter_map(|line| line.trim().strip_prefix("a=rtpmap:"))
+                        .any(|mapping| mapping.split_whitespace().nth(1) == Some("PYROWAVE/90000"))
+                        && (!format.ten_bit || self.supports_ten_bit_pyrowave())
+                }
             };
             advertised && server_codec_mode_supports(*format, server_codec_modes)
         })
@@ -239,10 +247,11 @@ fn server_codec_mode_supports(format: VideoFormat, server_codec_modes: u32) -> b
     use hestia_codec_flags::*;
 
     let required_flag = match (format.codec, format.ten_bit, format.yuv444) {
-        (VideoCodec::PyroWave, false, false) => SCM_PYROWAVE,
+        // No flag for 10 bits: that takes the host's `HermesPyroWaveHdr10`.
+        (VideoCodec::PyroWave, _, false) => SCM_PYROWAVE,
         (_, false, false) => return true,
         (VideoCodec::H264, false, true) => SCM_H264_HIGH8_444,
-        (VideoCodec::H264, true, _) | (VideoCodec::PyroWave, _, _) => return false,
+        (VideoCodec::H264, true, _) | (VideoCodec::PyroWave, _, true) => return false,
         (VideoCodec::Hevc, true, true) => SCM_HEVC_REXT10_444,
         (VideoCodec::Hevc, true, false) => SCM_HEVC_MAIN10,
         (VideoCodec::Hevc, false, true) => SCM_HEVC_REXT8_444,
@@ -254,10 +263,13 @@ fn server_codec_mode_supports(format: VideoFormat, server_codec_modes: u32) -> b
 }
 
 /// Whether the client and host advertise a common 10-bit video mode.
-pub fn can_negotiate_hdr(formats: &[VideoFormat], server_codec_modes: u32) -> bool {
-    formats
-        .iter()
-        .any(|format| format.ten_bit && server_codec_mode_supports(*format, server_codec_modes))
+/// `pyrowave_hdr10`: the host's server info offers PyroWave in 10 bits.
+pub fn can_negotiate_hdr(formats: &[VideoFormat], server_codec_modes: u32, pyrowave_hdr10: bool) -> bool {
+    formats.iter().any(|format| {
+        format.ten_bit
+            && (pyrowave_hdr10 || format.codec != VideoCodec::PyroWave)
+            && server_codec_mode_supports(*format, server_codec_modes)
+    })
 }
 
 /// Server codec mode flags, duplicated here to keep this crate standalone.
@@ -299,11 +311,14 @@ pub struct AnnounceParams {
     pub refresh_rate_x100: u32,
     /// `(colorSpace << 1) | colorRange`; 0 = Rec. 601 limited range.
     pub encoder_csc_mode: u32,
+    /// Ask the host to publish cursor state (cursor mode).
+    pub cursor_mode: bool,
 }
 
 const HEVC_DOLBY_VISION_ATTRIBUTE: &str = "a=x-hermes-video[0].dolbyVision81:1";
 const HEVC_HDR10PLUS_ATTRIBUTE: &str = "a=x-hermes-video[0].hdr10plus:1";
 const AV1_HDR10PLUS_ATTRIBUTE: &str = "a=x-hermes-video[0].av1Hdr10Plus:1";
+const TEN_BIT_PYROWAVE_ATTRIBUTE: &str = "a=x-hermes-video[0].pyrowave10:1";
 
 /// Builds the ANNOUNCE body. Attribute names and order follow common-c.
 pub fn build_announce(p: &AnnounceParams) -> String {
@@ -396,6 +411,15 @@ pub fn build_announce(p: &AnnounceParams) -> String {
         }
     }
     a("x-nv-video[0].dynamicRangeMode", u8::from(p.format.ten_bit).to_string());
+    // Always state the cursor preference: "1" = the client draws the host
+    // cursor from cursor-state messages, "0" = the host burns it into video.
+    // Sending it explicitly makes this session authoritative, so the host's
+    // global default (for clients that express no preference, e.g. Moonlight)
+    // can never override the user's choice here.
+    a(
+        "x-hermes-video[0].cursorMode",
+        if p.cursor_mode { "1" } else { "0" }.into(),
+    );
     if p.format.ten_bit && !p.format.yuv444 {
         match p.format.codec {
             VideoCodec::Hevc if p.hevc_dolby_vision => a("x-hermes-video[0].dolbyVision81", "1".into()),
@@ -408,6 +432,7 @@ pub fn build_announce(p: &AnnounceParams) -> String {
             VideoCodec::Av1 if p.hdr10plus && p.encoder_csc_mode & 1 == 0 => {
                 a("x-hermes-video[0].av1Hdr10Plus", "1".into());
             }
+            VideoCodec::PyroWave => a("x-hermes-video[0].pyrowave10", "1".into()),
             _ => {}
         }
     }
@@ -578,7 +603,7 @@ a=fmtp:97 surround-params=88001234567\n";
     }
 
     #[test]
-    fn pyrowave_requires_both_host_advertisements_and_sdr_420() {
+    fn pyrowave_requires_both_host_advertisements_and_420() {
         let pyro = VideoFormat {
             codec: VideoCodec::PyroWave,
             ten_bit: false,
@@ -599,6 +624,32 @@ a=fmtp:97 surround-params=88001234567\n";
             ),
             None
         );
+    }
+
+    #[test]
+    fn ten_bit_pyrowave_requires_the_hermes_token_and_capability() {
+        let pyro = VideoFormat {
+            codec: VideoCodec::PyroWave,
+            ten_bit: false,
+            yuv444: false,
+        };
+        let ten = VideoFormat { ten_bit: true, ..pyro };
+        let mask = hestia_codec_flags::SCM_PYROWAVE;
+        let host = HostSdp::new(format!(
+            "a=rtpmap:98 PYROWAVE/90000\r\n{TEN_BIT_PYROWAVE_ATTRIBUTE}\r\n"
+        ));
+        assert_eq!(host.negotiate_video(&[ten], mask), Some(ten));
+        assert_eq!(host.negotiate_video(&[pyro], mask), Some(pyro));
+        assert_eq!(host.negotiate_video(&[ten], 0), None);
+        assert_eq!(host.negotiate_video(&[VideoFormat { yuv444: true, ..ten }], mask), None);
+        let token_only = HostSdp::new(TEN_BIT_PYROWAVE_ATTRIBUTE);
+        assert_eq!(token_only.negotiate_video(&[ten], mask), None);
+
+        // Before launch: never from codec bits alone, whichever are set.
+        assert!(can_negotiate_hdr(&[pyro, ten], mask, true));
+        assert!(!can_negotiate_hdr(&[pyro, ten], u32::MAX, false));
+        assert!(!can_negotiate_hdr(&[pyro], u32::MAX, true));
+        assert!(!can_negotiate_hdr(&[ten], 0, true));
     }
 
     #[test]
@@ -629,9 +680,17 @@ a=fmtp:97 surround-params=88001234567\n";
             video_port: 47998,
             refresh_rate_x100: 6000,
             encoder_csc_mode: 0,
+            cursor_mode: false,
         };
         let sdp = build_announce(&p);
         assert!(!sdp.contains(HEVC_HDR10PLUS_ATTRIBUTE));
+        // The preference is always stated: off is an explicit "host burns it",
+        // not an absence that would let the host default take over.
+        assert!(sdp.contains("a=x-hermes-video[0].cursorMode:0"));
+        let mut cursor = p.clone();
+        cursor.cursor_mode = true;
+        assert!(build_announce(&cursor).contains("a=x-hermes-video[0].cursorMode:1"));
+        assert!(!sdp.contains("a=x-hermes-video[0].cursorMode:1"));
         let mut hdr10plus = p.clone();
         hdr10plus.hdr10plus = true;
         assert!(!build_announce(&hdr10plus).contains(HEVC_HDR10PLUS_ATTRIBUTE));
@@ -672,6 +731,12 @@ a=fmtp:97 surround-params=88001234567\n";
         let ffmpeg = build_announce(&high_bitrate);
         assert!(ffmpeg.contains("a=x-ml-video.configuredBitrateKbps:2147483 \r\n"));
         high_bitrate.format.codec = VideoCodec::PyroWave;
+        assert!(!build_announce(&high_bitrate).contains(TEN_BIT_PYROWAVE_ATTRIBUTE));
+        let mut ten_bit = high_bitrate.clone();
+        ten_bit.format.ten_bit = true;
+        let ten_bit = build_announce(&ten_bit);
+        assert!(HostSdp::new(ten_bit.as_str()).supports_ten_bit_pyrowave());
+        assert!(ten_bit.contains("a=x-nv-video[0].dynamicRangeMode:1 "));
         let pyro = build_announce(&high_bitrate);
         assert!(pyro.contains("a=x-ml-video.configuredBitrateKbps:3000000 \r\n"));
         assert!(

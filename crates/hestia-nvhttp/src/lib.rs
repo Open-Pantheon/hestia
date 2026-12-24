@@ -23,6 +23,7 @@ pub use client::{DEFAULT_HTTP_PORT, DEFAULT_HTTPS_PORT, NvHttpClient};
 pub use launch::{AudioConfig, LaunchRequest, LaunchResponse};
 pub use pairing::{PairingOutcome, PairingPin};
 pub use serverinfo::{DisplayMode, ServerInfo};
+pub use tls::TlsSessions;
 
 use std::io;
 

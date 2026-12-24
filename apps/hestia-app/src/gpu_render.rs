@@ -2,12 +2,15 @@
 //! texture the stream view shows.
 //!
 //! MediaCodec renders into `AHardwareBuffer`s (see `hestia_media::gpu_video`).
-//! Inside Slint's rendering notifier, with its GL context current, each new
-//! picture becomes an `EGLImage` bound to an external (`samplerExternalOES`)
-//! texture; one shader pass draws it into an RGBA texture, the GPU sampler
-//! doing the YUV to RGB conversion in the colour space the decoder tagged.
-//! Slint shows that texture as the stream picture. Every bit of GL state the
-//! pass touches is put back, since Skia caches it.
+//! Inside Slint's rendering notifier, with its GL context current, the
+//! picture's buffer becomes an `EGLImage` bound to an external
+//! (`samplerExternalOES`) texture; one shader pass draws it into an RGBA
+//! texture, the GPU sampler doing the YUV to RGB conversion in the colour
+//! space the decoder tagged. Slint shows that texture as the stream picture.
+//! The image is imported once per buffer and kept, because an `ImageReader`
+//! hands back the same handful of buffers and an import costs a driver round
+//! trip. Every bit of GL state the pass touches is put back, since Skia
+//! caches it.
 //!
 //! Anything failing here (missing extensions, a GL error) marks the GPU path
 //! failed: decoders switch back to CPU output and the stream goes on.
@@ -22,7 +25,7 @@ use std::time::Instant;
 use hestia_frontend::gl_yuv::YuvPass;
 use hestia_frontend::presentation::GpuWindow;
 use hestia_media::FrameBuffer;
-use hestia_media::gpu_video::GpuPicture;
+use hestia_media::gpu_video::{GpuPicture, ReaderPicture};
 use hestia_media::native_picture::NativePicture;
 use log::{info, warn};
 use slint::{ComponentHandle, GraphicsAPI, RenderingState};
@@ -220,7 +223,10 @@ void main() {
     gl_FragColor = texture2D(u_tex, v_uv);
 }";
 
-/// Extension entry points, looked up once per GL context.
+/// Extension entry points, looked up once per GL context. They import the
+/// decoder's own hardware buffer; a driver without them still draws the
+/// planes a decoder reads back.
+#[derive(Clone, Copy)]
 struct Extensions {
     get_native_client_buffer: GetNativeClientBuffer,
     create_image: CreateImage,
@@ -246,9 +252,27 @@ struct Objects {
     size: (u32, u32),
 }
 
+/// One buffer's `EGLImage`, kept between frames.
+struct CachedImage {
+    /// The reader the buffer came from (`GpuPicture::reader_id`).
+    reader: usize,
+    buffer: usize,
+    /// The display the image was created on, which is what it is destroyed
+    /// on; the context current at teardown need not be the one that imported
+    /// it.
+    display: *mut c_void,
+    image: *mut c_void,
+}
+
+/// An `ImageReader` holds four buffers, so this leaves room for a stream
+/// change and for a codec that wants one more. Least recently used first.
+const MAX_CACHED_IMAGES: usize = 8;
+
 struct Gl {
-    ext: Extensions,
+    /// The buffer-import entry points, when this driver has them.
+    ext: Option<Extensions>,
     objects: Option<Objects>,
+    images: Vec<CachedImage>,
 }
 
 fn gl_string(name: GLenum) -> String {
@@ -270,7 +294,9 @@ fn proc_address<T: Copy>(name: &CStr) -> Option<T> {
 }
 
 impl Gl {
-    /// Checks the current context can draw hardware buffers.
+    /// Checks the current context can draw video. Importing the decoder's own
+    /// buffer is optional: a driver without those EGL entry points still draws
+    /// the planes a decoder reads back into memory.
     fn new() -> Result<Self, String> {
         let version = gl_string(GL_VERSION);
         // GLES 3 for vertex array objects and sampler bindings.
@@ -282,9 +308,6 @@ impl Gl {
             return Err(format!("needs OpenGL ES 3, the context is {version:?}"));
         }
         let gl_ext = gl_string(GL_EXTENSIONS);
-        if !gl_ext.split_whitespace().any(|e| e == "GL_OES_EGL_image_external") {
-            return Err("GL_OES_EGL_image_external is missing".into());
-        }
         // SAFETY: plain EGL queries on the current display.
         let display = unsafe { eglGetCurrentDisplay() };
         let egl_ext = unsafe { eglQueryString(display, EGL_EXTENSIONS) };
@@ -293,6 +316,26 @@ impl Gl {
         } else {
             unsafe { CStr::from_ptr(egl_ext) }.to_string_lossy().into_owned()
         };
+        let ext = Self::import_entries(&gl_ext, &egl_ext).map(Some).unwrap_or_else(|why| {
+            warn!("the decoder's own buffers cannot be drawn ({why}); its pictures are copied to the GPU instead");
+            None
+        });
+        info!("zero-copy video ready ({version})");
+        Ok(Self {
+            ext,
+            objects: None,
+            images: Vec::new(),
+        })
+    }
+
+    /// The entry points that turn a decoder's hardware buffer into a texture,
+    /// or why this driver does not have them.
+    fn import_entries(gl_ext: &str, egl_ext: &str) -> Result<Extensions, String> {
+        if !gl_ext.split_whitespace().any(|e| e == "GL_OES_EGL_image_external") {
+            return Err("GL_OES_EGL_image_external is missing".into());
+        }
+        // The fence is what lets the decoder reuse its buffer once the
+        // renderer is done with it, so it is part of this route.
         for needed in [
             "EGL_KHR_image_base",
             "EGL_ANDROID_image_native_buffer",
@@ -305,7 +348,7 @@ impl Gl {
             }
         }
         let missing = |name: &str| format!("{name} is unavailable");
-        let ext = Extensions {
+        Ok(Extensions {
             get_native_client_buffer: proc_address(c"eglGetNativeClientBufferANDROID")
                 .ok_or_else(|| missing("eglGetNativeClientBufferANDROID"))?,
             create_image: proc_address(c"eglCreateImageKHR").ok_or_else(|| missing("eglCreateImageKHR"))?,
@@ -316,36 +359,17 @@ impl Gl {
             destroy_sync: proc_address(c"eglDestroySyncKHR").ok_or_else(|| missing("eglDestroySyncKHR"))?,
             dup_native_fence_fd: proc_address(c"eglDupNativeFenceFDANDROID")
                 .ok_or_else(|| missing("eglDupNativeFenceFDANDROID"))?,
-        };
-        info!("zero-copy video ready ({version})");
-        Ok(Self { ext, objects: None })
+        })
     }
 
     /// Draws `picture` into the target texture. Returns the texture and
     /// whether it was (re)allocated (the stream view needs a new image).
     fn draw(&mut self, picture: &GpuPicture) -> Result<(GLuint, bool), String> {
-        let buffer = picture.hardware_buffer();
-        if buffer.is_null() {
-            return Err("the picture has no hardware buffer".into());
-        }
-        // SAFETY: the buffer lives as long as `picture`; the context is current.
+        // SAFETY: the rendering notifier holds a GL context current, and the
+        // buffer behind the image belongs to `picture`, which outlives the
+        // draw.
         unsafe {
-            let client = (self.ext.get_native_client_buffer)(buffer);
-            if client.is_null() {
-                return Err("eglGetNativeClientBufferANDROID failed".into());
-            }
-            let display = eglGetCurrentDisplay();
-            let attribs = [EGL_IMAGE_PRESERVED_KHR, EGL_TRUE, EGL_NONE];
-            let image = (self.ext.create_image)(
-                display,
-                ptr::null_mut(),
-                EGL_NATIVE_BUFFER_ANDROID,
-                client,
-                attribs.as_ptr(),
-            );
-            if image.is_null() {
-                return Err("eglCreateImageKHR failed for the decoder's buffer".into());
-            }
+            let image = self.image_for(picture)?;
             // Earlier errors are Skia's business, not this pass's.
             for _ in 0..16 {
                 if glGetError() == GL_NO_ERROR {
@@ -355,25 +379,121 @@ impl Gl {
             let saved = SavedState::save();
             let result = self.draw_image(image, picture);
             saved.restore();
-            // The texture keeps the buffer referenced for the draw.
-            (self.ext.destroy_image)(display, image);
+            if result.is_err() {
+                // A kept image is only trusted while it draws: start over with
+                // fresh imports rather than replaying what the driver refused.
+                self.forget_images();
+            }
             result
+        }
+    }
+
+    /// The picture's buffer as an `EGLImage`, importing it the first time and
+    /// keeping it after. The buffer cannot be freed while the picture lives,
+    /// and a bound texture holds its own reference during the draw, so the
+    /// kept image is no less valid than a fresh one; it saves the import and
+    /// the destroy, two EGL calls per frame.
+    ///
+    /// # Safety
+    /// A GL context must be current: its display is stored with the image and
+    /// is the display it is destroyed on.
+    unsafe fn image_for(&mut self, picture: &GpuPicture) -> Result<*mut c_void, String> {
+        unsafe {
+            let reader = picture.reader_id();
+            let buffer = picture.hardware_buffer();
+            if buffer.is_null() {
+                return Err("the picture has no hardware buffer".into());
+            }
+            let address = buffer as usize;
+            let key = (reader, address);
+            let found = self.images.iter().position(|c| (c.reader, c.buffer) == key);
+            if let Some(at) = found {
+                // Most recently used at the back of the list.
+                let cached = self.images.remove(at);
+                let image = cached.image;
+                self.images.push(cached);
+                return Ok(image);
+            }
+            // Another reader means another stream, whose buffers can land on
+            // the addresses this one used; the reader is what makes the
+            // address an identity, so nothing from a previous stream stays.
+            self.forget_readers_other_than(reader);
+            let Some(ext) = self.ext else {
+                return Err("this driver cannot import the decoder's buffer".into());
+            };
+            let client = (ext.get_native_client_buffer)(buffer);
+            if client.is_null() {
+                return Err("eglGetNativeClientBufferANDROID failed".into());
+            }
+            let display = eglGetCurrentDisplay();
+            let attribs = [EGL_IMAGE_PRESERVED_KHR, EGL_TRUE, EGL_NONE];
+            let image = (ext.create_image)(
+                display,
+                ptr::null_mut(),
+                EGL_NATIVE_BUFFER_ANDROID,
+                client,
+                attribs.as_ptr(),
+            );
+            if image.is_null() {
+                return Err("eglCreateImageKHR failed for the decoder's buffer".into());
+            }
+            while self.images.len() >= MAX_CACHED_IMAGES {
+                let oldest = self.images.remove(0);
+                (ext.destroy_image)(oldest.display, oldest.image);
+            }
+            self.images.push(CachedImage {
+                reader,
+                buffer: address,
+                display,
+                image,
+            });
+            Ok(image)
+        }
+    }
+
+    /// Drops kept images belonging to a reader other than `reader`.
+    fn forget_readers_other_than(&mut self, reader: usize) {
+        let Some(ext) = self.ext else {
+            // Without the import entry points there is nothing to destroy.
+            return;
+        };
+        for cached in std::mem::take(&mut self.images) {
+            if cached.reader == reader {
+                self.images.push(cached);
+            } else {
+                // SAFETY: imported by this `Gl` on `cached.display`.
+                unsafe { (ext.destroy_image)(cached.display, cached.image) };
+            }
+        }
+    }
+
+    /// Drops every kept image: after a failed draw, and with the pass itself.
+    fn forget_images(&mut self) {
+        let Some(ext) = self.ext else {
+            return;
+        };
+        while let Some(cached) = self.images.pop() {
+            // SAFETY: imported by this `Gl` on `cached.display`.
+            unsafe { (ext.destroy_image)(cached.display, cached.image) };
         }
     }
 
     /// Exports a fence after the last GL read of the MediaCodec image.
     fn release_fence(&self) -> Result<OwnedFd, String> {
+        let Some(ext) = self.ext else {
+            return Err("this driver has no EGL fences".into());
+        };
         // SAFETY: the rendering notifier has made this display and context
         // current. The exported fd has independent ownership from the sync.
         unsafe {
             let display = eglGetCurrentDisplay();
-            let sync = (self.ext.create_sync)(display, EGL_SYNC_NATIVE_FENCE_ANDROID, [EGL_NONE].as_ptr());
+            let sync = (ext.create_sync)(display, EGL_SYNC_NATIVE_FENCE_ANDROID, [EGL_NONE].as_ptr());
             if sync.is_null() {
                 return Err("eglCreateSyncKHR failed for the video release fence".into());
             }
             glFlush();
-            let fd = (self.ext.dup_native_fence_fd)(display, sync);
-            (self.ext.destroy_sync)(display, sync);
+            let fd = (ext.dup_native_fence_fd)(display, sync);
+            (ext.destroy_sync)(display, sync);
             if fd < 0 {
                 return Err("eglDupNativeFenceFDANDROID failed for video".into());
             }
@@ -383,6 +503,9 @@ impl Gl {
 
     /// The pass itself; GL state is saved by the caller.
     unsafe fn draw_image(&mut self, image: *mut c_void, picture: &GpuPicture) -> Result<(GLuint, bool), String> {
+        let Some(ext) = self.ext else {
+            return Err("this driver cannot import the decoder's buffer".into());
+        };
         unsafe {
             if self.objects.is_none() {
                 self.objects = Some(create_objects()?);
@@ -418,7 +541,7 @@ impl Gl {
             }
             glBindFramebuffer(GL_FRAMEBUFFER, o.fbo);
             glBindTexture(GL_TEXTURE_EXTERNAL_OES, o.external);
-            (self.ext.image_target_texture)(GL_TEXTURE_EXTERNAL_OES, image);
+            (ext.image_target_texture)(GL_TEXTURE_EXTERNAL_OES, image);
             glViewport(0, 0, size.0 as GLsizei, size.1 as GLsizei);
             for cap in [GL_BLEND, GL_SCISSOR_TEST, GL_DEPTH_TEST, GL_STENCIL_TEST, GL_CULL_FACE] {
                 glDisable(cap);
@@ -439,6 +562,7 @@ impl Gl {
 
     /// Frees the GL objects (the context is current, being torn down).
     fn delete(&mut self) {
+        self.forget_images();
         let Some(o) = self.objects.take() else { return };
         // SAFETY: names created in this context; deleting unbound objects.
         unsafe {
@@ -639,7 +763,15 @@ struct Renderer {
     weak: slint::Weak<AppWindow>,
     gpu: Arc<GpuWindow>,
     gl: Option<Gl>,
+    /// The shader pass that uploads planes: the decoder's copy, or the
+    /// reader's own buffers when that copy is skipped.
     planar: Option<YuvPass>,
+    /// The last picture uploaded from an image reader, kept until the next
+    /// picture is drawn. A driver may run an upload some time after the call
+    /// that handed it the bytes, and those bytes are the reader's: dropping
+    /// the picture hands its buffer back to the codec. One render cycle is
+    /// long enough for the upload to be done.
+    reader_picture: Option<ReaderPicture>,
     /// The stream view shows our texture (for this stream, at this size).
     image_set: Option<(u64, (u32, u32))>,
 }
@@ -652,6 +784,12 @@ impl Renderer {
         }
         match Gl::new() {
             Ok(gl) => {
+                if gl.ext.is_none() {
+                    // This driver cannot draw the decoder's own buffers, so
+                    // decoders read their pictures back and this renderer
+                    // uploads them instead of importing them.
+                    self.gpu.status.no_imports();
+                }
                 self.gl = Some(gl);
                 self.gpu.status.ready();
             }
@@ -691,6 +829,23 @@ impl Renderer {
                     Ok((draw, None))
                 })()
             }
+            FrameBuffer::Native(NativePicture::Reader(picture)) => {
+                let GraphicsAPI::NativeOpenGL { get_proc_address } = api else {
+                    return;
+                };
+                // The same pass as a copied picture uploads these planes too;
+                // it picks the program their shape needs.
+                (|| {
+                    if self.planar.is_none() {
+                        self.planar = Some(YuvPass::new(*get_proc_address)?);
+                    }
+                    self.planar
+                        .as_mut()
+                        .unwrap()
+                        .draw_reader_picture(picture)
+                        .map(|draw| (draw, None))
+                })()
+            }
             _ => return,
         };
         match result {
@@ -701,8 +856,13 @@ impl Renderer {
                 stats.ready_to_draw.record(now.duration_since(frame.decoded_at));
                 stats.receive_to_draw.record(now.duration_since(frame.received_at));
                 stats.record_draw(frame.idr_requested_at, frame.loss_detected_at, now);
-                if let (Some(fence), FrameBuffer::Native(NativePicture::Android(picture))) = (fence, frame.buffer) {
-                    picture.release(fence);
+                // Hand the picture back: to the codec with a fence for a
+                // hardware buffer, or held for one more cycle when the upload
+                // read the reader's own bytes.
+                match (fence, frame.buffer) {
+                    (Some(fence), FrameBuffer::Native(NativePicture::Android(picture))) => picture.release(fence),
+                    (None, FrameBuffer::Native(NativePicture::Reader(picture))) => self.reader_picture = Some(picture),
+                    _ => {}
                 }
                 if !presentation.gpu_available() || !self.gpu.is_active(presentation.generation) {
                     return;
@@ -726,6 +886,17 @@ impl Renderer {
                 // image. Finish them once before returning it without a fence.
                 // SAFETY: the rendering notifier owns the current GL context.
                 unsafe { glFinish() };
+                self.reader_picture = None;
+                if matches!(frame.buffer, FrameBuffer::Native(NativePicture::Reader(_))) {
+                    // A plane of a shape this renderer will not sample. The
+                    // decoder is asked for a copy of it and the shader keeps
+                    // doing the colour: shutting the whole GPU path down over
+                    // one plane costs tens of frames a second at 4K, which is
+                    // far worse than the copy it was avoiding.
+                    self.gpu.status.copies_planes_instead(e);
+                    presentation.discard_gpu();
+                    return;
+                }
                 self.gpu.status.fail(e);
                 presentation.discard_gpu();
                 self.clear_image();
@@ -750,6 +921,12 @@ impl Renderer {
             presentation.discard_gpu();
         }
         self.clear_image();
+        // An uploaded plane is the reader's own memory, so wait for the GPU
+        // to be done with it before handing the buffer back to the codec.
+        if let Some(pass) = &self.planar {
+            pass.finish();
+        }
+        self.reader_picture = None;
         if let Some(mut pass) = self.planar.take() {
             pass.delete();
         }
@@ -771,6 +948,7 @@ pub(crate) fn install(ui: &AppWindow, gpu: Arc<GpuWindow>) {
         gpu,
         gl: None,
         planar: None,
+        reader_picture: None,
         image_set: None,
     };
     let result = ui.window().set_rendering_notifier(move |state, api| match state {
