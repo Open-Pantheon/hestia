@@ -486,11 +486,11 @@ export component AppWindow inherits Window {
             root.screen = root.settings-return;
             return true;
         }
-        if (root.screen == 5 || root.screen == 6) {
+        if (root.screen == 5) {
             root.screen = 1;
             return true;
         }
-        if (root.screen == 2 || root.screen == 7) {
+        if (root.screen == 2 || root.screen == 6 || root.screen == 7) {
             root.back-to-apps();
             return true;
         }

@@ -355,6 +355,16 @@ pub struct HostSnapshot {
     pub error: Option<String>,
 }
 
+impl HostSnapshot {
+    /// The app running on the host (0 = none), when this answer can tell.
+    /// Over plain HTTP, all there is while the HTTPS port doesn't answer,
+    /// hosts always say none.
+    pub fn running_app(&self) -> Option<u32> {
+        let info = self.info.as_ref().filter(|info| info.secure_error.is_none())?;
+        Some(info.current_game)
+    }
+}
+
 /// Everything the streaming layer needs once `/launch` succeeded.
 #[derive(Debug, Clone)]
 pub struct LaunchedSession {

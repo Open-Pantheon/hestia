@@ -15,7 +15,7 @@ use std::path::PathBuf;
 use std::sync::atomic::{AtomicBool, AtomicU8, AtomicU64, Ordering};
 use std::sync::mpsc::RecvTimeoutError;
 use std::sync::{Arc, Mutex, MutexGuard, OnceLock};
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 use hestia_core::nvhttp::{AppInfo, PairingOutcome, PairingPin};
 use hestia_core::settings::ControllerDeadzones;
@@ -42,6 +42,11 @@ mod tools;
 #[derive(Default)]
 struct State {
     snapshots: HashMap<String, HostSnapshot>,
+    /// The app each host runs (0 = none), from the last answer that could
+    /// tell or from what we started there ourselves.
+    running: HashMap<String, u32>,
+    /// The latest check of the open host's running app; older ones give up.
+    running_check: u64,
     checking: HashSet<String>,
     current_host: Option<String>,
     apps_generation: u64,
@@ -72,11 +77,33 @@ impl State {
     fn shows_apps(&self, generation: u64, host: &str) -> bool {
         self.apps_generation == generation && self.current_host.as_deref() == Some(host)
     }
+
+    /// Keeps a host's latest answer. One that can't tell which app runs
+    /// ([`HostSnapshot::running_app`]) leaves the app known until now.
+    fn keep_snapshot(&mut self, mut snapshot: HostSnapshot) {
+        let id = snapshot.record.id.clone();
+        if let Some(app_id) = snapshot.running_app() {
+            self.running.insert(id.clone(), app_id);
+        } else if let Some(info) = &mut snapshot.info {
+            info.current_game = self.running.get(&id).copied().unwrap_or(0);
+        }
+        self.snapshots.insert(id, snapshot);
+    }
+
+    /// What we just started (or quit, 0) on a host, until it answers itself.
+    fn set_running(&mut self, host: &str, app_id: u32) {
+        self.running.insert(host.to_owned(), app_id);
+        if let Some(info) = self.snapshots.get_mut(host).and_then(|s| s.info.as_mut()) {
+            info.current_game = app_id;
+        }
+    }
 }
 
 #[cfg(test)]
 mod apps_view_tests {
     use super::State;
+    use hestia_core::nvhttp::ServerInfo;
+    use hestia_core::{HostRecord, HostSnapshot};
 
     #[test]
     fn reopening_a_host_invalidates_previous_artwork() {
@@ -95,6 +122,43 @@ mod apps_view_tests {
         assert!(!state.shows_apps(1, "host"));
         assert!(state.shows_apps(2, "host"));
         assert!(!state.shows_apps(2, "other-host"));
+    }
+
+    #[test]
+    fn only_an_answer_that_can_tell_changes_the_running_app() {
+        let answer = |app_id, secure_error: Option<&str>| HostSnapshot {
+            record: HostRecord {
+                id: "host".into(),
+                ..Default::default()
+            },
+            online: true,
+            paired: true,
+            info: Some(ServerInfo {
+                current_game: app_id,
+                secure_error: secure_error.map(Into::into),
+                ..Default::default()
+            }),
+            capabilities: None,
+            diagnostics: None,
+            error: None,
+        };
+        let mut state = State::default();
+        let running = |state: &State| state.snapshots["host"].info.as_ref().unwrap().current_game;
+
+        state.keep_snapshot(answer(0, None));
+        state.set_running("host", 7);
+        assert_eq!(running(&state), 7);
+        // Out of reach, then back with its HTTPS port still busy: over plain
+        // HTTP it says "none".
+        let mut offline = answer(0, None);
+        (offline.online, offline.info) = (false, None);
+        state.keep_snapshot(offline);
+        state.keep_snapshot(answer(0, Some("timed out")));
+        assert_eq!(running(&state), 7);
+        state.keep_snapshot(answer(0, None));
+        assert_eq!(running(&state), 0);
+        state.keep_snapshot(answer(9, None));
+        assert_eq!(running(&state), 9);
     }
 }
 
@@ -125,6 +189,11 @@ pub struct Controller {
 
 /// The controller is shared by the shell's callbacks and its worker threads.
 pub type Shared = Arc<Controller>;
+
+/// How often, and for how long, the host is asked again which app runs when
+/// it didn't answer or couldn't tell.
+const RUNNING_CHECK_INTERVAL: Duration = Duration::from_secs(3);
+const RUNNING_CHECK_LIMIT: Duration = Duration::from_secs(60);
 
 fn spawn(name: &str, f: impl FnOnce() + Send + 'static) {
     if let Err(e) = std::thread::Builder::new().name(name.into()).spawn(f) {
@@ -467,11 +536,13 @@ impl Controller {
                 if let Ok(snapshot) = &result
                     && core.host(&snapshot.record.id).is_ok()
                 {
-                    st.snapshots.remove(&id);
+                    if snapshot.record.id != id {
+                        st.snapshots.remove(&id);
+                    }
                     if st.current_host.as_deref() == Some(id.as_str()) {
                         st.current_host = Some(snapshot.record.id.clone());
                     }
-                    st.snapshots.insert(snapshot.record.id.clone(), snapshot.clone());
+                    st.keep_snapshot(snapshot.clone());
                 }
             }
             if let Err(e) = result {
@@ -497,7 +568,7 @@ impl Controller {
             match core.add_manual(&address) {
                 Ok(snapshot) => {
                     let name = snapshot.record.display_name().to_owned();
-                    c.state().snapshots.insert(snapshot.record.id.clone(), snapshot);
+                    c.state().keep_snapshot(snapshot);
                     c.ui(|ui| {
                         ui.set_add_busy(false);
                         ui.set_add_visible(false);
@@ -550,7 +621,7 @@ impl Controller {
                 std::thread::sleep(Duration::from_secs(5));
                 if let Ok(snapshot) = core.refresh(&id) {
                     let online = snapshot.online;
-                    c.state().snapshots.insert(snapshot.record.id.clone(), snapshot);
+                    c.state().keep_snapshot(snapshot);
                     c.push_hosts();
                     if online {
                         c.toast(format!("{name} is awake"));
@@ -753,7 +824,7 @@ impl Controller {
             let Some(core) = c.core() else { return };
             match core.refresh(&id) {
                 Ok(snapshot) => {
-                    c.state().snapshots.insert(snapshot.record.id.clone(), snapshot.clone());
+                    c.state().keep_snapshot(snapshot.clone());
                     c.push_hosts();
                     if snapshot.paired {
                         c.show_apps(snapshot);
@@ -910,6 +981,10 @@ impl Controller {
                 ui.set_apps(cards);
                 ui.set_apps_loading(false);
             });
+            // What we knew when the page opened may be old by now.
+            if c.state().shows_apps(generation, &id) {
+                c.refresh_current_running();
+            }
 
             let is_current = || c.state().shows_apps(generation, &id);
             c.artwork_workers.for_each(apps.len(), is_current, |index| {
@@ -931,22 +1006,48 @@ impl Controller {
         });
     }
 
-    /// Re-reads the host's running app and updates the app grid.
+    /// Re-reads the host's running app and updates the app grid. A stream
+    /// often ends because the host can't be reached, so an answer that can't
+    /// tell changes nothing there, and the host is asked again for a minute.
     fn refresh_current_running(self: &Shared) {
-        let Some(id) = self.state().current_host.clone() else {
-            return;
+        let (id, check) = {
+            let mut st = self.state();
+            let Some(id) = st.current_host.clone() else { return };
+            st.running_check += 1;
+            (id, st.running_check)
         };
         let c = self.clone();
         spawn("hestia-running", move || {
             let Some(core) = c.core() else { return };
-            let Ok(snapshot) = core.refresh(&id) else { return };
-            let running_app = snapshot.info.as_ref().map_or(0, |i| i.current_game);
-            c.state().snapshots.insert(snapshot.record.id.clone(), snapshot);
-            c.ui(move |ui| {
-                ui.set_app_running(running_app != 0);
-                ui.set_running_app(running_app);
-            });
-            c.push_hosts();
+            let wanted = || {
+                let st = c.state();
+                st.running_check == check && st.current_host.as_deref() == Some(id.as_str())
+            };
+            let started = Instant::now();
+            while started.elapsed() < RUNNING_CHECK_LIMIT {
+                let Ok(snapshot) = core.refresh(&id) else { return };
+                let running_app = snapshot.running_app();
+                c.state().keep_snapshot(snapshot);
+                c.push_hosts();
+                if !wanted() {
+                    return;
+                }
+                if let Some(running_app) = running_app {
+                    let controller = c.clone();
+                    let id = id.clone();
+                    c.ui(move |ui| {
+                        if controller.state().current_host.as_deref() == Some(id.as_str()) {
+                            ui.set_app_running(running_app != 0);
+                            ui.set_running_app(running_app);
+                        }
+                    });
+                    return;
+                }
+                std::thread::sleep(RUNNING_CHECK_INTERVAL);
+                if !wanted() {
+                    return;
+                }
+            }
         });
     }
 
@@ -1178,6 +1279,7 @@ impl Controller {
                             return;
                         }
                         report::launched(&session_report, &session);
+                        c.state().set_running(&id, app_id);
                         if let Some(why) = &session.prepare_error {
                             c.toast(format!(
                                 "Hermes declined to prepare this session ({why}); streaming in standard mode"
@@ -1311,7 +1413,10 @@ impl Controller {
                 result.as_ref().err()
             );
             match result {
-                Ok(()) => c.toast("App closed"),
+                Ok(()) => {
+                    c.state().set_running(&id, 0);
+                    c.toast("App closed");
+                }
                 Err(e) => c.toast(format!("Could not quit: {e}")),
             }
             c.ui(|ui| {
