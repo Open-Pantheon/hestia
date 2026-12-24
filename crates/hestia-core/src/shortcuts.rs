@@ -27,8 +27,8 @@ impl ShortcutAction {
     }
 }
 
-/// Physical key code plus the required modifiers. Supports A-Z, 0-9, and
-/// F1-F24; the key represents its position, not the typed character.
+/// Key code plus the required modifiers. Supports A-Z, 0-9, and F1-F24; a
+/// letter or digit is the one printed on the key ([`Shortcuts::action_for`]).
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 pub struct ShortcutBinding {
     pub key: u16,
@@ -285,6 +285,17 @@ impl Shortcuts {
             .find(|&action| self.get(action).matches(key, mods))
     }
 
+    /// Like [`Shortcuts::action`], for a physical key. Shortcuts are shown and
+    /// typed as letters, so the letter or digit the layout has on the key
+    /// (`printed`) decides; its position on a US keyboard (`key`) only where
+    /// there is none: other scripts, function keys, or an unknown layout.
+    pub fn action_for(&self, key: u16, printed: Option<char>, mods: Modifiers) -> Option<ShortcutAction> {
+        let printed = printed
+            .filter(char::is_ascii_alphanumeric)
+            .map(|c| c.to_ascii_uppercase() as u16);
+        self.action(printed.unwrap_or(key), mods)
+    }
+
     /// Sets `action`'s shortcut. A shortcut is never allowed to shadow a
     /// different Hestia command.
     pub fn assign(&mut self, action: ShortcutAction, binding: ShortcutBinding) -> Result<(), &'static str> {
@@ -362,6 +373,31 @@ mod tests {
         assert!(ShortcutBinding::parse("Ctrl+F25").is_err());
         assert!(ShortcutBinding::parse("Ctrl+").is_err());
         assert!(ShortcutBinding::parse("").is_err());
+    }
+
+    #[test]
+    fn shortcuts_go_by_the_printed_letter() {
+        let keys = Shortcuts::default();
+        let all = Modifiers {
+            ctrl: true,
+            alt: true,
+            shift: true,
+            meta: false,
+        };
+        let us = |c: char| c as u16;
+        // French: M is right of L (US ;), A and Q trade places.
+        let semicolon = 0xBA;
+        assert_eq!(keys.action_for(semicolon, Some('m'), all), Some(ShortcutAction::Menu));
+        assert_eq!(keys.action_for(us('M'), Some(','), all), Some(ShortcutAction::Menu));
+        assert_eq!(
+            keys.action_for(us('A'), Some('q'), all),
+            Some(ShortcutAction::Disconnect)
+        );
+        assert_eq!(keys.action_for(us('Q'), Some('a'), all), None);
+        // Cyrillic, or a layout nobody reported: by position.
+        assert_eq!(keys.action_for(us('M'), Some('ь'), all), Some(ShortcutAction::Menu));
+        assert_eq!(keys.action_for(us('M'), None, all), Some(ShortcutAction::Menu));
+        assert_eq!(keys.action_for(us('M'), Some('m'), Modifiers::default()), None);
     }
 
     #[test]

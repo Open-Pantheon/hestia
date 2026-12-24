@@ -34,8 +34,8 @@ use hestia_api::{
 use hestia_crypto::{ClientIdentity, pem};
 use hestia_discovery::{DiscoveredHost, netif};
 use hestia_nvhttp::{
-    AppInfo, AudioConfig, DEFAULT_HTTP_PORT, DEFAULT_HTTPS_PORT, HdrLuminance, LaunchRequest, LaunchResponse,
-    NvHttpClient, PairingOutcome, PairingPin, ServerInfo, TlsSessions, launch::MediaMirrorRequest,
+    AppInfo, AudioConfig, DEFAULT_HTTP_PORT, DEFAULT_HTTPS_PORT, HdrLuminance, LAUNCH_TIMEOUT, LaunchRequest,
+    LaunchResponse, NvHttpClient, PairingOutcome, PairingPin, ServerInfo, TlsSessions, launch::MediaMirrorRequest,
 };
 use log::{info, warn};
 use serde::{Deserialize, Serialize};
@@ -506,6 +506,33 @@ impl ManagedStream {
         SessionTotals {
             video: video.as_deref().map(report::VideoTransportStats::from),
             audio: audio.as_deref().map(report::AudioTransportStats::from),
+        }
+    }
+}
+
+/// How long a launch waits for the host to give up an earlier one whose stream
+/// never connected: a little over the host's own 10 s.
+const LAUNCH_PENDING_WAIT: Duration = Duration::from_secs(12);
+
+/// Asks the host to start (`attempt`) once it isn't waiting for an earlier
+/// launch's stream, and never after the launch stopped being `wanted`: the
+/// host would start an app nobody asked for any more.
+fn launch_when_free(
+    wanted: &dyn Fn() -> bool,
+    patience: Duration,
+    mut attempt: impl FnMut() -> hestia_nvhttp::Result<LaunchResponse>,
+) -> Result<LaunchResponse> {
+    let deadline = Instant::now() + patience;
+    loop {
+        if !wanted() {
+            return Err(CoreError::Invalid("cancelled".into()));
+        }
+        match attempt() {
+            Err(e) if e.is_launch_pending() && Instant::now() < deadline => {
+                info!("the host still waits for an earlier launch; trying again");
+                std::thread::sleep((patience / 20).min(Duration::from_millis(600)));
+            }
+            answer => return Ok(answer?),
         }
     }
 }
@@ -1581,7 +1608,7 @@ impl HestiaClient {
         device: &DeviceInfo,
         settings: StreamSettings,
     ) -> Result<LaunchedSession> {
-        self.launch_with_video(id, app_id, device, |_| Ok((settings, ())))
+        self.launch_with_video(id, app_id, device, &|| true, |_| Ok((settings, ())))
             .map(|(session, ())| session)
     }
 
@@ -1592,9 +1619,34 @@ impl HestiaClient {
         id: &str,
         app_id: u32,
         device: &DeviceInfo,
+        wanted: &dyn Fn() -> bool,
         select: impl FnOnce(&ServerInfo) -> Result<(StreamSettings, T)>,
     ) -> Result<(LaunchedSession, T)> {
-        self.launch_with_video_options(id, app_id, device, MediaMirrorRequest::Off, select)
+        self.launch_with_video_options(id, app_id, device, MediaMirrorRequest::Off, wanted, select)
+    }
+
+    /// [`launch_with_video`](Self::launch_with_video) that waits only
+    /// `answer_within` for the host to start or resume the app. Below
+    /// [`LAUNCH_TIMEOUT`] the caller also asks again itself, so a host busy
+    /// with an earlier launch is an error right away.
+    pub fn launch_with_video_within<T>(
+        &self,
+        id: &str,
+        app_id: u32,
+        device: &DeviceInfo,
+        wanted: &dyn Fn() -> bool,
+        answer_within: Duration,
+        select: impl FnOnce(&ServerInfo) -> Result<(StreamSettings, T)>,
+    ) -> Result<(LaunchedSession, T)> {
+        self.launch_within(
+            id,
+            app_id,
+            device,
+            MediaMirrorRequest::Off,
+            wanted,
+            answer_within,
+            select,
+        )
     }
 
     /// Opt in to an experimental mirrored media offer for this launch only.
@@ -1606,8 +1658,10 @@ impl HestiaClient {
         device: &DeviceInfo,
         settings: StreamSettings,
     ) -> Result<LaunchedSession> {
-        self.launch_with_video_options(id, app_id, device, MediaMirrorRequest::Native, |_| Ok((settings, ())))
-            .map(|(session, ())| session)
+        self.launch_with_video_options(id, app_id, device, MediaMirrorRequest::Native, &|| true, |_| {
+            Ok((settings, ()))
+        })
+        .map(|(session, ())| session)
     }
 
     /// Request a media offer for one enrolled browser while starting a GameStream session.
@@ -1619,9 +1673,14 @@ impl HestiaClient {
         settings: StreamSettings,
         public_key: [u8; 65],
     ) -> Result<LaunchedSession> {
-        self.launch_with_video_options(id, app_id, device, MediaMirrorRequest::Browser(public_key), |_| {
-            Ok((settings, ()))
-        })
+        self.launch_with_video_options(
+            id,
+            app_id,
+            device,
+            MediaMirrorRequest::Browser(public_key),
+            &|| true,
+            |_| Ok((settings, ())),
+        )
         .map(|(session, ())| session)
     }
 
@@ -1639,6 +1698,7 @@ impl HestiaClient {
             app_id,
             device,
             MediaMirrorRequest::BrowserGamepad(public_key),
+            &|| true,
             |_| Ok((settings, ())),
         )
         .map(|(session, ())| session)
@@ -1650,6 +1710,20 @@ impl HestiaClient {
         app_id: u32,
         device: &DeviceInfo,
         media_mirror: MediaMirrorRequest,
+        wanted: &dyn Fn() -> bool,
+        select: impl FnOnce(&ServerInfo) -> Result<(StreamSettings, T)>,
+    ) -> Result<(LaunchedSession, T)> {
+        self.launch_within(id, app_id, device, media_mirror, wanted, LAUNCH_TIMEOUT, select)
+    }
+
+    fn launch_within<T>(
+        &self,
+        id: &str,
+        app_id: u32,
+        device: &DeviceInfo,
+        media_mirror: MediaMirrorRequest,
+        wanted: &dyn Fn() -> bool,
+        answer_within: Duration,
         select: impl FnOnce(&ServerInfo) -> Result<(StreamSettings, T)>,
     ) -> Result<(LaunchedSession, T)> {
         let record = self.host(id)?;
@@ -1657,6 +1731,7 @@ impl HestiaClient {
             return Err(CoreError::Host(hestia_nvhttp::NvHttpError::NotPaired));
         }
         let mut client = self.nvhttp(&record);
+        client.set_launch_timeout(answer_within);
         // The paired GameStream and Hestia API listeners are independent.
         // Start the read-only probe now, but validate server info and select
         // video settings before using it to prepare anything on the host.
@@ -1666,7 +1741,12 @@ impl HestiaClient {
             .spawn(move || HestiaApi::new(&probe_client).capabilities());
         let mut server_info = client.server_info()?;
         if !server_info.paired {
-            return Err(CoreError::Host(hestia_nvhttp::NvHttpError::NotPaired));
+            return Err(CoreError::Host(match server_info.secure_error.take() {
+                // HTTPS did not answer, so the reply came over plain HTTP,
+                // which never says paired.
+                Some(why) => hestia_nvhttp::NvHttpError::Io(std::io::Error::other(why)),
+                None => hestia_nvhttp::NvHttpError::NotPaired,
+            }));
         }
         if server_info.is_busy() && server_info.current_game != app_id {
             return Err(CoreError::Invalid(
@@ -1719,11 +1799,18 @@ impl HestiaClient {
                 }
             };
 
-        let response = if server_info.is_busy() {
-            client.resume(&request)
+        let patience = if answer_within < LAUNCH_TIMEOUT {
+            Duration::ZERO
         } else {
-            client.launch(&request)
-        }
+            LAUNCH_PENDING_WAIT
+        };
+        let response = launch_when_free(wanted, patience, || {
+            if server_info.is_busy() {
+                client.resume(&request)
+            } else {
+                client.launch(&request)
+            }
+        })
         .inspect_err(|_| {
             if prepared.is_some() {
                 release_hermes_session(&client);
@@ -2409,6 +2496,50 @@ mod host_records {
     }
 
     #[test]
+    fn a_launch_reports_the_network_error_of_https_not_a_missing_pairing() {
+        use std::io::{Read, Write};
+        use std::net::TcpListener;
+
+        let dir = test_dir("launch-secure-error");
+        let http = TcpListener::bind(("127.0.0.1", 0)).unwrap();
+        // Closed again at once: nothing answers on the HTTPS port.
+        let https_port = TcpListener::bind(("127.0.0.1", 0))
+            .unwrap()
+            .local_addr()
+            .unwrap()
+            .port();
+        let mut saved = host("A", "127.0.0.1");
+        saved.http_port = http.local_addr().unwrap().port();
+        saved.addresses = vec![HostAddress::new("127.0.0.1", saved.http_port)];
+        saved.https_port = https_port;
+        let core = HestiaClient::open(&dir).unwrap();
+        saved.server_cert_pem = Some(core.identity.cert_pem());
+        core.update_hosts(|hosts| hosts.push(saved)).unwrap();
+        std::thread::spawn(move || {
+            for mut socket in http.incoming().flatten() {
+                let _ = socket.read(&mut [0; 4096]);
+                let body = format!(
+                    "<root status_code=\"200\"><HttpsPort>{https_port}</HttpsPort><PairStatus>0</PairStatus></root>"
+                );
+                let _ = write!(
+                    socket,
+                    "HTTP/1.1 200 OK\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
+                    body.len()
+                );
+            }
+        });
+
+        let Err(error) = core.launch("A", 1, &DeviceInfo::default()) else {
+            panic!("there is nothing to launch on");
+        };
+        assert!(
+            matches!(&error, CoreError::Host(hestia_nvhttp::NvHttpError::Io(_))),
+            "{error}"
+        );
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
     fn adding_connections_keeps_one_paired_host_after_reopening() {
         let dir = test_dir("paired-host-connections");
         let core = HestiaClient::open(&dir).unwrap();
@@ -2576,6 +2707,63 @@ mod host_records {
         let mut hosts = vec![host("OTHER", "192.168.0.20")];
         store_merged(&mut hosts, "gone", host("NEW", "192.168.0.30"));
         assert_eq!(hosts.len(), 2);
+    }
+
+    #[test]
+    fn a_launch_waits_for_an_earlier_one_and_never_outlives_its_cancel() {
+        use hestia_nvhttp::NvHttpError;
+        let pending = || {
+            Err(NvHttpError::Host {
+                code: 503,
+                message: "Another client is still completing its RTSP handshake. Please retry.".into(),
+            })
+        };
+        let started = || {
+            Ok(LaunchResponse {
+                session_url: "rtsp://192.0.2.1:48010".into(),
+                resumed: false,
+                codec_mode_support: None,
+                authenticated_peer: None,
+                strict_gpu_only: false,
+                webtransport_media: None,
+                browser_media: None,
+            })
+        };
+        let patience = Duration::from_millis(200);
+
+        let mut asked = 0;
+        let answer = launch_when_free(&|| true, patience, || {
+            asked += 1;
+            if asked < 3 { pending() } else { started() }
+        });
+        assert!(answer.is_ok());
+        assert_eq!(asked, 3);
+
+        // The host's answer once it takes too long, or for anything else.
+        let refused = launch_when_free(&|| true, patience, pending).unwrap_err();
+        assert!(refused.to_string().contains("RTSP handshake"), "{refused}");
+        let mut asked = 0;
+        let refused = launch_when_free(&|| true, patience, || {
+            asked += 1;
+            Err(NvHttpError::Host {
+                code: 503,
+                message: "No capture backend.".into(),
+            })
+        });
+        assert!(refused.is_err());
+        assert_eq!(asked, 1);
+
+        // Cancelled before the first request, then while waiting.
+        assert!(launch_when_free(&|| false, patience, || panic!("asked the host to start")).is_err());
+        let wanted = std::cell::Cell::new(true);
+        let mut asked = 0;
+        let cancelled = launch_when_free(&|| wanted.get(), patience, || {
+            asked += 1;
+            wanted.set(false);
+            pending()
+        });
+        assert_eq!(cancelled.unwrap_err().to_string(), "cancelled");
+        assert_eq!(asked, 1);
     }
 
     #[test]

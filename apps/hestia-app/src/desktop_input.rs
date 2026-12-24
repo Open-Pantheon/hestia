@@ -21,6 +21,8 @@ use hestia_frontend::input::{PointerPhase, RawPointer};
 use log::warn;
 use slint::winit_030::winit::event::{DeviceEvent, DeviceId, ElementState, TouchPhase, WindowEvent};
 use slint::winit_030::winit::event_loop::ActiveEventLoop;
+use slint::winit_030::winit::keyboard::Key;
+use slint::winit_030::winit::platform::modifier_supplement::KeyEventExtModifierSupplement;
 use slint::winit_030::winit::platform::scancode::PhysicalKeyExtScancode;
 use slint::winit_030::winit::window::{CursorGrabMode, Window, WindowId};
 use slint::winit_030::{CustomApplicationHandler, EventResult, WinitWindowAccessor};
@@ -87,9 +89,15 @@ fn navigate(ui: &crate::AppWindow, focused: bool, pressed: u32, repeat: bool) {
         || ui.get_starting()
         || (ui.get_controller_tester() && (!ui.get_tuning_controller() || pressed == buttons::B))
         || ui.get_gamepad_recording() >= 0
-        || matches!(Screen::from_index(ui.get_screen()), Screen::Stream | Screen::Launching)
     {
         return;
+    }
+    match Screen::from_index(ui.get_screen()) {
+        Screen::Stream => return,
+        // Only B, to cancel: the page's one button has the focus, and another
+        // press of the A that started the app would hit it.
+        Screen::Launching if repeat || pressed != buttons::B => return,
+        _ => {}
     }
     let Some(key) = crate::slint_ui::menu_key(pressed) else {
         return;
@@ -272,7 +280,11 @@ impl CustomApplicationHandler for Handler {
                     return EventResult::Propagate;
                 };
                 let pressed = event.state == ElementState::Pressed;
-                if controller.stream_physical_key(code, pressed, event.repeat) {
+                let printed = match event.key_without_modifiers() {
+                    Key::Character(text) => text.chars().next(),
+                    _ => None,
+                };
+                if controller.stream_physical_key(code, printed, pressed, event.repeat) {
                     EventResult::PreventDefault
                 } else {
                     EventResult::Propagate
@@ -508,6 +520,20 @@ mod tests {
         assert_eq!(launched.get(), 2);
         super::navigate(&ui, true, buttons::B, false);
         assert!(back.get());
+
+        // While the app starts, B cancels and nothing else does.
+        let cancelled = Rc::new(Cell::new(0));
+        let called = cancelled.clone();
+        ui.on_back_to_apps(move || called.set(called.get() + 1));
+        let heard = sounds.borrow().len();
+        ui.set_screen(Screen::Launching.index());
+        settle();
+        super::navigate(&ui, true, buttons::A, false);
+        super::navigate(&ui, true, buttons::B, true);
+        assert_eq!(cancelled.get(), 0);
+        super::navigate(&ui, true, buttons::B, false);
+        assert_eq!(cancelled.get(), 1);
+        sounds.borrow_mut().truncate(heard);
         assert_eq!(
             *sounds.borrow(),
             [
@@ -570,6 +596,21 @@ mod tests {
         assert!(!ui.get_stream_menu_open());
         // The stream has its input back before the controllers return to it.
         assert_eq!(calls.take(), [("focus", true), ("menu", false), ("key", false)]);
+
+        // Nothing typed in the menu reaches the host, with no entry focused
+        // either: its Alt would stay down after an Alt+Tab.
+        open();
+        calls.take();
+        for text in [
+            "a".into(),
+            slint::platform::Key::Alt.into(),
+            slint::platform::Key::Tab.into(),
+        ] {
+            ui.window().dispatch_event(WindowEvent::KeyPressed { text });
+        }
+        assert_eq!(calls.take(), []);
+        assert!(ui.get_stream_menu_open());
+        press(buttons::B);
 
         open();
         calls.take();

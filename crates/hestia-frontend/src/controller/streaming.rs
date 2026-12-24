@@ -11,12 +11,12 @@ use hestia_core::report::StatsSample;
 use hestia_core::shortcuts::{GamepadAction, ShortcutAction, Shortcuts};
 use hestia_core::stream::input::{GamepadInfo, GamepadState, Modifiers, MotionSensor};
 use hestia_core::stream::{InputEvent, SessionListener, StreamEvent, StreamStats};
-use hestia_core::{HostSnapshot, LaunchedSession, ManagedStream, StreamHost};
+use hestia_core::{CodecPreference, HostSnapshot, LaunchedSession, ManagedStream, StreamHost};
 use hestia_core::{StatsLayout, TouchMode, VideoRange};
-use hestia_media::{DecodeStats, DecodingSink};
+use hestia_media::{DecodeStats, DecodingSink, VideoCodec, VideoFormat};
 use log::{info, warn};
 
-use super::launch::{Launch, LaunchAudio, LaunchStatus};
+use super::launch::{self, Launch, LaunchAudio, LaunchStatus, Resume};
 use super::microphone::{self, StreamMicrophone};
 use super::report::{self, SharedReport};
 use super::{Controller, Shared, spawn};
@@ -57,8 +57,18 @@ fn types_ascii_as_keys(snapshot: &HostSnapshot) -> bool {
             .is_some_and(|info| info.hevc_hdr10plus_status.is_some() || info.av1_hdr10plus_status.is_some())
 }
 
+/// Ends the full screen the stream menu turned on.
+pub(super) fn leave_fullscreen(ui: &dyn View) {
+    if ui.stream_fullscreen() {
+        ui.set_window_fullscreen(false);
+        ui.set_stream_fullscreen(false);
+    }
+}
+
 pub(super) struct ActiveStream {
     launch: Launch,
+    /// The app streaming, to start it again after a drop.
+    app_id: u32,
     revealed: Arc<AtomicBool>,
     pub(super) generation: u64,
     out: Output,
@@ -289,8 +299,8 @@ impl Output {
 
     /// Routes a key past the local shortcuts. A shortcut's press and its
     /// release both stay here; everything else goes to the host.
-    fn route_key(&self, key: u16, pressed: bool, modifiers: Modifiers) -> KeyRoute {
-        route_key(&self.shortcuts, &mut self.swallowed(), key, pressed, modifiers)
+    fn route_key(&self, key: u16, printed: Option<char>, pressed: bool, modifiers: Modifiers) -> KeyRoute {
+        route_key(&self.shortcuts, &mut self.swallowed(), key, printed, pressed, modifiers)
     }
 
     fn swallowed(&self) -> MutexGuard<'_, HashSet<u16>> {
@@ -311,6 +321,7 @@ fn route_key(
     shortcuts: &Shortcuts,
     swallowed: &mut HashSet<u16>,
     key: u16,
+    printed: Option<char>,
     pressed: bool,
     modifiers: Modifiers,
 ) -> KeyRoute {
@@ -321,7 +332,7 @@ fn route_key(
             KeyRoute::Host
         };
     }
-    match shortcuts.action(key, modifiers) {
+    match shortcuts.action_for(key, printed, modifiers) {
         Some(action) => {
             swallowed.insert(key);
             KeyRoute::Run(action)
@@ -506,6 +517,8 @@ impl CursorShared {
 
 struct Listener {
     controller: Shared,
+    /// The launch this stream belongs to, for [`SessionListener::wanted`].
+    launch_seq: u64,
     generation: u64,
     decode: Arc<DecodeStats>,
     /// "1920×1080 H264" etc.
@@ -788,6 +801,10 @@ fn format_stats(label: &str, ten_bit: Option<TenBitShown>, sample: &StatsSample,
 }
 
 impl SessionListener for Listener {
+    fn wanted(&self) -> bool {
+        self.controller.launch_current(self.launch_seq)
+    }
+
     fn on_event(&self, event: StreamEvent) {
         match event {
             StreamEvent::Stats(stats) => {
@@ -893,10 +910,15 @@ impl SessionListener for Listener {
             StreamEvent::Connected => report::lock(&self.report).event("connected"),
             StreamEvent::Rumble { gamepad, low, high } => platform::rumble(gamepad, low, high),
             StreamEvent::MotionRate { gamepad, sensor, hz } => platform::set_motion_rate(gamepad, sensor, hz),
-            StreamEvent::Terminated { reason, graceful } => {
+            StreamEvent::Terminated {
+                reason,
+                graceful,
+                dropped,
+            } => {
                 info!("stream ended (graceful: {graceful}): {reason}");
                 *self.terminated.lock().unwrap_or_else(|p| p.into_inner()) = Some(reason.clone());
-                self.controller.end_stream(Some(self.generation), Some(reason), false);
+                self.controller
+                    .end_stream_as(Some(self.generation), Some(reason), false, dropped);
             }
         }
     }
@@ -1014,6 +1036,7 @@ impl Controller {
             launched.request.hdr,
             decoder.name(),
         );
+        let decoder_name = decoder.name().to_owned();
         let generation = self.stream_generation.fetch_add(1, Ordering::Relaxed) + 1;
         let present = Arc::new(Presentation::new(
             generation,
@@ -1053,6 +1076,7 @@ impl Controller {
         let cursor = Arc::new(CursorShared::default());
         let listener = Arc::new(Listener {
             controller: self.clone(),
+            launch_seq: launch.seq,
             generation,
             decode: decode.clone(),
             label: size.clone(),
@@ -1140,6 +1164,16 @@ impl Controller {
             status.hdr10plus_negotiated = details.hdr10plus;
         });
         let codec = format!("{:?}", details.video_format.codec);
+        let codec_notice = codec_notice(
+            launched.settings.codec,
+            details.video_format.codec,
+            &formats,
+            &format!("{size} at {} fps", launched.request.fps),
+            &decoder_name,
+        );
+        if let Some(notice) = &codec_notice {
+            warn!("{notice}");
+        }
         info!("streaming {size} {codec} from {}", launched.host.name);
         *listener.video.lock().unwrap_or_else(|p| p.into_inner()) = format!("{size}@{} {codec}", launched.request.fps);
         session.report_negotiation(&mut report::lock(&session_report));
@@ -1206,6 +1240,7 @@ impl Controller {
         }
         let previous = streams.replace(ActiveStream {
             launch,
+            app_id: launched.request.app_id,
             revealed,
             generation,
             out: Output {
@@ -1236,6 +1271,7 @@ impl Controller {
                 .unwrap_or_default()
                 .into_iter()
                 .chain(view_only.then(|| VIEW_ONLY_NOTICE.to_owned()))
+                .chain(codec_notice)
                 .chain(decoder_notice)
                 .chain(microphone_notice.map(str::to_owned))
                 .collect(),
@@ -1275,7 +1311,9 @@ impl Controller {
             ui.set_stream_mouse_capture(false);
             ui.set_stream_view_only(view_only);
             ui.set_pointer_capture(false);
-            ui.set_session_lines(vec!["Waiting for the first video frame…".into()]);
+            if !launch.resumed {
+                ui.set_session_lines(vec!["Waiting for the first video frame…".into()]);
+            }
             c.await_launch_picture(ui, generation, connected);
         });
         self.apply_stream_guard();
@@ -1348,7 +1386,11 @@ impl Controller {
                 };
                 // The host's notices (why HDR is 8-bit, for one) first, then the
                 // stream's own, in one toast that stays a little longer.
-                let mut lines = host_notices;
+                let mut lines = Vec::new();
+                if launch.resumed {
+                    lines.push("The connection was lost. The stream started again.".to_owned());
+                }
+                lines.extend(host_notices);
                 lines.extend(stream_notice.map(str::to_string));
                 if !lines.is_empty() {
                     let shown_for = if lines.len() > 1 {
@@ -1371,17 +1413,56 @@ impl Controller {
 
     /// Stops the stream (`generation`: only if it is still that stream).
     /// The app keeps running on the host unless `quit` is set.
-    pub(super) fn end_stream(self: &Shared, generation: Option<u64>, reason: Option<String>, quit: bool) {
+    /// Returns whether there was a stream to stop.
+    pub(super) fn end_stream(self: &Shared, generation: Option<u64>, reason: Option<String>, quit: bool) -> bool {
+        self.end_stream_as(generation, reason, quit, false)
+    }
+
+    /// [`end_stream`](Self::end_stream); a stream that `dropped` starts again
+    /// by itself, once (see [`Resume`]).
+    fn end_stream_as(
+        self: &Shared,
+        generation: Option<u64>,
+        reason: Option<String>,
+        quit: bool,
+        dropped: bool,
+    ) -> bool {
         // Register before removing the stream so shutdown sees either the
         // active session or its pending report, even on a remote disconnect.
         #[cfg(not(target_os = "android"))]
         let pending = self.track_report();
-        let active = {
+        let (mut active, mut resume) = {
             let mut guard = self.active_stream();
             let stale = matches!((guard.as_ref(), generation), (Some(a), Some(g)) if a.generation != g);
-            if stale { None } else { guard.take() }
+            let active = if stale { None } else { guard.take() };
+            let Some(active) = active else { return false };
+            // Reserved under the stream's lock: a disconnect finds either the
+            // stream or the resume that follows it, and stops that one.
+            let resume = Resume::wanted(dropped, active.revealed.load(Ordering::Relaxed), &active.launch)
+                .then(|| self.reserve_launch(&active.host_id))
+                .flatten()
+                .map(|seq| Resume {
+                    seq,
+                    host_id: active.host_id.clone(),
+                    app_id: active.app_id,
+                    dropped_at: Instant::now(),
+                    reason: reason.clone().unwrap_or_default(),
+                    report: None,
+                });
+            (active, resume)
         };
-        let Some(mut active) = active else { return };
+        let resume_seq = resume.as_ref().map(|r| r.seq);
+        if let Some(seq) = resume_seq {
+            // At once, while the old stream still stops: Back cancels it.
+            let c = self.clone();
+            self.ui(move |ui| {
+                if c.launch_current(seq) {
+                    ui.set_session_lines(vec![launch::RESUME_STATUS.into()]);
+                    ui.set_session_busy(true);
+                    ui.set_screen(Screen::Launching);
+                }
+            });
+        }
         // Cursor mode: the stream is over — clear the overlay and give the
         // platform's pointer back before the shared state goes with it.
         active.cursor.finish(self);
@@ -1706,6 +1787,9 @@ impl Controller {
                 (None, false) => "disconnected by the user".to_owned(),
             };
             let show_report = c.finish_report(session_report, &outcome, Some(host_id.clone()));
+            if let Some(resume) = &mut resume {
+                resume.report = c.last_report_path();
+            }
             platform::set_keyboard_visible(false);
             platform::set_stream_mode(false, hestia_core::StreamOrientation::default());
             Self::stop_direct_video();
@@ -1716,9 +1800,9 @@ impl Controller {
                 let starting = controller.launch_current(launch.seq);
                 controller.finish_launch(launch.seq);
                 ui.set_stream_direct_video(false);
-                if ui.stream_fullscreen() {
-                    ui.set_window_fullscreen(false);
-                    ui.set_stream_fullscreen(false);
+                // A stream that starts again keeps the full screen.
+                if !resume_seq.is_some_and(|seq| controller.launch_current(seq)) {
+                    leave_fullscreen(ui);
                 }
                 if starting && ui.screen() == Screen::Launching {
                     ui.set_session_busy(false);
@@ -1737,7 +1821,15 @@ impl Controller {
             });
             c.apply_stream_guard();
             c.drop_ended_stream_notes();
-            if let Some(reason) = reason {
+            if let Some(resume) = resume {
+                if c.launch_current(resume.seq) {
+                    info!("resuming the stream after: {}", resume.reason);
+                    c.launch_after_checks(resume.app_id, false, Some(resume));
+                    return;
+                }
+                // Cancelled while the old stream was stopping.
+                c.finish_launch(resume.seq);
+            } else if let Some(reason) = reason {
                 c.toast(reason);
             }
             if quit && c.state().current_host.as_deref() == Some(host_id.as_str()) {
@@ -1746,16 +1838,24 @@ impl Controller {
                 c.refresh_current_running();
             }
         });
+        true
     }
 
     /// Stream menu → Disconnect: the app keeps running on the host.
     pub fn stream_disconnect(self: &Shared) {
-        self.end_stream(None, None, false);
+        // The stream may have dropped and be starting again, or drop between
+        // the first two of these.
+        if !self.cancel_launch() && !self.end_stream(None, None, false) {
+            self.cancel_launch();
+        }
     }
 
     /// Stream menu → Quit: ends the stream and quits the app on the host.
     pub fn stream_quit(self: &Shared) {
-        self.end_stream(None, None, true);
+        // Without a stream, it may have dropped and be starting again.
+        if !self.end_stream(None, None, true) && self.cancel_launch() {
+            self.quit_app();
+        }
     }
 
     /// Shows or hides the on-screen keyboard that types into the host.
@@ -1782,7 +1882,9 @@ impl Controller {
                 .active_stream()
                 .as_ref()
                 .filter(|active| active.input.focused)
-                .map_or(KeyRoute::Host, |active| active.out.route_key(*key, pressed, modifiers));
+                .map_or(KeyRoute::Host, |active| {
+                    active.out.route_key(*key, None, pressed, modifiers)
+                });
             match route {
                 KeyRoute::Host => {}
                 KeyRoute::Swallow => return,
@@ -1801,8 +1903,10 @@ impl Controller {
     /// the platform before the toolkit. Returns true when the stream took it
     /// (the toolkit must not see it); false when the stream doesn't have the
     /// keyboard (menu open, no stream) or the key has no place on a host
-    /// keyboard, and the toolkit should handle it as usual.
-    pub fn stream_physical_key(self: &Shared, code: u32, pressed: bool, repeat: bool) -> bool {
+    /// keyboard, and the toolkit should handle it as usual. `printed` is what
+    /// the keyboard layout has on the key without modifiers, when the
+    /// platform knows: Hestia's shortcuts go by it, the host by position.
+    pub fn stream_physical_key(self: &Shared, code: u32, printed: Option<char>, pressed: bool, repeat: bool) -> bool {
         let Some(key) = keymap::physical(code) else {
             return false;
         };
@@ -1815,7 +1919,7 @@ impl Controller {
             if repeat {
                 return true;
             }
-            let route = active.out.route_key(key, pressed, active.out.modifiers());
+            let route = active.out.route_key(key, printed, pressed, active.out.modifiers());
             if route == KeyRoute::Host && !active.out.stray(key, pressed) {
                 active.out.send_key(key, pressed);
             }
@@ -1843,7 +1947,7 @@ impl Controller {
 
     fn run_shortcut(self: &Shared, action: ShortcutAction) {
         match action {
-            ShortcutAction::Disconnect => self.end_stream(None, None, false),
+            ShortcutAction::Disconnect => self.stream_disconnect(),
             ShortcutAction::Stats => self.ui(|ui| ui.set_stream_show_stats(!ui.stream_show_stats())),
             ShortcutAction::MouseCapture => self.toggle_mouse_capture(),
             // Escape closes it: once it is open, keys go to the menu.
@@ -1868,6 +1972,9 @@ impl Controller {
                 return;
             };
             if input.focused == focused {
+                if !focused {
+                    out.release_all();
+                }
                 return;
             }
             let was = input.captured();
@@ -2545,6 +2652,45 @@ impl Controller {
     }
 }
 
+/// The notice when the stream runs in another codec than the one chosen in
+/// Settings: which side lacks it, and what plays instead. `formats` are the
+/// ones the decoder takes.
+fn codec_notice(
+    chosen: CodecPreference,
+    used: VideoCodec,
+    formats: &[VideoFormat],
+    mode: &str,
+    decoder: &str,
+) -> Option<String> {
+    let label = |codec| match codec {
+        VideoCodec::H264 => CodecPreference::H264.label(),
+        VideoCodec::Hevc => CodecPreference::Hevc.label(),
+        VideoCodec::Av1 => CodecPreference::Av1.label(),
+        VideoCodec::PyroWave => CodecPreference::PyroWave.label(),
+    };
+    // H.264 has no HDR: with it chosen, another codec is what HDR takes.
+    let wanted = match chosen {
+        CodecPreference::Hevc => VideoCodec::Hevc,
+        CodecPreference::Av1 => VideoCodec::Av1,
+        CodecPreference::Auto | CodecPreference::H264 | CodecPreference::PyroWave => return None,
+    };
+    if used == wanted {
+        return None;
+    }
+    let (wanted_name, used_name) = (label(wanted), label(used));
+    let why = if formats.iter().any(|f| f.codec == wanted) {
+        format!("The host doesn't offer {wanted_name} for this stream")
+    } else {
+        format!("This device has no {wanted_name} decoder for {mode}")
+    };
+    let software = if decoder.contains("software") {
+        ", decoded in software"
+    } else {
+        ""
+    };
+    Some(format!("{why}. Streaming in {used_name}{software}."))
+}
+
 /// The short notice when Vulkan Video decoding was asked for but another
 /// decoder runs (the log says why). With HDR on, that is usually because
 /// the other one decodes 10-bit.
@@ -2560,6 +2706,31 @@ fn vulkan_decode_notice(requested: bool, hdr: bool, decoder: &str) -> Option<Str
 
 #[cfg(test)]
 mod tests {
+
+    #[test]
+    fn another_codec_than_the_chosen_one_is_explained() {
+        use super::{CodecPreference, VideoCodec, VideoFormat, codec_notice};
+        let format = |codec| VideoFormat {
+            codec,
+            ten_bit: false,
+            yuv444: false,
+        };
+        let h264 = [format(VideoCodec::H264)];
+        let both = [format(VideoCodec::Hevc), format(VideoCodec::H264)];
+        let notice =
+            |chosen, used, formats: &[_], decoder| codec_notice(chosen, used, formats, "2560×1440 at 120 fps", decoder);
+        assert_eq!(
+            notice(CodecPreference::Hevc, VideoCodec::H264, &h264, "OpenH264 (software)").as_deref(),
+            Some("This device has no HEVC decoder for 2560×1440 at 120 fps. Streaming in H.264, decoded in software.")
+        );
+        assert_eq!(
+            notice(CodecPreference::Hevc, VideoCodec::H264, &both, "VA-API (hardware)").as_deref(),
+            Some("The host doesn't offer HEVC for this stream. Streaming in H.264.")
+        );
+        for chosen in [CodecPreference::Auto, CodecPreference::H264, CodecPreference::Hevc] {
+            assert_eq!(notice(chosen, VideoCodec::Hevc, &both, "VA-API (hardware)"), None);
+        }
+    }
 
     #[test]
     fn a_vulkan_decode_fallback_gets_a_notice() {
@@ -2672,13 +2843,16 @@ mod tests {
         let mut swallowed = HashSet::new();
         let q = b'Q' as u16;
         assert_eq!(
-            route_key(&keys, &mut swallowed, q, true, ALL),
+            route_key(&keys, &mut swallowed, q, None, true, ALL),
             KeyRoute::Run(ShortcutAction::Disconnect)
         );
         // Released after the modifiers: still not for the host.
-        assert_eq!(route_key(&keys, &mut swallowed, q, false, NONE), KeyRoute::Swallow);
-        assert_eq!(route_key(&keys, &mut swallowed, q, true, NONE), KeyRoute::Host);
-        assert_eq!(route_key(&keys, &mut swallowed, q, false, NONE), KeyRoute::Host);
+        assert_eq!(
+            route_key(&keys, &mut swallowed, q, None, false, NONE),
+            KeyRoute::Swallow
+        );
+        assert_eq!(route_key(&keys, &mut swallowed, q, None, true, NONE), KeyRoute::Host);
+        assert_eq!(route_key(&keys, &mut swallowed, q, None, false, NONE), KeyRoute::Host);
     }
 
     #[test]
@@ -2688,13 +2862,16 @@ mod tests {
         let mut swallowed = HashSet::new();
         let m = b'M' as u16;
         assert_eq!(
-            route_key(&keys, &mut swallowed, m, true, ALL),
+            route_key(&keys, &mut swallowed, m, None, true, ALL),
             KeyRoute::Run(ShortcutAction::Menu)
         );
-        assert_eq!(route_key(&keys, &mut swallowed, m, false, NONE), KeyRoute::Swallow);
+        assert_eq!(
+            route_key(&keys, &mut swallowed, m, None, false, NONE),
+            KeyRoute::Swallow
+        );
         // Keys the desktop hands over are the host's like any other.
         for key in [vk::TAB, vk::LWIN, vk::ESCAPE] {
-            assert_eq!(route_key(&keys, &mut swallowed, key, true, NONE), KeyRoute::Host);
+            assert_eq!(route_key(&keys, &mut swallowed, key, None, true, NONE), KeyRoute::Host);
         }
     }
 
@@ -2704,12 +2881,12 @@ mod tests {
         let mut swallowed = HashSet::new();
         let s = b'S' as u16;
         assert_eq!(
-            route_key(&keys, &mut swallowed, s, true, ALL),
+            route_key(&keys, &mut swallowed, s, None, true, ALL),
             KeyRoute::Run(ShortcutAction::Stats)
         );
         // Its release went to another window; then S is typed on its own.
-        assert_eq!(route_key(&keys, &mut swallowed, s, true, NONE), KeyRoute::Host);
-        assert_eq!(route_key(&keys, &mut swallowed, s, false, NONE), KeyRoute::Host);
+        assert_eq!(route_key(&keys, &mut swallowed, s, None, true, NONE), KeyRoute::Host);
+        assert_eq!(route_key(&keys, &mut swallowed, s, None, false, NONE), KeyRoute::Host);
     }
 
     fn radio(bluetooth: &str, outputs: &str, wifi: &str) -> Vec<(String, String)> {

@@ -404,6 +404,11 @@ export component StreamView inherits Rectangle {
                 Nav.moved();
                 return accept;
             }
+            // The host gets nothing typed in the menu: a key it did get would
+            // stay down there when its release goes to another window.
+            if (root.menu-open) {
+                return accept;
+            }
             root.key-event(event.text, true, event.repeat, event.modifiers.control, event.modifiers.alt, event.modifiers.shift, event.modifiers.meta);
             accept
         }

@@ -178,7 +178,7 @@ pub fn run(client: &HestiaClient, host_id: &str, opts: Options) -> Result<()> {
 
     let normal_launch = || {
         client
-            .launch_with_video(host_id, app.id, &super::device(&settings), |info| {
+            .launch_with_video(host_id, app.id, &super::device(&settings), &|| true, |info| {
                 let mut settings = settings.clone();
                 if lacks_hdr(&settings, &formats, info) {
                     eprintln!("The host and client have no compatible HDR codec. Streaming in SDR.");
@@ -412,7 +412,7 @@ pub fn run(client: &HestiaClient, host_id: &str, opts: Options) -> Result<()> {
                 }
                 last = Some((Instant::now(), stats, decoded));
             }
-            Ok(Msg::Event(StreamEvent::Terminated { reason, graceful })) => break Some((reason, graceful)),
+            Ok(Msg::Event(StreamEvent::Terminated { reason, graceful, .. })) => break Some((reason, graceful)),
             Ok(Msg::Event(StreamEvent::StageFailed(stage, e))) => {
                 eprintln!("{stage:?} failed: {e}");
                 report.event(format!("{stage:?} failed: {e}"));

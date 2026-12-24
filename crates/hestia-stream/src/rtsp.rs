@@ -35,19 +35,25 @@ const RTSP_CLIENT_VERSION: u32 = 14;
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum RtspError {
     Malformed(&'static str),
+    /// The stream stopped being wanted between two requests.
+    Cancelled,
     Crypto,
     NoCommonVideoFormat,
     VideoDecoder(String),
     MediaEncryptionUnavailable,
     HostMediaEncryptionIncompatible,
     Io(String),
-    Status { request: &'static str, code: u16 },
+    Status {
+        request: &'static str,
+        code: u16,
+    },
 }
 
 impl fmt::Display for RtspError {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         match self {
             Self::Malformed(what) => write!(f, "malformed RTSP message: {what}"),
+            Self::Cancelled => f.write_str("cancelled"),
             Self::Crypto => f.write_str("RTSP decryption failed"),
             Self::NoCommonVideoFormat => f.write_str("no video format supported by both the host and the decoder"),
             Self::VideoDecoder(e) => write!(f, "none of the common video formats could initialize: {e}"),
@@ -397,7 +403,7 @@ pub(crate) fn media_source(mut local: SocketAddr, remote: SocketAddr) -> SocketA
     local
 }
 
-struct RtspClient {
+struct RtspClient<'a> {
     remote: SocketAddr,
     host_header: String,
     cipher: Option<RtspCipher>,
@@ -406,6 +412,7 @@ struct RtspClient {
     local: Option<SocketAddr>,
     preconnect_enabled: bool,
     pending_socket: Option<Receiver<Option<TcpStream>>>,
+    wanted: &'a dyn Fn() -> bool,
 }
 
 // Use the target and fields already consumed by the CLI's --timing collector.
@@ -429,7 +436,7 @@ fn timed<T>(
     result
 }
 
-impl RtspClient {
+impl RtspClient<'_> {
     fn transact(
         &mut self,
         method: &'static str,
@@ -437,6 +444,9 @@ impl RtspClient {
         extra: Vec<(&str, String)>,
         body: Option<Vec<u8>>,
     ) -> Result<Message, RtspError> {
+        if !(self.wanted)() {
+            return Err(RtspError::Cancelled);
+        }
         let mut req = Message::request(method, target)
             .header("CSeq", self.seq.to_string())
             .header("X-GS-ClientVersion", RTSP_CLIENT_VERSION.to_string())
@@ -702,13 +712,15 @@ fn negotiate_encryption(
 
 /// Runs the full handshake.
 pub fn handshake(cfg: &HandshakeConfig) -> Result<Negotiated, RtspError> {
-    handshake_with_decoder(cfg, |_, _| Ok(()))
+    handshake_with_decoder(cfg, |_, _| Ok(()), &|| true)
 }
 
-/// Lets a sink try the offered video formats before committing to the stream.
+/// Lets a sink try the offered video formats before committing to the stream,
+/// and gives up before the next request once the stream isn't `wanted`.
 pub(crate) fn handshake_with_decoder(
     cfg: &HandshakeConfig,
     prepare: impl FnMut(VideoFormat, bool) -> Result<(), String>,
+    wanted: &dyn Fn() -> bool,
 ) -> Result<Negotiated, RtspError> {
     let url = &cfg.session_url;
     let remote = timed("rtsp_handshake", "resolve", || {
@@ -735,6 +747,7 @@ pub(crate) fn handshake_with_decoder(
         local: None,
         preconnect_enabled: false,
         pending_socket: None,
+        wanted,
     };
     info!(
         "RTSP handshake with {remote} ({})",
@@ -914,7 +927,7 @@ pub(crate) fn handshake_with_decoder(
 mod tests {
     use super::*;
 
-    fn local_rtsp_client(remote: SocketAddr) -> RtspClient {
+    fn local_rtsp_client(remote: SocketAddr) -> RtspClient<'static> {
         RtspClient {
             remote,
             host_header: remote.ip().to_string(),
@@ -924,6 +937,7 @@ mod tests {
             local: None,
             preconnect_enabled: true,
             pending_socket: None,
+            wanted: &|| true,
         }
     }
 
@@ -1112,9 +1126,11 @@ mod tests {
         let mut cfg = fallback_offer();
         cfg.session_url = SessionUrl::parse(&format!("rtsp://{}", host.rtsp_addr), "localhost").unwrap();
         cfg.media_encryption = MediaEncryptionPolicy::Require;
-        let result = handshake_with_decoder(&cfg, |_, _| {
-            panic!("decoder preflight ran before the encryption policy check");
-        });
+        let result = handshake_with_decoder(
+            &cfg,
+            |_, _| panic!("decoder preflight ran before the encryption policy check"),
+            &|| true,
+        );
         assert!(matches!(result, Err(RtspError::MediaEncryptionUnavailable)));
     }
 
@@ -1194,11 +1210,31 @@ mod tests {
             let mut cfg = fallback_offer();
             cfg.session_url = SessionUrl::parse(&url, "localhost").unwrap();
             cfg.session_url.use_authenticated_peer(host.rtsp_addr);
-            handshake_with_decoder(&cfg, |_, _| Ok(())).unwrap();
+            handshake_with_decoder(&cfg, |_, _| Ok(()), &|| true).unwrap();
             let sent = host.host_headers.lock().unwrap().clone();
             assert!(sent.len() > 5, "{sent:?}");
             assert!(sent.iter().all(|h| h == header), "{url}: {sent:?}");
         }
+    }
+
+    #[test]
+    fn an_unwanted_handshake_stops_before_the_next_request() {
+        let host = crate::mock_host::MockHost::stall_video([0; 16], Vec::new(), 1024);
+        let mut cfg = fallback_offer();
+        cfg.session_url = SessionUrl::parse(&format!("rtsp://{}", host.rtsp_addr), "localhost").unwrap();
+        // The user cancels while the client tries its decoder, after DESCRIBE.
+        let wanted = std::cell::Cell::new(true);
+        let result = handshake_with_decoder(
+            &cfg,
+            |_, _| {
+                wanted.set(false);
+                Ok(())
+            },
+            &|| wanted.get(),
+        );
+        assert_eq!(result.err(), Some(RtspError::Cancelled));
+        assert_eq!(host.host_headers.lock().unwrap().len(), 2, "OPTIONS and DESCRIBE");
+        assert!(host.announce.lock().unwrap().is_none());
     }
 
     #[test]

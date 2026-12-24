@@ -29,8 +29,10 @@ pub mod input;
 pub mod media_probe;
 pub mod media_route;
 pub mod microphone;
-#[cfg(test)]
-mod mock_host;
+/// A fake host, for tests here and in crates built on this one.
+#[cfg(any(test, feature = "mock-host"))]
+#[doc(hidden)]
+pub mod mock_host;
 pub mod pool;
 pub mod qos;
 pub mod rtsp;
@@ -204,11 +206,20 @@ pub enum StreamEvent {
     Terminated {
         reason: String,
         graceful: bool,
+        /// Nobody ended it: the video went silent or the control connection
+        /// was lost. The app may still run on the host.
+        dropped: bool,
     },
 }
 
 pub trait SessionListener: Send + Sync {
     fn on_event(&self, event: StreamEvent);
+
+    /// Whether the stream being started is still wanted. Asked before each
+    /// step of the handshake, which takes seconds on a slow network.
+    fn wanted(&self) -> bool {
+        true
+    }
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]

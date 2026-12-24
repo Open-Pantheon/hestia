@@ -160,7 +160,8 @@ a76f6edbd5bfffbc6953f90673b8487c6029398db16f67ae9f6b2da84a2f6b0b
   motion. If the compositor refuses, the mouse stays absolute. Buttons and
   scroll. `Ctrl+Alt+Shift+Q` disconnects, `Ctrl+Alt+Shift+S` toggles
   statistics, `Ctrl+Alt+Shift+M` opens the stream menu; Settings changes the
-  shortcuts.
+  shortcuts. On Linux they go by the letter printed on the key, whatever the
+  layout.
 - **System keys** (Wayland): in full screen, Alt+Tab, Super and the desktop's
   other shortcuts go to the host. Open the stream menu to get them back. GNOME
   asks for permission first, and Super+Esc takes them back there. **Settings →
@@ -264,6 +265,11 @@ a76f6edbd5bfffbc6953f90673b8487c6029398db16f67ae9f6b2da84a2f6b0b
 - On supported Android phones and tablets, going Home while streaming opens
   a picture-in-picture window with video and audio. Expanding it returns to
   the same stream. Closing it disconnects and leaves the game running on the host.
+- When the connection to the host is lost, Hestia resumes the same app by
+  itself, once per launch, and says so. It starts new attempts for up to
+  30 seconds; Back cancels it. An app that is no longer running is not started
+  again. If it fails in picture-in-picture, the small window closes, as when
+  any stream ends there; the reason is in the saved stream report.
 - The screen stays on while a stream runs, also when you only use a controller
   (Android, and Linux on Wayland).
 - Statistics overlay, "Fix picture" (asks for a fresh keyframe), disconnect
