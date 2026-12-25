@@ -13,6 +13,9 @@ use crate::virtual_pad::{PadState, VirtualPad};
 
 /// Shortest gap between two captured-pointer motion packets.
 const MOTION_INTERVAL: Duration = Duration::from_millis(8);
+/// A press this soon after the stream got the input back is the click that
+/// gave it back: which of the two is reported first depends on the desktop.
+const FOCUS_CLICK: Duration = Duration::from_millis(150);
 
 const TOUCH_SCROLL_SPEED: f32 = 2.0;
 const TRACKPAD_SPEED: f32 = 1.4;
@@ -193,12 +196,19 @@ pub(crate) struct StreamInput {
     pub(crate) router: TouchRouter,
     /// The stream view has the keyboard (window focused, menu closed).
     pub(crate) focused: bool,
+    /// When the stream last got the keyboard.
+    focused_at: Option<Instant>,
+    /// Mouse buttons whose press stayed here (a bit each): so does their
+    /// release.
+    kept_buttons: u8,
     /// Pointer capture asked for: the host gets relative motion.
     pub(crate) capture: bool,
     motion_remainder: (f64, f64),
     /// Captured-pointer deltas waiting for the next motion packet.
     pending_motion: (i32, i32),
     last_motion: Option<Instant>,
+    /// A [`flush_motion`](Self::flush_motion) is on its way.
+    flush_scheduled: bool,
     /// The host takes pen and touch events.
     pub(crate) pen_and_touch: bool,
 }
@@ -224,10 +234,13 @@ impl StreamInput {
             raw_touch: false,
             router: TouchRouter::default(),
             focused: true,
+            focused_at: None,
+            kept_buttons: 0,
             capture: false,
             motion_remainder: (0.0, 0.0),
             pending_motion: (0, 0),
             last_motion: None,
+            flush_scheduled: false,
             pen_and_touch: false,
         }
     }
@@ -271,11 +284,48 @@ impl StreamInput {
         self.capture && self.focused
     }
 
+    /// The stream got (`true`) or lost the keyboard and mouse.
+    pub(crate) fn set_focused(&mut self, focused: bool, now: Instant) {
+        self.focused = focused;
+        self.focused_at = focused.then_some(now);
+    }
+
+    /// Mouse capture is on but another window or the menu has the input: the
+    /// mouse is only passing over the picture, and the host must not notice.
+    pub(crate) fn capture_waits(&self) -> bool {
+        self.capture && !self.focused
+    }
+
+    /// Whether a mouse event stays here because of [`Self::capture_waits`].
+    /// So does the click that brings a captured stream back: it chose a
+    /// window here, and in the game it would be a shot. `kind` and `button`
+    /// as in `Controller::stream_pointer`.
+    pub(crate) fn keeps_mouse(&mut self, kind: i32, button: i32, now: Instant) -> bool {
+        let bit = u32::try_from(button).ok().and_then(|b| 1u8.checked_shl(b)).unwrap_or(0);
+        match kind {
+            0 => {
+                let just_focused = self.focused_at.is_some_and(|at| now.duration_since(at) < FOCUS_CLICK);
+                let keep = self.capture_waits() || (self.captured() && just_focused);
+                if keep {
+                    self.kept_buttons |= bit;
+                } else {
+                    self.kept_buttons &= !bit;
+                }
+                keep
+            }
+            1 if self.kept_buttons & bit != 0 => {
+                self.kept_buttons &= !bit;
+                true
+            }
+            _ => self.capture_waits(),
+        }
+    }
+
     /// Relative mouse motion while captured, one packet per `MOTION_INTERVAL`.
     /// A high-rate mouse reports a sample every 1–2 ms and each one would
     /// otherwise be its own control packet, so the deltas add up and go out
-    /// together. The last few pixels of a glide ride along with the next
-    /// sample: at most one interval of lag, never a lost delta.
+    /// together. What a glide leaves behind goes out by itself after
+    /// [`Self::flush_delay`].
     pub(crate) fn relative_motion(&mut self, dx: f64, dy: f64, now: Instant) -> Option<InputEvent> {
         self.collect_motion(dx, dy);
         if self
@@ -296,8 +346,34 @@ impl StreamInput {
         self.pending_motion.1 += iy as i32;
     }
 
-    /// Sends what has collected since the last packet.
-    fn take_motion(&mut self, now: Instant) -> Option<InputEvent> {
+    /// How long until the motion [`Self::relative_motion`] kept back is due,
+    /// when nothing is set to send it yet: the caller then calls
+    /// [`Self::flush_motion`] after that long.
+    pub(crate) fn flush_delay(&mut self, now: Instant) -> Option<Duration> {
+        if self.flush_scheduled || self.pending_motion == (0, 0) {
+            return None;
+        }
+        self.flush_scheduled = true;
+        let sent = self
+            .last_motion
+            .map_or(MOTION_INTERVAL, |sent| now.duration_since(sent));
+        Some(MOTION_INTERVAL.saturating_sub(sent))
+    }
+
+    /// The motion still waiting, once it is due. A packet may have left since
+    /// the flush was set, with more waiting now: ask
+    /// [`Self::flush_delay`] again after this.
+    pub(crate) fn flush_motion(&mut self, now: Instant) -> Option<InputEvent> {
+        self.flush_scheduled = false;
+        let due = self
+            .last_motion
+            .is_none_or(|sent| now.duration_since(sent) >= MOTION_INTERVAL);
+        due.then(|| self.take_motion(now)).flatten()
+    }
+
+    /// What has collected since the last packet, now: before a click, or
+    /// before the mouse goes elsewhere.
+    pub(crate) fn take_motion(&mut self, now: Instant) -> Option<InputEvent> {
         self.last_motion = Some(now);
         let (dx, dy) = std::mem::take(&mut self.pending_motion);
         let clamp = |v: i32| v.clamp(i16::MIN as i32, i16::MAX as i32) as i16;
@@ -946,6 +1022,72 @@ mod tests {
             input.relative_motion(0.5, 0.0, now + MOTION_INTERVAL),
             Some(InputEvent::MouseMove { dx: 2, dy: 3 })
         );
+    }
+
+    #[test]
+    fn the_end_of_a_glide_does_not_wait_for_the_next_move() {
+        let mut input = StreamInput::new(1920, (200.0, 100.0), false);
+        let now = Instant::now();
+        let ms = Duration::from_millis;
+        let moved = |dx, dy| Some(InputEvent::MouseMove { dx, dy });
+        assert_eq!(input.relative_motion(2.0, 0.0, now), moved(2, 0));
+        assert_eq!(input.flush_delay(now), None, "nothing waits");
+        assert_eq!(input.relative_motion(3.0, 0.0, now + ms(3)), None);
+        assert_eq!(input.flush_delay(now + ms(3)), Some(MOTION_INTERVAL - ms(3)));
+        assert_eq!(input.relative_motion(3.0, 1.0, now + ms(5)), None);
+        assert_eq!(input.flush_delay(now + ms(5)), None, "one flush at a time");
+        assert_eq!(input.flush_motion(now + MOTION_INTERVAL), moved(6, 1));
+        assert_eq!(input.flush_delay(now + MOTION_INTERVAL), None);
+
+        // A sample sent a packet meanwhile: what came after it waits its turn.
+        let now = now + ms(100);
+        assert_eq!(input.relative_motion(1.0, 0.0, now), moved(1, 0));
+        assert_eq!(input.relative_motion(1.0, 0.0, now + ms(7)), None);
+        assert!(input.flush_delay(now + ms(7)).is_some());
+        assert_eq!(input.relative_motion(1.0, 0.0, now + ms(8)), moved(2, 0));
+        assert_eq!(input.relative_motion(4.0, 0.0, now + ms(9)), None);
+        assert_eq!(input.flush_motion(now + ms(9)), None);
+        assert_eq!(input.flush_delay(now + ms(9)), Some(ms(7)));
+        assert_eq!(input.flush_motion(now + ms(16)), moved(4, 0));
+    }
+
+    #[test]
+    fn a_captured_stream_keeps_the_click_that_brings_it_back() {
+        const LEFT: i32 = 1;
+        const RIGHT: i32 = 3;
+        let (down, up, moved) = (0, 1, 2);
+        let now = Instant::now();
+        let ms = Duration::from_millis;
+        let mut input = StreamInput::new(1920, (200.0, 100.0), false);
+
+        // Without capture the host follows the pointer wherever the focus is.
+        input.set_focused(false, now);
+        assert!(!input.keeps_mouse(moved, 0, now));
+        assert!(!input.keeps_mouse(down, LEFT, now));
+        input.set_focused(true, now);
+        assert!(!input.keeps_mouse(up, LEFT, now));
+        assert!(!input.keeps_mouse(down, LEFT, now));
+        assert!(!input.keeps_mouse(up, LEFT, now));
+
+        // With it, nothing reaches the host from under another window. The
+        // press can come before the focus…
+        input.capture = true;
+        input.set_focused(false, now);
+        assert!(input.keeps_mouse(moved, 0, now));
+        assert!(input.keeps_mouse(down, LEFT, now));
+        input.set_focused(true, now);
+        assert!(!input.keeps_mouse(down, RIGHT, now + ms(400)), "another button plays");
+        assert!(input.keeps_mouse(up, LEFT, now + ms(500)), "however long it was held");
+        assert!(!input.keeps_mouse(up, RIGHT, now + ms(500)));
+        assert!(!input.keeps_mouse(down, LEFT, now + ms(600)));
+        assert!(!input.keeps_mouse(up, LEFT, now + ms(650)));
+
+        // …or right after it.
+        input.set_focused(false, now);
+        input.set_focused(true, now + ms(1000));
+        assert!(input.keeps_mouse(down, LEFT, now + ms(1005)));
+        assert!(input.keeps_mouse(up, LEFT, now + ms(1060)));
+        assert!(!input.keeps_mouse(down, LEFT, now + ms(1200)));
     }
 
     #[test]

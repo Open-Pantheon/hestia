@@ -533,6 +533,11 @@ mod tests {
         assert_eq!(cancelled.get(), 0);
         super::navigate(&ui, true, buttons::B, false);
         assert_eq!(cancelled.get(), 1);
+        // The report's B is its Done: the library then asks what is running.
+        ui.set_screen(Screen::Report.index());
+        settle();
+        super::navigate(&ui, true, buttons::B, false);
+        assert_eq!(cancelled.get(), 2);
         sounds.borrow_mut().truncate(heard);
         assert_eq!(
             *sounds.borrow(),
