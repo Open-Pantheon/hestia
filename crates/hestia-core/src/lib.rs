@@ -137,6 +137,19 @@ impl Default for HostRecord {
 /// Id of a record whose host hasn't answered yet.
 const PENDING_PREFIX: &str = "pending:";
 
+/// The id for a new record at `address`. A record keeps its id when its port
+/// is corrected, so the plain one can belong to a host that is now at another.
+fn pending_id(hosts: &[HostRecord], address: &HostAddress) -> String {
+    let plain = format!("{PENDING_PREFIX}{}:{}", address.address, address.http_port);
+    let mut id = plain.clone();
+    let mut number = 1;
+    while hosts.iter().any(|h| h.id == id) {
+        number += 1;
+        id = format!("{plain}#{number}");
+    }
+    id
+}
+
 impl HostRecord {
     /// The name to show: the one given on this device, else the host's
     /// own, else its address.
@@ -1068,7 +1081,7 @@ impl HestiaClient {
                 host.remember_address(typed);
                 return host.id.clone();
             }
-            let id = format!("{PENDING_PREFIX}{}:{}", typed.address, typed.http_port);
+            let id = pending_id(hosts, &typed);
             hosts.push(HostRecord {
                 id: id.clone(),
                 name: typed.address.clone(),
@@ -1123,7 +1136,7 @@ impl HestiaClient {
                 };
             }
             let record = HostRecord {
-                id: format!("{PENDING_PREFIX}{}:{}", primary.address, primary.http_port),
+                id: pending_id(hosts, &primary),
                 name: found.name.clone(),
                 address: primary.address.clone(),
                 http_port: primary.http_port,
@@ -2722,6 +2735,20 @@ mod host_records {
         let retyped = HostAddress::new("192.168.0.20", DEFAULT_HTTP_PORT);
         assert_eq!(client.save_manual_address(retyped.clone()).unwrap(), typo);
         assert_eq!(client.host(&typo).unwrap().known_addresses(), [retyped]);
+
+        // A server does answer on the first port: it is another host, and
+        // forgetting one keeps the other.
+        let found = DiscoveredHost {
+            name: "other".into(),
+            port: 4798,
+            hostname: "other.local".into(),
+            addresses: vec!["192.168.0.20".parse().unwrap()],
+        };
+        let other = client.note_discovered(&found).unwrap().id;
+        assert_ne!(other, typo);
+        assert_eq!(client.note_discovered(&found).unwrap().id, other);
+        client.forget(&typo).unwrap();
+        assert_eq!(client.host(&other).unwrap().active_address().http_port, 4798);
         let _ = std::fs::remove_dir_all(&dir);
     }
 
