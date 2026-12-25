@@ -42,6 +42,11 @@ Each complete frame becomes an `EncodedFrame` (Annex B bytes, frame number,
 keyframe flag, when its first packet arrived, and when an IDR was requested
 for it) handed to the session's `VideoSink`.
 
+When no video arrives for 6 s, the session ends with "video stopped arriving
+from the host". That and a lost control connection are the two endings marked
+as dropped, and the only ones after which the app resumes the stream by itself
+(see [ARCHITECTURE.md](ARCHITECTURE.md), hestia-frontend).
+
 ## 2. Decoder thread (`hestia-media::decode`)
 
 `DecodingSink::submit` only queues the frame; a dedicated `hestia-decode`
@@ -261,18 +266,22 @@ its low-latency options disabled. Three input timeouts within ten seconds
 also trigger recovery on this path.
 
 The surface the decoder renders to is scaled by the picture scale against
-**the window**, not against the box the content view hands out. On the SHIELD
-at 4K that box is measured 1920x984 and placed 96 down, the top strip kept for
-the system bar, so fitting a 16:9 stream inside it leaves black along both
-sides and along the top, flush at the bottom, with nothing from the stream
-missing. So the view goes straight into the decor view, which is as big as the
-window, and is measured with the size Android gives it. Don't ask the decor
-view for its width while measuring: during a turn of the screen that is still
-the old one, and the picture stays small. The Slint path is not affected
-because the native window's surface is the window itself. What the surface
-ended up as is logged once a stream
-(`direct video surface 1920x1080 at 0,0 of a 1920x1080 window`), which is how
-a bar that is ours would be told apart from one the stream sent.
+**the window**, not against the box the content view hands out, which can be
+smaller. On the SHIELD at 4K that box was 1920x984 and 96 down: the strip above
+it was the action bar of Android's default theme, not a system bar. The app's
+theme no longer has one. Fitting a 16:9 stream into that box left black along
+both sides and along the top, with nothing from the stream missing. The view
+goes straight into the decor view, which is as big as the window, and is
+measured with the size Android gives it. Don't ask the decor view for its width
+while measuring: during a turn of the screen that is still the old one, and the
+picture stays small. The Slint path is not affected because the native window's
+surface is the window itself.
+
+Where the surface ended up is logged once when it is first laid out, and again
+each time its size changes: the screen turns, picture-in-picture opens or
+closes, or another picture scale is chosen
+(`direct video surface 1920x1080 at 0,0 of a 1920x1080 window`). That tells a
+bar that is ours apart from one the stream sent.
 
 ### OpenH264
 
@@ -304,9 +313,9 @@ installing `nasm`, rebuild it: `cargo clean -p openh264-sys2`.
 ## 4. Presentation
 
 The decoder thread hands each picture to a presenter (`presentation.rs` in
-`hestia-frontend`), which keeps only the newest one in a `PictureMailbox`
-shared with the UI thread. A newer picture replaces one that was not shown
-yet (counted as "replaced before handoff" / "replaced before draw"). The
+`hestia-frontend`), which keeps the newest one in a `PictureMailbox`
+shared with the UI thread. By default a newer picture replaces one that was
+not shown yet (counted as "replaced before handoff" / "replaced before draw"). The
 renderers below belong to the Slint shell (`apps/hestia-app`); another UI
 toolkit would provide its own (see [FRONTENDS.md](FRONTENDS.md)).
 
@@ -314,7 +323,7 @@ toolkit would provide its own (see [FRONTENDS.md](FRONTENDS.md)).
   them into an image on the event loop, then creates a texture for that image
   and uploads it, every frame.
 * **Native pictures** only request a redraw. The window's GPU renderer takes
-  the newest one inside Slint's rendering notifier, with Slint's GL context
+  the next one inside Slint's rendering notifier, with Slint's GL context
   current, and draws it into one RGBA texture that the stream view keeps
   showing as a borrowed texture. Every bit of GL state it changes is put
   back afterwards.
@@ -357,6 +366,34 @@ each one reaches the screen up to a refresh sooner. KWin does this for a
 full-screen window when Display settings → "Allow tearing in full screen"
 is on; elsewhere the hint changes nothing. The report counts the frames the
 compositor showed that way.
+
+Settings → **Video frame pacing** decides which native picture a refresh
+draws (Direct video on Android has its own schedule, `pacing.rs`):
+
+* *Prefer lowest latency* (default): the newest. When a picture is late, one
+  refresh repeats the old picture and the next drops one of the two that
+  arrived together.
+* *Smoothest*: keeps one earlier picture and draws it first, so two that
+  arrive together take successive refreshes. Unless the display is faster
+  than the stream, the pictures then stay one refresh behind until another
+  late one uses that up.
+* *Balanced*: like Smoothest, but when every picture of two seconds had to
+  wait for the display (4 ms or more), it drops one to return to the lowest
+  delay (*of these, dropped to catch up* in the report). When that did not
+  help, because the window is slow or the pictures arrive just too late for a
+  refresh, it waits twice as long before the next try, up to 64 seconds. With
+  a picture late about once a second it behaves like Smoothest, delay
+  included; the rarer late pictures are, the closer it gets to the lowest
+  latency, in delay and in drops. It can drop more than the lowest latency
+  when the stream is slightly faster than the display. On displays of 120 Hz
+  and more a wait is often shorter than 4 ms, so it catches up less often. A
+  stream much faster than the display (90 fps on 60 Hz) stays behind, as with
+  Smoothest: a drop would not shorten that queue.
+
+Pictures converted on the CPU are not paced: the newest one is shown.
+
+A simulation (not a measurement) in `picture_mailbox.rs` compares the three:
+`cargo test -p hestia-media costs_less_delay -- --nocapture`.
 
 ## 5. Cost per 1080p frame (desktop)
 
@@ -402,6 +439,7 @@ The report's video sections, from the network to the screen:
   many were replaced before being shown; on Wayland, how many frames with a
   new picture the compositor showed, discarded (a newer one replaced them),
   showed without a copy, or showed without waiting for a refresh (tearing).
+  *Replaced before draw* includes the pictures dropped to catch up.
 * **Direct video** (Android): releases to the surface and the system's
   render callbacks (Android 13+). *Visible buffer release to render (system
   clock)* is the time from a picture's release to the refresh that showed
@@ -409,12 +447,26 @@ The report's video sections, from the network to the screen:
   own delivery. Pictures are released for the current system time, which
   lets the window replace one still waiting for the screen with a newer one
   instead of queuing both.
-* **Settings**: whether hardware decoding and the GPU path were on.
+* **Settings**: whether hardware decoding and the GPU path were on, and the
+  frame pacing (on Android only where it takes effect).
 
 The live diagnosis (stats overlay, and per second in the report) blames
-**decode** when decoding plus conversion takes more than 60% of the frame
-time, and **display** when decoded pictures are replaced before being shown
-(more than 2%).
+**decode** when fewer pictures come out of the decoder than went in for two
+seconds, and **client frame drops** when the client discards more than 5% of
+the decoded pictures (at least three in a second) instead of showing them. A
+picture discarded now and then is only counted.
+
+**Fewer frames from the host** states that the host averaged less than 90% of
+the requested frame rate over five seconds, at least three of them below it,
+while the picture was moving and nothing was lost on the way. It isn't an error, so it has no warning sign and isn't
+counted as a spike: a game capped at 30 fps looks like this. When it isn't
+intended, look at the game, the capture or the encoder on the host. It says
+nothing while the picture stands still, when Hermes only repeats it now and
+then (told by the bitrate; PyroWave spends as much on still pictures, so it is
+never judged). Any other verdict goes first.
+
+The summary's *Frames* line adds up a session: what the host sent of what was
+asked for, what the network lost, and what the client skipped or discarded.
 
 ### Chasing lag
 
