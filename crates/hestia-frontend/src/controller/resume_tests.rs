@@ -35,6 +35,7 @@ struct Shown {
     busy: bool,
     toasts: Vec<String>,
     fullscreen: bool,
+    running_app: Option<u32>,
 }
 
 struct Window(Arc<Mutex<Shown>>);
@@ -76,6 +77,9 @@ impl View for Window {
     fn set_session_lines(&self, lines: Vec<String>) {
         self.shown().lines = lines;
     }
+    fn set_running_app(&self, app_id: u32) {
+        self.shown().running_app = Some(app_id);
+    }
     fn set_session_busy(&self, on: bool) {
         self.shown().busy = on;
     }
@@ -111,7 +115,6 @@ impl View for Window {
         (Vec<String>) set_host_edit_connections set_host_chips set_apps_profile_options set_report_summary set_report_log_tail set_tools_diagnostics set_tools_status_lines;
         (Vec<AppCard>) set_apps;
         (usize, i32, Art) set_app_art;
-        (u32) set_running_app;
         (i32) set_apps_profile_index set_stream_stats_position set_stream_touch_mode set_stream_video_scale set_cfg_video_scale;
         (Vec<CommandRow>) set_tools_commands;
         (Vec<PreflightRow>) set_tools_preflight;
@@ -704,4 +707,19 @@ fn an_ended_stream_is_not_resumed() {
     app.settle();
     assert_eq!(app.host.requests(), ["launch"]);
     assert!(app.reports()[0].contains("ended: the app was closed on the host"));
+}
+
+#[test]
+fn a_host_that_moves_during_the_check_is_asked_again() {
+    let app = App::open();
+    app.controller.state().set_running("FAKE", APP);
+    // The host takes its time to answer, and gets another address meanwhile.
+    let busy = app.host.state();
+    app.controller.refresh_current_running();
+    std::thread::sleep(Duration::from_millis(300));
+    let core = app.controller.core().unwrap();
+    let moved = format!("127.0.0.2:{}", app.host.http);
+    core.edit_host_details("FAKE", "", &moved, "").unwrap();
+    drop(busy);
+    app.wait("answer about the running app", |shown| shown.running_app == Some(0));
 }

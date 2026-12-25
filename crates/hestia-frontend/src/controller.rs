@@ -20,7 +20,7 @@ use std::time::{Duration, Instant};
 use hestia_core::nvhttp::{AppInfo, PairingOutcome, PairingPin};
 use hestia_core::settings::ControllerDeadzones;
 use hestia_core::shortcuts::{GamepadAction, ShortcutAction, ShortcutBinding, Shortcuts};
-use hestia_core::{DeviceInfo, HestiaClient, HostSnapshot, Preset, presets};
+use hestia_core::{CoreError, DeviceInfo, HestiaClient, HostSnapshot, Preset, presets};
 use log::{info, warn};
 
 use crate::presentation::GpuWindow;
@@ -1027,10 +1027,18 @@ impl Controller {
             };
             let started = Instant::now();
             while started.elapsed() < RUNNING_CHECK_LIMIT {
-                let Ok(snapshot) = core.refresh(&id) else { return };
-                let running_app = snapshot.running_app();
-                c.state().keep_snapshot(snapshot);
-                c.push_hosts();
+                let running_app = match core.refresh(&id) {
+                    Ok(snapshot) => {
+                        let running_app = snapshot.running_app();
+                        c.state().keep_snapshot(snapshot);
+                        c.push_hosts();
+                        running_app
+                    }
+                    Err(CoreError::UnknownHost(_)) => return,
+                    // Its addresses changed during the check, as when it
+                    // comes back with a new one: that answer didn't count.
+                    Err(_) => None,
+                };
                 if !wanted() {
                     return;
                 }
