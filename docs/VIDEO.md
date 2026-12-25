@@ -67,6 +67,41 @@ when it was only too slow: it returns every picture from the call that fed
 it, so the IDR is all it needs, and reopening its pipeline would start the
 next backlog.
 
+A decoder can also fall behind *inside itself*: it keeps its input buffers
+full, so the queue above never ages, while the pictures it is holding stack
+up behind it and the stream slides tens of milliseconds late. A watch in the
+decode loop judges three witnesses of that hold and flushes for a keyframe
+while the backlog is still young. A **streak**: three consecutive pictures
+whose codec input→output time crosses the per-picture bar (three frame
+periods, never under 30 ms) — one or two slow pictures are a keyframe's
+decode or a catch-up burst, decoded through, three in a row are not. A
+**sustained mean**: the rolling four-second mean of that latency, judged
+against the same bar, because a hold whose pictures jitter across it never
+builds a streak even though four seconds of it is plainly late. And
+**residency**: pictures fed with no output coming back, past a hundred ms of
+video, which catches a decoder that stops emitting entirely — invisible to
+the first two, which only see pictures that come out. A decoder that has
+never run fast is judged only after ninety pictures (startup runs slow and
+must not count against the codec), and after a flush it must prove it can
+run fast again before the next judgment, so a pipeline that is simply deep
+is not punished with a keyframe it cannot use.
+
+The bar is the bar for the whole session: nothing a decoder does lifts it.
+An earlier design learned the session's largest self-recovered catch-up run
+and judged above it, on the reasoning that links deliver in clumps and a
+healthy decoder drains them tens of milliseconds late without being held.
+That memory was the right fix for the wrong cause — the clumpy tail it was
+calming was the decoder backlog itself, and once Balanced pacing always
+drains (so nothing is held in the codec to pile up), the healthy tail went
+with it: codec p99 fell from tens of milliseconds to under eight over twenty
+thousand pictures. A learned bar then carried a real cost of its own: one
+startup spike could lift it above a hold that settled just beneath, and a
+twenty-three-second hold ran unjudged under a hundred-millisecond ceiling
+learned from a single eighty-millisecond spike. With the cause gone and the
+masking real, the memory came out. A hold is simply a hold now — above the
+bar for three pictures, or four seconds on average, it flushes — and no
+episode can change the bar for the next one.
+
 ## 3. Decoders
 
 | Platform | Decoder | Output |

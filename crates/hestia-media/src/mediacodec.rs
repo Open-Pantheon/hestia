@@ -1645,7 +1645,7 @@ impl FrameDecoder for MediaCodecDecoder {
 
     /// Pictures queued to the codec whose output has not been dequeued
     /// yet — the in-flight count the held-decoder watch in `decode.rs`
-    /// judges (see its IN_FLIGHT_* constants).
+    /// judges (see its RESIDENCY_* constants).
     fn in_flight(&self) -> usize {
         self.running.as_ref().map_or(0, |running| running.pending.len())
     }
