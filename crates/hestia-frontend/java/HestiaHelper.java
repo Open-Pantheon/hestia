@@ -309,37 +309,35 @@ public final class HestiaHelper {
         return false;
     }
 
-    /** Peak HDR luminance in nits for the active display, or zero when unavailable. */
-    public static int hdrDisplayPeakNits(Activity activity) {
-        if (Build.VERSION.SDK_INT < 24) {
-            return 0;
-        }
-        android.view.Display display = Build.VERSION.SDK_INT >= 30
-                ? activity.getDisplay() : activity.getWindowManager().getDefaultDisplay();
-        android.view.Display.HdrCapabilities caps = display == null ? null : display.getHdrCapabilities();
-        if (caps == null) {
-            return 0;
-        }
-        float peak = caps.getDesiredMaxLuminance();
-        return Float.isFinite(peak) && peak >= 100 && peak <= 10000 ? Math.round(peak) : 0;
-    }
-
     /** Whether the activity's display shows HDR10 (API 24+). */
     public static boolean displaySupportsHdr10(Activity activity) {
         return displaySupportsHdrType(activity, android.view.Display.HdrCapabilities.HDR_TYPE_HDR10);
     }
 
-    /** Display-reported target luminance, for the optional HDR diagnostic. */
-    public static String describeHdrLuminance(Activity activity) {
+    /**
+     * The peak, highest frame-average and minimum luminance (cd/m²) of the
+     * activity's display, as it reports them; null when it has no HDR.
+     */
+    public static float[] hdrLuminance(Activity activity) {
         Display display = Build.VERSION.SDK_INT >= 30
                 ? activity.getDisplay() : activity.getWindowManager().getDefaultDisplay();
         Display.HdrCapabilities capabilities = display == null ? null : display.getHdrCapabilities();
         if (capabilities == null || capabilities.getSupportedHdrTypes().length == 0) {
+            return null;
+        }
+        return new float[] {capabilities.getDesiredMaxLuminance(), capabilities.getDesiredMaxAverageLuminance(),
+                capabilities.getDesiredMinLuminance()};
+    }
+
+    /** Display-reported target luminance, for the optional HDR diagnostic. */
+    public static String describeHdrLuminance(Activity activity) {
+        float[] reported = hdrLuminance(activity);
+        if (reported == null) {
             return "unavailable";
         }
-        return "peak " + luminance(capabilities.getDesiredMaxLuminance(), false)
-                + ", frame-average max " + luminance(capabilities.getDesiredMaxAverageLuminance(), false)
-                + ", minimum " + luminance(capabilities.getDesiredMinLuminance(), true);
+        return "peak " + luminance(reported[0], false)
+                + ", frame-average max " + luminance(reported[1], false)
+                + ", minimum " + luminance(reported[2], true);
     }
 
     private static String luminance(float nits, boolean allowZero) {

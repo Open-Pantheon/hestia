@@ -189,6 +189,8 @@ struct HostState {
     /// after a few pictures. Otherwise the pictures go on.
     ends: bool,
     stalls: bool,
+    /// The peak, frame-average and minimum luminance of each start.
+    luminances: Vec<[String; 3]>,
     /// The `/launch`, `/resume` and `/cancel` requests, with the reports saved by then.
     requests: Vec<(String, usize)>,
     https_dropped: u32,
@@ -253,11 +255,12 @@ fn serve(mut socket: impl Read + Write, answer: impl FnOnce(&str) -> String) -> 
     socket.flush()
 }
 
+/// Codec modes 513: H.264, and HEVC in 10 bits for HDR.
 fn server_info(state: &HostState, https: u16, paired: bool) -> String {
     let busy = if state.running == 0 { "FREE" } else { "BUSY" };
     format!(
         "<root status_code=\"200\"><hostname>fake</hostname><appversion>7.1.431.-1</appversion>\
-         <uniqueid>FAKE</uniqueid><HttpsPort>{https}</HttpsPort><ServerCodecModeSupport>1</ServerCodecModeSupport>\
+         <uniqueid>FAKE</uniqueid><HttpsPort>{https}</HttpsPort><ServerCodecModeSupport>513</ServerCodecModeSupport>\
          <PairStatus>{}</PairStatus><currentgame>{}</currentgame><state>SUNSHINE_SERVER_{busy}</state></root>",
         u8::from(paired),
         state.running
@@ -355,7 +358,12 @@ fn answer(state: &mut HostState, https: u16, reports: &std::path::Path, target: 
             let code = state.refusals.remove(0);
             return format!("<root status_code=\"{code}\" status_message=\"not now\"/>");
         }
-        "launch" | "resume" => {}
+        "launch" | "resume" => {
+            let names = ["hdrMaxLuminance", "hdrMaxFrameAverageLuminance", "hdrMinLuminance"];
+            state
+                .luminances
+                .push(names.map(|name| parameter(target, name).to_owned()));
+        }
         _ => return "<root status_code=\"404\"/>".into(),
     }
     state.running = parameter(target, "appid").parse().unwrap();
@@ -541,6 +549,25 @@ fn a_dropped_stream_resumes_once() {
     assert!(!reports[0].contains("started again after"));
     assert!(reports[1].contains("started again after"));
     assert!(reports[1].contains("report of the dropped stream"));
+}
+
+/// The host sets its virtual display's limits from every start.
+#[test]
+fn a_resumed_hdr_stream_sends_the_screens_luminance_again() {
+    let app = App::open();
+    let core = app.controller.core().unwrap();
+    core.set_settings(StreamSettings {
+        video_range: hestia_core::VideoRange::Hdr,
+        ..core.settings()
+    })
+    .unwrap();
+    app.controller.launch(APP);
+    app.wait("the first stream", |shown| shown.screen == Screen::Stream);
+    app.host.drop_stream();
+    app.wait_reconnecting();
+    app.wait("resumed stream", |shown| shown.screen == Screen::Stream);
+    assert_eq!(app.host.requests(), ["launch", "resume"]);
+    assert_eq!(app.host.state().luminances, [["1300", "800", "5"]; 2]);
 }
 
 #[test]

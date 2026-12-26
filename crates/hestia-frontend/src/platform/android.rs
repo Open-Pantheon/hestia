@@ -97,22 +97,29 @@ pub(crate) fn set_pointer_hidden(hidden: bool) {
     });
 }
 
-pub(crate) fn hdr_display_peak_nits() -> Option<u16> {
-    let mut peak = None;
-    with_helper(|env, activity, class| {
-        let nits = env
+/// The HDR luminance Android gives for the activity's display. A display
+/// without HDR has none; Android fills in 500 cd/m² there.
+pub(crate) fn hdr_luminance() -> Option<hestia_core::nvhttp::HdrLuminance> {
+    use jni::objects::{JFloatArray, JValue};
+
+    let mut nits = [0f32; 3];
+    with_helper(|env, activity, helper| {
+        let values = env
             .call_static_method(
-                class,
-                "hdrDisplayPeakNits",
-                "(Landroid/app/Activity;)I",
-                &[jni::objects::JValue::Object(activity)],
+                helper,
+                "hdrLuminance",
+                "(Landroid/app/Activity;)[F",
+                &[JValue::Object(activity)],
             )?
-            .i()?;
-        peak = u16::try_from(nits).ok().filter(|v| (100..=10_000).contains(v));
+            .l()?;
+        if !values.is_null() {
+            env.get_float_array_region(JFloatArray::from(values), 0, &mut nits)?;
+        }
         Ok(())
     })
+    .inspect_err(|e| log::warn!("reading the display's HDR luminance failed: {e}"))
     .ok()?;
-    peak
+    super::hdr_luminance_from_nits(nits)
 }
 
 /// Whether the user lets Hestia use the microphone.
