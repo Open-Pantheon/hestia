@@ -481,7 +481,11 @@ async fn receive(
             break;
         }
         let takeover = started.map_or(attached, |first| first.max(attached)) + TAKEOVER_TIMEOUT;
-        keyframes.set_needed(!game_video && (decoder_needs_keyframe || assembler.needs_keyframe()));
+        if game_video {
+            keyframes.set_needed(false);
+        } else {
+            keyframes.follow(&assembler, decoder_needs_keyframe);
+        }
         tokio::select! {
             _ = tokio::time::sleep_until(takeover.into()), if started.is_some() => {
                 log::warn!("WebTransport media did not catch up with GameStream in time");
@@ -1216,6 +1220,30 @@ mod tests {
             );
             assert!(mirror.mirror_frames() >= before + 15);
         }
+    }
+
+    #[tokio::test]
+    async fn one_lost_picture_at_a_low_frame_rate_keeps_webtransport() {
+        const PERIOD: Duration = Duration::from_millis(66);
+        let recorder = Recorder::default();
+        let mut mirror = start_mirror(OPEN, Box::new(recorder.clone()), Box::new(NullAudio)).await;
+        let mut ticks = tokio::time::interval(PERIOD);
+        for number in 0..40 {
+            ticks.tick().await;
+            if number == 20 {
+                *lock(&mirror.link) = Link::Blocked;
+            }
+            let _ = mirror.send(number);
+            if number == 20 {
+                tokio::time::sleep(PERIOD / 4).await;
+                *lock(&mirror.link) = OPEN;
+            }
+        }
+        let route = lock(&mirror.playback.video).route;
+        assert!(matches!(route, VideoRoute::WebTransport(_)), "{route:?}");
+        let pictures: Vec<_> = lock(&recorder.0).pictures.iter().map(|picture| picture.0).collect();
+        assert!(!pictures.contains(&20), "no picture was lost");
+        assert!(pictures.contains(&22), "{pictures:?}");
     }
 
     #[tokio::test]
