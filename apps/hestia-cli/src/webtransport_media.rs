@@ -558,6 +558,7 @@ mod tests {
     use std::net::{Ipv4Addr, SocketAddr};
     use std::sync::atomic::{AtomicBool, Ordering};
 
+    use hestia_core::stream::media_route::OnMirror;
     use hestia_crypto::ClientIdentity;
     use hestia_webtransport::encoded::{EncodedSource, EnqueueError};
     use hestia_webtransport::media::MAX_DATAGRAM_BYTES;
@@ -592,7 +593,7 @@ mod tests {
         let last = Instant::now().checked_sub(Duration::from_secs(1)).unwrap();
         for route in [Route::GameStream, Route::WebTransport] {
             for packet in 0..4 {
-                handoff.join_mirror(VideoRoute::WebTransport(last), route, &[packet], last);
+                handoff.join_mirror(VideoRoute::WebTransport(OnMirror::new(last)), route, &[packet], last);
             }
         }
         assert!(handoff.on_mirror());
@@ -610,7 +611,7 @@ mod tests {
             }))),
             video: Arc::new(Mutex::new(RoutedVideo {
                 sink: Box::new(NullVideo),
-                route: VideoRoute::WebTransport(last),
+                route: VideoRoute::WebTransport(OnMirror::new(last)),
                 mirror_frames: 1,
                 repaired_fragments: 0,
                 game_frames: 0,
@@ -1194,6 +1195,27 @@ mod tests {
         *lock(&mirror.link) = OPEN;
         assert!(mirror.is_open(), "ended during a short outage");
         mirror.play(3_000..3_300, false).await;
+    }
+
+    #[tokio::test]
+    async fn a_pause_on_both_routes_keeps_playing_webtransport() {
+        let mut mirror = start_mirror(OPEN, Box::new(NullVideo), Box::new(NullAudio)).await;
+        let mut numbers = 0..;
+        // GameStream's copy of each picture arrives first.
+        for pause in [0, 260, 400, 1_000] {
+            tokio::time::sleep(Duration::from_millis(pause)).await;
+            let before = mirror.mirror_frames();
+            for number in numbers.by_ref().take(30) {
+                mirror.send(number).unwrap();
+                tokio::time::sleep(Duration::from_millis(16)).await;
+            }
+            let route = lock(&mirror.playback.video).route;
+            assert!(
+                matches!(route, VideoRoute::WebTransport(_)),
+                "after {pause} ms: {route:?}"
+            );
+            assert!(mirror.mirror_frames() >= before + 15);
+        }
     }
 
     #[tokio::test]

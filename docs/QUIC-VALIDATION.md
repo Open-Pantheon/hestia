@@ -224,8 +224,9 @@ in this comparison.
 
 The native paired probe's `--failover` mode uses one H.264 decoder and one
 stereo Opus decoder. It prefers WebTransport after the first complete
-keyframe. After 250 ms without mirror video, it requests a GameStream
-keyframe if the current GameStream picture is predictive. The next
+keyframe. After 250 ms without mirror video, while GameStream has a newer
+picture for at least 125 ms, it requests a GameStream keyframe if the
+current GameStream picture is predictive. The next
 complete GameStream keyframe switched both tracks in the initial replays.
 WebTransport can recover in the background after GameStream takes over.
 
