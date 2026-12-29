@@ -202,6 +202,7 @@ pub struct VideoFrameAssembler {
     partial: BTreeMap<u32, PartialFrame>,
     awaiting_keyframe: bool,
     repaired_fragments: u64,
+    last_reordered: Option<u32>,
 }
 
 impl VideoFrameAssembler {
@@ -215,6 +216,20 @@ impl VideoFrameAssembler {
 
     pub fn needs_keyframe(&self) -> bool {
         self.awaiting_keyframe
+    }
+
+    /// The next picture, when a later one has begun to arrive before it is
+    /// complete. It may be lost or only reordered.
+    pub fn late_picture(&self) -> Option<u32> {
+        let next = u32::try_from(self.next).ok()?;
+        let later = *self.partial.last_key_value()?.0 > next;
+        let complete = self.partial.get(&next).is_some_and(|frame| frame.missing == 0);
+        (later && !complete && !self.awaiting_keyframe).then_some(next)
+    }
+
+    /// The last late picture that was complete after all.
+    pub fn last_reordered(&self) -> Option<u32> {
+        self.last_reordered
     }
 
     pub fn repaired_fragments(&self) -> u64 {
@@ -245,6 +260,7 @@ impl VideoFrameAssembler {
     }
 
     fn insert_fragment(&mut self, fragment: Fragment<'_>) -> Result<()> {
+        let late = self.late_picture();
         let Fragment {
             repair,
             frame_number,
@@ -293,20 +309,26 @@ impl VideoFrameAssembler {
             frame.missing -= 1;
         }
         self.repaired_fragments += u64::from(frame.repair_group(group));
+        if frame.missing == 0 && late == Some(frame_number) {
+            self.last_reordered = late;
+        }
         Ok(())
     }
 
     pub fn take_next_recovering(&mut self, is_keyframe: impl Fn(&[u8]) -> bool) -> Option<VideoFrame> {
-        if self.awaiting_keyframe {
-            let (&keyframe, _) = self
+        // A keyframe also needs none of the pictures missing before it.
+        if self.awaiting_keyframe || self.late_picture().is_some() {
+            let keyframe = self
                 .partial
                 .iter()
-                .find(|(_, frame)| frame.missing == 0 && is_keyframe(&frame.bytes))?;
-            self.next = u64::from(keyframe);
-            self.partial.retain(|&frame, _| frame >= keyframe);
-            self.awaiting_keyframe = false;
+                .find(|(_, frame)| frame.missing == 0 && is_keyframe(&frame.bytes));
+            if let Some((&keyframe, _)) = keyframe {
+                self.next = u64::from(keyframe);
+                self.partial.retain(|&frame, _| frame >= keyframe);
+                self.awaiting_keyframe = false;
+            }
         }
-        self.take_next()
+        if self.awaiting_keyframe { None } else { self.take_next() }
     }
 
     pub fn take_next(&mut self) -> Option<VideoFrame> {
@@ -497,6 +519,28 @@ mod tests {
                 bytes: frame,
             })
         );
+    }
+
+    #[test]
+    fn a_keyframe_plays_without_the_pictures_missing_before_it() {
+        let mut receiver = VideoFrameAssembler::default();
+        let mut arrive = |number, picture: &[u8]| {
+            for packet in frame_datagrams(number, u64::from(number), picture).unwrap() {
+                assert!(!receiver.insert_recovering(&packet).unwrap());
+            }
+            let played = std::iter::from_fn(|| receiver.take_next_recovering(|bytes| bytes[0] == 5));
+            let played: Vec<_> = played.map(|frame| frame.number).collect();
+            (played, receiver.late_picture())
+        };
+        assert_eq!(arrive(0, &[5]), (vec![0], None));
+        // Picture 1 is late, then complete. Picture 3 is lost.
+        assert_eq!(arrive(2, &[1]), (vec![], Some(1)));
+        assert_eq!(arrive(1, &[1]), (vec![1, 2], None));
+        assert_eq!(arrive(4, &[1]), (vec![], Some(3)));
+        assert_eq!(arrive(5, &[5]), (vec![5], None));
+        assert_eq!(arrive(3, &[1]), (vec![], None));
+        assert_eq!(arrive(6, &[1]), (vec![6], None));
+        assert_eq!(receiver.last_reordered(), Some(1));
     }
 
     #[test]

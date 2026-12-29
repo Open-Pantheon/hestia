@@ -364,7 +364,9 @@ Opus packets decoded through the direct GameStream audio path.
 #### Native keyframe feedback after a short outage
 
 The CLI and native probe schedule keyframe feedback when the frame
-assembler detects a gap or the decoder asks for a keyframe. Attachment
+assembler detects a gap or the decoder asks for a keyframe. A picture that
+is still incomplete 6 ms after a later one begins to arrive also counts.
+That wait doubles each time the picture was only reordered. Attachment
 still gives the initial request 500 ms, and subsequent requests respect
 the host's 250 ms floor and the receiver's 500 ms retry interval.
 
