@@ -27,7 +27,7 @@ mod receiver;
 
 pub use keyframe::KeyframeRequests;
 
-use crate::encoded::{ACTIVE_AUTH_INTERVAL, EncodedSender, LIVE_VIDEO_MAX_AGE};
+use crate::encoded::{ACTIVE_AUTH_INTERVAL, EncodedSender, KeyframeInFlight, LIVE_VIDEO_MAX_AGE};
 use crate::offer::MediaOffers;
 use crate::{DENIED, MEDIA_KEYFRAME, MediaTicket, READY, STATUS, UNSUPPORTED, media_claim, read_message, send_message};
 
@@ -35,6 +35,9 @@ pub const CONTROL_PATH: &str = "/hestia/control";
 const DEADLINE: Duration = Duration::from_secs(10);
 const CLOSE_GRACE: Duration = Duration::from_secs(2);
 const MAX_SESSIONS: usize = 16;
+/// Datagrams leave this buffer in order, so audio waits behind the video in it.
+/// One paced burst is enough to keep a fast link busy, and lasts 26 ms at 5 Mbps.
+const DATAGRAM_SEND_BUFFER: usize = 16 * 1024;
 const KEYFRAME_REQUEST_INTERVAL: Duration = Duration::from_millis(250);
 
 type Result<T> = std::result::Result<T, Box<dyn Error + Send + Sync>>;
@@ -217,7 +220,10 @@ impl Listener {
     }
 }
 
-pub(crate) fn bind_endpoint(local: SocketAddr, config: quinn::ServerConfig) -> std::io::Result<Endpoint> {
+pub(crate) fn bind_endpoint(local: SocketAddr, mut config: quinn::ServerConfig) -> std::io::Result<Endpoint> {
+    let mut transport = quinn::TransportConfig::default();
+    transport.datagram_send_buffer_size(DATAGRAM_SEND_BUFFER);
+    config.transport_config(Arc::new(transport));
     if local.is_ipv6() && local.ip().is_unspecified() {
         // Hermes uses the IPv6 wildcard for its dual-stack mode. Enable
         // mapped IPv4 explicitly so it also works with bindv6only set.
@@ -335,6 +341,7 @@ pub(crate) async fn send_authorized_media(
     // A claimed mirror can begin between keyframes.
     let keyframe_requested = sender.keyframe_request_flag();
     keyframe_requested.store(true, Ordering::Relaxed);
+    let keyframe_in_flight = KeyframeInFlight::default();
     let feedback_session = Session::from(native.clone());
     let input = crate::gamepad::serve(&feedback_session, sender.gamepad_offer(), || check(true));
     let feedback = async {
@@ -346,7 +353,9 @@ pub(crate) async fn send_authorized_media(
                 continue;
             }
             let now = Instant::now();
-            if now.duration_since(last_request) < KEYFRAME_REQUEST_INTERVAL {
+            if now.duration_since(last_request) < KEYFRAME_REQUEST_INTERVAL
+                || keyframe_in_flight.answers_request_at(now)
+            {
                 continue;
             }
             if !check(true) {
@@ -362,7 +371,7 @@ pub(crate) async fn send_authorized_media(
             native.close(1, b"media authorization ended");
             Ok(())
         }
-        result = sender.send_checked(native, repair, Some(LIVE_VIDEO_MAX_AGE), || check(false)) => {
+        result = sender.send_checked(native, repair, Some(LIVE_VIDEO_MAX_AGE), &keyframe_in_flight, || check(false)) => {
             match result {
                 Err(crate::Error::Message(error)) if error.kind() == std::io::ErrorKind::PermissionDenied => {
                     native.close(1, b"media authorization ended");
