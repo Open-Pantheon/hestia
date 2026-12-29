@@ -447,7 +447,7 @@ unsafe fn start_browser(
             };
             #[cfg(feature = "browser-websocket")]
             if let Some(websocket) = fallback {
-                let _ = listener.run_with_websocket(websocket, origin, policy, shutdown).await;
+                listener.run_with_websocket(websocket, origin, policy, shutdown).await;
                 return;
             }
             listener.run(origin, policy, shutdown).await;
