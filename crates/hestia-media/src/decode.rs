@@ -809,6 +809,8 @@ struct Shared {
     stats: Arc<DecodeStats>,
     /// End the stream at the first picture copied through CPU memory.
     strict_gpu_only: AtomicBool,
+    /// Whether to print queue and in-flight samples for held pictures.
+    held_debug: AtomicBool,
 }
 
 impl Shared {
@@ -856,6 +858,7 @@ impl DecodingSink {
                 ready: Condvar::new(),
                 stats: Arc::new(DecodeStats::default()),
                 strict_gpu_only: AtomicBool::new(false),
+                held_debug: AtomicBool::new(std::env::var_os("HESTIA_HELD_DEBUG").is_some()),
             }),
         }
     }
@@ -868,6 +871,11 @@ impl DecodingSink {
     /// decoding, reported through the failure handler with the reason.
     pub fn set_strict_gpu_only(&self, on: bool) {
         self.shared.strict_gpu_only.store(on, Ordering::Relaxed);
+    }
+
+    /// Enable or disable held-picture diagnostic samples.
+    pub fn set_held_debug(&self, on: bool) {
+        self.shared.held_debug.store(on, Ordering::Relaxed);
     }
 
     fn configure_decoder(&mut self, format: VideoFormat, width: u32, height: u32, fps: u32) -> Result<(), String> {
@@ -1056,7 +1064,7 @@ fn decode_loop(
     let mut governor = BacklogGovernor::new(fps);
     // Read once, not per picture: the debug line's queue/in-flight
     // samples are only taken when it is on.
-    let held_debug = std::env::var_os("HESTIA_HELD_DEBUG").is_some();
+    let held_debug = shared.held_debug.load(Ordering::Relaxed);
     // An error since the last reset, whatever became of its frame.
     let mut failed = false;
     loop {

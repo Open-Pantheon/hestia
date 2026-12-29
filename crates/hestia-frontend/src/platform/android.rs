@@ -19,6 +19,18 @@ pub(super) fn android_app() -> Option<android_activity::AndroidApp> {
     ANDROID_APP.read().unwrap().clone()
 }
 
+/// Held-picture diagnostics can be enabled on Android without relying on
+/// environment variables, which launcher-started processes do not inherit.
+/// The marker lives beside the app's reports, where adb can reach it.
+pub(crate) fn held_debug_active() -> bool {
+    if std::env::var_os("HESTIA_HELD_DEBUG").is_some() {
+        return true;
+    }
+    android_app()
+        .and_then(|app| app.external_data_path())
+        .is_some_and(|dir| dir.join("held_debug").exists())
+}
+
 /// Runs `f` with a JNI environment and the Activity, clearing any Java
 /// exception it leaves behind (a pending one would abort the next JNI call).
 pub(super) fn with_activity(

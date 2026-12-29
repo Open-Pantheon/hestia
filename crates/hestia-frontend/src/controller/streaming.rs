@@ -1100,6 +1100,8 @@ impl Controller {
             }),
         );
         sink.set_strict_gpu_only(launched.settings.strict_gpu_only);
+        #[cfg(target_os = "android")]
+        sink.set_held_debug(platform::held_debug_active());
         let decode = sink.stats();
         let (audio_sink, audio) = if view_only {
             (Box::<hestia_media::null::NullAudioSink>::default() as _, Arc::default())

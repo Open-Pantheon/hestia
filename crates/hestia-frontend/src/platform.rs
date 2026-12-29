@@ -27,7 +27,7 @@ pub use crate::desktop_pads::tester::{controller_tester_active, controller_teste
 pub(crate) use android::set_pointer_hidden;
 #[cfg(target_os = "android")]
 pub(crate) use android::{
-    compressed_audio_summary, display_supports_hdr10, hdr_display_luminance, stream_video_decoders,
+    compressed_audio_summary, display_supports_hdr10, hdr_display_luminance, held_debug_active, stream_video_decoders,
 };
 #[cfg(target_os = "android")]
 pub use android::{set_android_app, video_decoders};
