@@ -14,7 +14,7 @@ path = "src/main.rs"
 
 [features]
 default = ["openh264", "audio", "vaapi"]
-# Opt in to paired WebTransport H.264 with GameStream fallback.
+# Opt in to paired WebTransport video with GameStream fallback.
 webtransport-video = ["dep:hestia-webtransport", "dep:tokio"]
 # Build the same native transport with the video and stereo audio command options.
 webtransport-media = ["webtransport-video"]

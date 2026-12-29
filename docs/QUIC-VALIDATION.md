@@ -312,10 +312,10 @@ decoder input. Audible gap and A/V sync still need device playback tests.
 
 #### Opt-in video in the native CLI
 
-The regular `hestia stream` command can request a paired H.264 SDR
-WebTransport video offer with `--webtransport-video`. It routes one configured
-video sink across WebTransport and GameStream. Audio and control stay on
-GameStream.
+The regular `hestia stream` command can request a paired WebTransport
+video offer for 8-bit H.264 or HEVC with `--webtransport-video`. It routes
+one configured video sink across WebTransport and GameStream. Audio and
+control stay on GameStream.
 
 In the isolated paired replay, the feature submitted and decoded all 120
 pictures through WebTransport on the intact link. In a second launch at
@@ -339,10 +339,11 @@ counted 39 GameStream video frames.
 
 #### Opt-in stereo audio in the native CLI
 
-The `--webtransport-media` option requests H.264 SDR video and 5 ms stereo
-Opus. The existing audio output receives packets from one route at a time.
-When audio switches to the active GameStream session, the decoder resets
-Opus history with the same PCM output and queued samples.
+The `--webtransport-media` option routes 8-bit H.264 or HEVC video and 5 ms
+stereo Opus. Other formats stay on GameStream. The existing audio output
+receives packets from one route at a time. When audio switches to the active
+GameStream session, the decoder resets Opus history with the same PCM output
+and queued samples.
 
 In the software replay through a paced PulseAudio sink, a 700 ms QUIC cut
 at 101.1 ms mean RTT yielded 30 WebTransport and 60 GameStream picture
