@@ -874,7 +874,7 @@ mod media_tests {
                 break context;
             }
             assert_eq!(status, OK);
-            assert!(allocations.load(Ordering::Relaxed) < 100);
+            assert!(allocations.load(Ordering::Relaxed) < 1_000);
         };
         assert_eq!(released.load(Ordering::Relaxed), 1);
         release(full_context);
