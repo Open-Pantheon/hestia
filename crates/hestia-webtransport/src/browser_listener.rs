@@ -114,7 +114,7 @@ impl BrowserListener {
         origin: BrowserOrigin,
         authorize: impl Fn(&[u8; PUBLIC_KEY_LEN], SocketAddr) -> bool + Send + Sync + 'static,
         shutdown: impl Future<Output = ()>,
-    ) -> io::Result<()> {
+    ) {
         let authorize = Arc::new(authorize);
         let authorize_websocket = authorize.clone();
         let (stop_quic, quic_stopped) = tokio::sync::oneshot::channel();
@@ -137,21 +137,14 @@ impl BrowserListener {
             _ = &mut shutdown => {
                 let _ = stop_websocket.send(());
                 let _ = stop_quic.send(());
-                let ((), result) = tokio::join!(quic, websocket);
-                result
+                tokio::join!(quic, websocket);
             }
             _ = &mut quic => {
                 let _ = stop_websocket.send(());
-                websocket.await
+                websocket.await;
             }
-            result = &mut websocket => {
-                // Continue serving the primary endpoint when TCP accept fails.
-                tokio::select! {
-                    _ = &mut shutdown => { let _ = stop_quic.send(()); quic.await; }
-                    _ = &mut quic => {}
-                }
-                result
-            }
+            // The TCP listener runs until it is told to stop.
+            _ = &mut websocket => {}
         }
     }
 
