@@ -13,6 +13,15 @@ import sys
 
 from capture import read_timings
 
+# A sample must play this share of the pictures its frame rate and length call for.
+MIN_PICTURES = 0.8
+# Decoder errors, and drops, allowed as a share of the decoded pictures.
+MAX_DECODER_FAULTS = 0.01
+# What the CLI reports for a stream with every channel encrypted.
+ENCRYPTION = {
+    "video protection": "AES-GCM", "audio protection": "AES-CBC", "control protection": "AES-GCM",
+}
+
 
 def report_sections(text):
     sections = {}
@@ -170,7 +179,20 @@ def supports_webtransport_media(hestia):
     return "--webtransport-media" in result.stdout
 
 
-def pair_error(samples, expect_fallback, play_audio):
+def reported_settings(samples):
+    """The size, frame rate and bitrate in the reports, or None where they differ."""
+    found = [
+        [int(value) for value in re.findall(r"[0-9]+", f"{settings['resolution']} {settings['bitrate']}")]
+        for settings in (sample.get("configuration", {}) for sample in samples)
+        if {"resolution", "bitrate"} <= settings.keys()
+    ]
+    names = ("width", "height", "fps", "bitrate_kbps")
+    if not found:
+        return dict.fromkeys(names)
+    return {name: values[0] if len(set(values)) == 1 else None for name, values in zip(names, zip(*found))}
+
+
+def pair_error(samples, requested, expect_fallback, play_audio):
     baseline = samples["gamestream"]
     candidate = samples["webtransport"]
     if any(sample.get("error") for sample in samples.values()):
@@ -178,8 +200,8 @@ def pair_error(samples, expect_fallback, play_audio):
     earlier = baseline["configuration"]
     later = candidate["configuration"]
     mandatory = {
-        "resolution", "bitrate", "decoder", "video range", "audio",
-        "video protection", "audio protection", "control protection", "negotiated_audio",
+        "resolution", "bitrate", "decoder", "hardware decoding", "video range", "audio",
+        "negotiated_audio", *ENCRYPTION,
     }
     if (
         not mandatory <= earlier.keys()
@@ -188,6 +210,10 @@ def pair_error(samples, expect_fallback, play_audio):
         or earlier["audio"] != "Stereo"
     ):
         return "stream_settings_or_decoder_differ"
+    if any(requested[name] != value for name, value in reported_settings(samples.values()).items()):
+        return "requested_settings_not_used"
+    if any(earlier[channel] != cipher for channel, cipher in ENCRYPTION.items()):
+        return "encryption_missing"
     if baseline["resumed"] is None or baseline["resumed"] != candidate["resumed"]:
         return "launch_and_resume_differ"
     if baseline["video_route"] != "gamestream" or baseline["audio_route"] != "gamestream":
@@ -202,6 +228,16 @@ def pair_error(samples, expect_fallback, play_audio):
             return "gamestream_fallback_unobserved"
     elif routes != ["webtransport", "webtransport"]:
         return "webtransport_media_unavailable"
+    pictures = [sample["decoded_pictures"] for sample in samples.values()]
+    if not expect_fallback:
+        # Every stream starts on GameStream, so the decoder's count covers both routes.
+        pictures.append(candidate["webtransport_pictures"])
+    if min(pictures) < MIN_PICTURES * requested["fps"] * requested["seconds"]:
+        return "too_few_pictures"
+    for sample in samples.values():
+        faults = (sample["decoder_errors"], sample["decoder_drops"])
+        if None in faults or max(faults) > MAX_DECODER_FAULTS * sample["decoded_pictures"]:
+            return "decoder_errors_or_drops"
     return None
 
 
@@ -269,6 +305,10 @@ def main():
         command.append("--audio")
     if args.quit_after:
         command.append("--quit")
+    requested = {
+        "width": args.width, "height": args.height, "fps": args.fps,
+        "bitrate_kbps": args.bitrate, "seconds": args.seconds,
+    }
     routes = ("gamestream", "webtransport")
     trials = []
     for run in range(1, args.runs + 1):
@@ -277,14 +317,17 @@ def main():
             print(f"{run}/{args.runs} {route}", file=sys.stderr)
             options = ["--webtransport-media"] if route == "webtransport" else []
             samples[route] = capture_sample(command + options, data_dir / "reports", args.seconds, args.seconds + 60)
-        trials.append({"run": run, "samples": samples, "error": pair_error(samples, args.expect_fallback, args.audio)})
+        error = pair_error(samples, requested, args.expect_fallback, args.audio)
+        if error:
+            print(f"{run}/{args.runs} rejected: {error}", file=sys.stderr)
+        trials.append({"run": run, "samples": samples, "error": error})
     matched = [trial["samples"] for trial in trials if trial["error"] is None]
     json.dump({
         "route": args.route, "rtt_ms": args.rtt_ms,
         "client_revision": args.client_revision, "host_revision": args.host_revision,
         "expect_fallback": args.expect_fallback, "audio_playback": args.audio,
-        "seconds": args.seconds, "bitrate_kbps": args.bitrate,
-        "width": args.width, "height": args.height, "fps": args.fps,
+        "seconds": args.seconds, "requested": requested,
+        **reported_settings(sample for trial in trials for sample in trial["samples"].values()),
         "trials": trials, "matched_pairs": len(matched), "summary": summarize(matched),
     }, sys.stdout, indent=2, allow_nan=False)
     print()
