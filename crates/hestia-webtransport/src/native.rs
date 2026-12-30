@@ -38,6 +38,11 @@ const MAX_SESSIONS: usize = 16;
 /// Datagrams leave this buffer in order, so audio waits behind the video in it.
 /// One paced burst is enough to keep a fast link busy, and lasts 26 ms at 5 Mbps.
 const DATAGRAM_SEND_BUFFER: usize = 16 * 1024;
+/// Asked for by the client, as for GameStream video. A large picture arrives in one burst.
+const CLIENT_RECEIVE_BUFFER: usize = 8 << 20;
+/// A handshake packet is sent again after three times this value. Quinn's
+/// default resends after one second, later than a client waits to attach.
+const INITIAL_RTT: Duration = Duration::from_millis(100);
 const KEYFRAME_REQUEST_INTERVAL: Duration = Duration::from_millis(250);
 
 type Result<T> = std::result::Result<T, Box<dyn Error + Send + Sync>>;
@@ -46,8 +51,39 @@ type PairingCheck = dyn Fn(&[u8], Option<SocketAddr>) -> bool + Send + Sync;
 pub fn paired_client(local: SocketAddr, identity: &ClientIdentity, host_pin: &[u8]) -> Result<Client> {
     let mut tls = (*hestia_nvhttp::tls::client_config(identity, host_pin)?).clone();
     tls.alpn_protocols = vec![transport::ALPN.as_bytes().to_vec()];
-    let config = quinn::ClientConfig::new(Arc::new(QuicClientConfig::try_from(tls)?));
-    Ok(transport::Client::new(Endpoint::client(local)?, config).into())
+    let mut config = quinn::ClientConfig::new(Arc::new(QuicClientConfig::try_from(tls)?));
+    let mut transport = quinn::TransportConfig::default();
+    transport.initial_rtt(INITIAL_RTT);
+    config.transport_config(Arc::new(transport));
+    let endpoint = Endpoint::new(
+        quinn::EndpointConfig::default(),
+        None,
+        client_socket(local)?,
+        quinn::default_runtime().ok_or("no async runtime found")?,
+    )?;
+    Ok(transport::Client::new(endpoint, config).into())
+}
+
+fn client_socket(local: SocketAddr) -> std::io::Result<std::net::UdpSocket> {
+    let socket = socket2::Socket::new(socket2::Domain::for_address(local), socket2::Type::DGRAM, None)?;
+    if local.is_ipv6() {
+        // Reach mapped IPv4 addresses where the system allows it.
+        let _ = socket.set_only_v6(false);
+    }
+    match socket
+        .set_recv_buffer_size(CLIENT_RECEIVE_BUFFER)
+        .and_then(|()| socket.recv_buffer_size())
+    {
+        // Linux grants up to net.core.rmem_max and reports twice the usable size.
+        Ok(granted) => log::info!(
+            "WebTransport receive buffer: {} KiB, asked for {} KiB",
+            granted / 1024,
+            CLIENT_RECEIVE_BUFFER / 1024
+        ),
+        Err(error) => log::warn!("could not enlarge the WebTransport receive buffer: {error}"),
+    }
+    socket.bind(&local.into())?;
+    Ok(socket.into())
 }
 
 /// Connect to the UDP endpoint authorized by the host's paired HTTPS response.
@@ -223,6 +259,7 @@ impl Listener {
 pub(crate) fn bind_endpoint(local: SocketAddr, mut config: quinn::ServerConfig) -> std::io::Result<Endpoint> {
     let mut transport = quinn::TransportConfig::default();
     transport.datagram_send_buffer_size(DATAGRAM_SEND_BUFFER);
+    transport.initial_rtt(INITIAL_RTT);
     config.transport_config(Arc::new(transport));
     if local.is_ipv6() && local.ip().is_unspecified() {
         // Hermes uses the IPv6 wildcard for its dual-stack mode. Enable
@@ -396,5 +433,18 @@ pub(crate) async fn send_authorized_media(
             native.close(1, b"media receiver stopped responding");
             Ok(())
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn the_client_enlarges_its_receive_buffer() {
+        let local = SocketAddr::from((std::net::Ipv4Addr::LOCALHOST, 0));
+        let receive_buffer = |socket: &std::net::UdpSocket| socket2::SockRef::from(socket).recv_buffer_size().unwrap();
+        let default = std::net::UdpSocket::bind(local).unwrap();
+        assert!(receive_buffer(&client_socket(local).unwrap()) > receive_buffer(&default));
     }
 }

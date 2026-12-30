@@ -840,6 +840,7 @@ version = "0.1.0"
 dependencies = [
  "hestia-crypto",
  "hestia-nvhttp",
+ "log",
  "quinn",
  "rind-rustls",
  "ring",

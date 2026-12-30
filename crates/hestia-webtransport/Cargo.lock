@@ -619,6 +619,7 @@ dependencies = [
  "futures-util",
  "hestia-crypto",
  "hestia-nvhttp",
+ "log",
  "qmux",
  "quinn",
  "rind-rustls",
