@@ -123,6 +123,7 @@ impl StreamSession {
         let queued_fec_reports = Arc::new(std::sync::atomic::AtomicUsize::new(0));
         let queued_fec = queued_fec_reports.clone();
         let round_trip = Arc::new(RoundTrip::default());
+        let other_route = video_sink.other_route();
         let video = VideoReceiver::start_with_events(
             VideoConfig {
                 report_fec: negotiated.supports_fec_status,
@@ -379,6 +380,11 @@ impl StreamSession {
                             return;
                         }
                         if last_stats.elapsed() >= STATS_INTERVAL {
+                            // While the other route plays, losses here do not touch the picture.
+                            let other_route_played = other_route
+                                .as_ref()
+                                .and_then(|other| other.last_picture())
+                                .is_some_and(|at| at > last_stats);
                             let interval_ms = last_stats.elapsed().as_millis() as u32;
                             last_stats = Instant::now();
                             // FEC status reports say nothing about frames that
@@ -393,7 +399,7 @@ impl StreamSession {
                             last_lost_reported = lost;
                             let packets = counters.packets.load(Ordering::Relaxed);
                             let per_frame = if frames > 0 { packets / frames.max(1) } else { 0 };
-                            if lost_delta > 0 {
+                            if lost_delta > 0 && !other_route_played {
                                 let count = lost_delta.saturating_mul(per_frame.max(1)) as u32;
                                 if let Err(e) = control.report_loss_stats(
                                     count,
@@ -442,6 +448,7 @@ impl StreamSession {
                                 };
                                 if let Some(change) = sample
                                     .for_second(frames_delta, packets_delta)
+                                    .filter(|_| !other_route_played)
                                     .and_then(|sample| controller.tick(&sample))
                                 {
                                     info!(
@@ -559,6 +566,7 @@ impl Drop for StreamSession {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::media_route::OtherRoute;
     use crate::mock_host::MockHost;
     use crate::sink::{AudioFormat, EncodedFrame, SubmitResult, VideoCodec, VideoFormat};
     use std::sync::Mutex;
@@ -956,6 +964,63 @@ mod tests {
         };
         session.stop();
         assert!(asked < start, "{asked} of {start} kbps");
+    }
+
+    #[test]
+    fn losses_on_an_unused_copy_keep_the_adaptive_bitrate() {
+        struct TwoRoutes(Option<Arc<OtherRoute>>);
+        impl VideoSink for TwoRoutes {
+            fn setup(&mut self, _: VideoFormat, _: u32, _: u32, _: u32) -> Result<(), String> {
+                Ok(())
+            }
+            fn other_route(&self) -> Option<Arc<OtherRoute>> {
+                self.0.clone()
+            }
+            fn submit(&mut self, _: EncodedFrame) -> SubmitResult {
+                SubmitResult::Ok
+            }
+        }
+
+        let key = [0x14; 16];
+        let start = |other_route| {
+            // A frame every 5 ms, and one lost every 100 ms.
+            let frames = (0..4000)
+                .map(|i| if i % 20 == 19 { Vec::new() } else { frame(i, 300) })
+                .collect();
+            let host = MockHost::stall_video(key, frames, 1392);
+            let mut config = test_config(&host, key);
+            config.bitrate_kbps = 0;
+            let session = StreamSession::start(
+                config,
+                Box::new(TwoRoutes(other_route)),
+                Box::new(NoAudio),
+                Arc::new(Events(Mutex::default())),
+            )
+            .expect("session starts");
+            (host, session)
+        };
+        let sent = |host: &MockHost, kind| {
+            let messages = host.control_messages.lock().unwrap();
+            messages.iter().filter(|(ty, _)| *ty == kind).count()
+        };
+
+        let other_route = Arc::new(OtherRoute::default());
+        other_route.played(true, Instant::now());
+        let (unused, on_other_route) = start(Some(other_route.clone()));
+        let (host, session) = start(None);
+        let deadline = Instant::now() + Duration::from_secs(15);
+        while sent(&host, crate::control::PT_BITRATE) == 0 {
+            assert!(Instant::now() < deadline, "the rate should have been lowered");
+            other_route.played(false, Instant::now());
+            std::thread::sleep(Duration::from_millis(10));
+        }
+        session.stop();
+        assert!(sent(&host, crate::control::PT_LOSS_STATS) > 5);
+        let lost = &on_other_route.video_counters().unwrap().lost_frames;
+        assert!(lost.load(Ordering::Relaxed) > 50);
+        on_other_route.stop();
+        assert_eq!(sent(&unused, crate::control::PT_BITRATE), 0);
+        assert_eq!(sent(&unused, crate::control::PT_LOSS_STATS), 0);
     }
 
     #[test]

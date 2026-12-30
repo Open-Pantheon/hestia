@@ -23,6 +23,7 @@ use hestia_crypto::stream::{GCM_TAG_LEN, gcm_decrypt_in_place, gcm_session};
 use log::{debug, info, warn};
 
 use crate::fec;
+use crate::media_route::VIDEO_TIMEOUT;
 use crate::pool::{BufferPool, PooledBytes};
 use crate::sink::{EncodedFrame, KeyframeCause, KeyframeRequester, SubmitResult, VideoCodec, VideoFormat, VideoSink};
 
@@ -694,6 +695,20 @@ impl FrameAssembler {
         self.stats.max_reorder_window_us = self.stats.max_reorder_window_us.max(us);
     }
 
+    /// Continues at `frame` once a keyframe comes, without counting what the
+    /// other route played alone as lost. Returns whether anything was skipped.
+    fn skip_to(&mut self, frame: u32) -> bool {
+        if !self.next_frame.is_some_and(|next| frame_before(next, frame)) {
+            return false;
+        }
+        for mut skipped in self.pending.drain(..) {
+            Self::recycle_blocks(&mut skipped.blocks, &mut self.shard_pool);
+        }
+        self.next_frame = Some(frame);
+        self.wait_for_keyframe();
+        true
+    }
+
     fn mark_lost(&mut self, count: u32, out: &mut Vec<AssemblerOutput>) {
         self.stats.lost_frames += u64::from(count);
         if self.codec == VideoCodec::PyroWave {
@@ -1306,6 +1321,8 @@ enum VideoInactivity {
 struct VideoActivity {
     started: Instant,
     last_packet: Option<Instant>,
+    /// When the other route last played a picture, if there is one.
+    other_picture: Option<Instant>,
     probed: bool,
 }
 
@@ -1314,6 +1331,7 @@ impl VideoActivity {
         Self {
             started,
             last_packet: None,
+            other_picture: None,
             probed: false,
         }
     }
@@ -1325,8 +1343,21 @@ impl VideoActivity {
         self.probed = false;
     }
 
+    fn other_route_played(&mut self, at: Instant) {
+        if self.other_picture.replace(at) != Some(at) {
+            self.probed = false;
+        }
+    }
+
+    /// Whether the other route went on after the last packet here.
+    fn paused(&self) -> bool {
+        self.last_packet
+            .zip(self.other_picture)
+            .is_some_and(|(packet, other)| other.saturating_duration_since(packet) >= VIDEO_TIMEOUT)
+    }
+
     fn inactivity(&mut self, now: Instant) -> Option<VideoInactivity> {
-        let Some(last) = self.last_packet else {
+        let Some(last) = self.last_packet.max(self.other_picture) else {
             return (now.duration_since(self.started) >= FIRST_DATA_TIMEOUT)
                 .then_some(VideoInactivity::WaitingForFirstPacket);
         };
@@ -1356,13 +1387,14 @@ impl DecoderRequests {
             KeyframeCause::Error => &self.error,
             KeyframeCause::Backlog => &self.backlog,
         }
-        .store(true, Ordering::Relaxed);
+        .store(true, Ordering::Release);
     }
 
-    /// Takes both: one keyframe answers them, at the error's pace.
+    /// Takes both: one keyframe answers them, at the error's pace. Acquire, so
+    /// that the keyframe a request is about is visible too.
     fn take(&self) -> Option<KeyframeCause> {
-        let error = self.error.swap(false, Ordering::Relaxed);
-        let backlog = self.backlog.swap(false, Ordering::Relaxed);
+        let error = self.error.swap(false, Ordering::Acquire);
+        let backlog = self.backlog.swap(false, Ordering::Acquire);
         if error {
             Some(KeyframeCause::Error)
         } else {
@@ -1648,6 +1680,10 @@ fn receive_loop(
     };
     let mut check_dolby_vision = cfg.hevc_dolby_vision;
     let mut idr = IdrRequests::default();
+    let other_route = sink.other_route();
+    let mut other_keyframe = None;
+    // This copy needs a keyframe, but the other route still plays without one.
+    let mut held_back = false;
     // Packet and byte totals accumulate here and reach the shared counters on
     // a cadence (see PUBLISH_*), not once per datagram.
     let mut packet_run = 0u64;
@@ -1665,7 +1701,19 @@ fn receive_loop(
         {
             idr.note_timing(&counters.recovery);
         }
-        if let Some(cause) = decoder_wants_idr.take()
+        // Taken before the keyframe is read: a request about a keyframe that
+        // comes in between must not count as answered by it.
+        let decoder_request = decoder_wants_idr.take();
+        // Looked at before the request is handled: it may be about this keyframe.
+        let keyframe = other_route.as_ref().and_then(|other| other.last_keyframe());
+        if keyframe != other_keyframe {
+            other_keyframe = keyframe;
+            if idr.pending_since.is_none_or(|asked| keyframe > Some(asked)) {
+                idr.keyframe_arrived();
+                held_back |= assembler.waiting_for_idr;
+            }
+        }
+        if let Some(cause) = decoder_request
             && cfg.format.codec != VideoCodec::PyroWave
         {
             assembler.wait_for_keyframe();
@@ -1715,6 +1763,11 @@ fn receive_loop(
         } else {
             None
         };
+        let mut other_plays = false;
+        if let Some(at) = other_route.as_ref().and_then(|other| other.last_picture()) {
+            activity.other_route_played(at);
+            other_plays = now.saturating_duration_since(at) < VIDEO_TIMEOUT;
+        }
         // One clock reading per turn, shared by expiry, the assembler and the
         // idle checks; `Instant::now()` is a syscall on some platforms and this
         // loop runs once per datagram.
@@ -1723,6 +1776,9 @@ fn receive_loop(
             if let Some((packet, info)) =
                 packet.and_then(|packet| assembler.packet_info(packet).map(|info| (packet, info)))
             {
+                if activity.paused() {
+                    held_back |= assembler.skip_to(info.frame);
+                }
                 activity.received(now);
                 outputs.extend(assembler.add_shard(packet, info, now));
             }
@@ -1755,6 +1811,8 @@ fn receive_loop(
             match output {
                 AssemblerOutput::FecStatus(status) => emit(VideoFeedback::FecStatus(status)),
                 AssemblerOutput::KeyframeLost(first_packet) => idr.keyframe_lost(first_packet),
+                // The first picture can't wait: a fallback needs to have seen one.
+                AssemblerOutput::NeedIdr if other_plays && first_frame => held_back = true,
                 AssemblerOutput::NeedIdr => {
                     if let Some(reason) = idr.want(now, IdrReason::Loss) {
                         counters.recovery.request(reason, idr.loss_detected_at, emit);
@@ -1782,6 +1840,7 @@ fn receive_loop(
                     counters.frames.fetch_add(1, Ordering::Relaxed);
                     counters.last_good_frame.store(frame.frame, Ordering::Relaxed);
                     if frame.keyframe {
+                        held_back = false;
                         let (request, loss) = idr.keyframe_arrived();
                         recovered_loss = loss.or(recovered_loss);
                         if let Some(request) = request {
@@ -1818,6 +1877,13 @@ fn receive_loop(
         if let Some(cause) = gate.waiting() {
             assembler.wait_for_keyframe();
             if let Some(reason) = idr.want(Instant::now(), cause.into()) {
+                counters.recovery.request(reason, idr.loss_detected_at, emit);
+            }
+        }
+        // Without packets here, a keyframe couldn't arrive either.
+        if held_back && !other_plays && activity.last_packet == Some(now) {
+            held_back = false;
+            if let Some(reason) = idr.want(now, IdrReason::Loss) {
                 counters.recovery.request(reason, idr.loss_detected_at, emit);
             }
         }
@@ -2239,6 +2305,32 @@ mod tests {
         );
         assert_eq!(
             watchdog.inactivity(recovered + VIDEO_STALL_TIMEOUT),
+            Some(VideoInactivity::Stalled)
+        );
+    }
+
+    #[test]
+    fn video_inactivity_counts_the_other_route() {
+        let start = Instant::now();
+        let mut watchdog = VideoActivity::new(start);
+        for second in 0..20 {
+            let now = start + Duration::from_secs(second);
+            watchdog.other_route_played(now);
+            assert_eq!(watchdog.inactivity(now + Duration::from_secs(1)), None);
+        }
+        // Both routes are silent from here on.
+        let last = start + Duration::from_secs(19);
+        for _ in 0..3 {
+            watchdog.other_route_played(last);
+        }
+        assert_eq!(
+            watchdog.inactivity(last + VIDEO_STALL_PROBE),
+            Some(VideoInactivity::Probe)
+        );
+        watchdog.other_route_played(last);
+        assert_eq!(watchdog.inactivity(last + VIDEO_STALL_PROBE), None);
+        assert_eq!(
+            watchdog.inactivity(last + VIDEO_STALL_TIMEOUT),
             Some(VideoInactivity::Stalled)
         );
     }
@@ -3152,6 +3244,7 @@ mod tests {
 #[cfg(test)]
 mod receive_tests {
     use super::*;
+    use crate::media_route::OtherRoute;
 
     #[test]
     fn batch_reader_sees_every_datagram() {
@@ -3178,11 +3271,21 @@ mod receive_tests {
         assert_eq!(seen, vec![0, 1, 2, 3, 4]);
     }
 
-    struct NullSink;
+    #[derive(Default)]
+    struct NullSink {
+        other_route: Option<Arc<OtherRoute>>,
+        requester: Arc<std::sync::OnceLock<KeyframeRequester>>,
+    }
 
     impl VideoSink for NullSink {
         fn setup(&mut self, _: VideoFormat, _: u32, _: u32, _: u32) -> Result<(), String> {
             Ok(())
+        }
+        fn attach_keyframe_requester(&mut self, requester: KeyframeRequester) {
+            let _ = self.requester.set(requester);
+        }
+        fn other_route(&self) -> Option<Arc<OtherRoute>> {
+            self.other_route.clone()
         }
         fn submit(&mut self, _: EncodedFrame) -> SubmitResult {
             SubmitResult::Ok
@@ -3193,7 +3296,9 @@ mod receive_tests {
 
     /// A running receiver, the host's socket and the address to send to, and
     /// what the receiver reported when.
-    fn start_receiver() -> (
+    fn start_receiver(
+        sink: NullSink,
+    ) -> (
         VideoReceiver,
         UdpSocket,
         SocketAddr,
@@ -3222,7 +3327,7 @@ mod receive_tests {
             show_through_loss: false,
         };
         let (events, reported) = std::sync::mpsc::channel();
-        let receiver = VideoReceiver::start_with_events(cfg, Box::new(NullSink), move |event| {
+        let receiver = VideoReceiver::start_with_events(cfg, Box::new(sink), move |event| {
             let _ = events.send((Instant::now(), event));
         })
         .unwrap();
@@ -3237,7 +3342,7 @@ mod receive_tests {
 
     #[test]
     fn a_lost_answer_is_requested_again_before_the_retry_time() {
-        let (receiver, host, to, reported) = start_receiver();
+        let (receiver, host, to, reported) = start_receiver(NullSink::default());
         let requested = || loop {
             let (at, event) = reported.recv_timeout(Duration::from_secs(5)).unwrap();
             if matches!(event, VideoFeedback::NeedIdr { .. }) {
@@ -3257,5 +3362,147 @@ mod receive_tests {
         assert_eq!(recovery.loss_requests.load(Ordering::Relaxed), 1);
         assert_eq!(recovery.retries.load(Ordering::Relaxed), 1);
         receiver.stop();
+    }
+
+    /// A receiver whose other route has just played a picture.
+    struct TwoRoutes {
+        receiver: VideoReceiver,
+        host: UdpSocket,
+        to: SocketAddr,
+        reported: std::sync::mpsc::Receiver<(Instant, VideoFeedback)>,
+        other_route: Arc<OtherRoute>,
+        requester: Arc<std::sync::OnceLock<KeyframeRequester>>,
+    }
+
+    impl TwoRoutes {
+        fn start() -> Self {
+            let other_route = Arc::new(OtherRoute::default());
+            let requester = Arc::default();
+            let (receiver, host, to, reported) = start_receiver(NullSink {
+                other_route: Some(other_route.clone()),
+                requester: Arc::clone(&requester),
+            });
+            other_route.played(true, Instant::now());
+            Self {
+                receiver,
+                host,
+                to,
+                reported,
+                other_route,
+                requester,
+            }
+        }
+
+        fn send(&self, number: u32, idr: bool) {
+            for packet in frame(number, 500, idr) {
+                self.host.send_to(&packet, self.to).unwrap();
+            }
+        }
+
+        /// Plays a picture over the other route every 10 ms.
+        fn play_other_route(&self, time: Duration) {
+            let end = Instant::now() + time;
+            while Instant::now() < end {
+                self.other_route.played(false, Instant::now());
+                std::thread::sleep(Duration::from_millis(10));
+            }
+        }
+
+        /// When a keyframe was asked for since the last call.
+        fn requests(&self) -> Vec<Instant> {
+            self.reported
+                .try_iter()
+                .filter(|(_, event)| matches!(event, VideoFeedback::NeedIdr { .. }))
+                .map(|(at, _)| at)
+                .collect()
+        }
+    }
+
+    #[test]
+    fn a_loss_waits_for_a_keyframe_request_until_the_other_route_stops() {
+        for ended in [false, true] {
+            let routes = TwoRoutes::start();
+            routes.send(1, true);
+            routes.send(3, false);
+            routes.play_other_route(Duration::from_millis(400));
+            assert_eq!(routes.requests(), [], "the other route still played");
+
+            let stopped = Instant::now();
+            if ended {
+                routes.other_route.ended();
+            }
+            for number in 4..40 {
+                routes.send(number, false);
+                std::thread::sleep(Duration::from_millis(10));
+            }
+            let requests = routes.requests();
+            assert_eq!(requests.len(), 1, "{requests:?}");
+            let waited = requests[0] - stopped;
+            let limit = if ended { Duration::ZERO } else { VIDEO_TIMEOUT };
+            assert!(waited < limit + Duration::from_millis(100), "{waited:?}");
+            routes.receiver.stop();
+        }
+    }
+
+    #[test]
+    fn a_missing_first_picture_is_asked_for_at_once() {
+        let routes = TwoRoutes::start();
+        routes.send(2, false);
+        routes.play_other_route(Duration::from_millis(100));
+        assert_eq!(routes.requests().len(), 1);
+        routes.receiver.stop();
+    }
+
+    #[test]
+    fn a_keyframe_on_the_other_route_answers_the_decoder() {
+        let routes = TwoRoutes::start();
+        let ask = || routes.requester.get().unwrap().request(KeyframeCause::Error);
+        ask();
+        routes.play_other_route(Duration::from_millis(50));
+        routes.other_route.played(true, Instant::now());
+        routes.play_other_route(IdrRequests::RETRY * 2);
+        assert_eq!(routes.requests().len(), 1);
+
+        // The decoder drops everything until it gets a keyframe, so a lost one
+        // has to be asked for again.
+        ask();
+        routes.play_other_route(IdrRequests::RETRY * 3 / 2);
+        assert_eq!(routes.requests().len(), 2);
+        routes.receiver.stop();
+    }
+
+    #[test]
+    fn a_bad_keyframe_on_the_other_route_does_not_answer_its_own_error() {
+        let routes = TwoRoutes::start();
+        let ask = || routes.requester.get().unwrap().request(KeyframeCause::Error);
+        ask();
+        for _ in 0..2 {
+            routes.play_other_route(Duration::from_millis(50));
+            assert_eq!(routes.requests().len(), 1);
+            routes.other_route.played(true, Instant::now());
+            ask();
+            routes.play_other_route(IdrRequests::MIN_GAP * 3);
+        }
+        assert_eq!(routes.requests().len(), 1);
+        routes.receiver.stop();
+    }
+
+    #[test]
+    fn pictures_sent_over_the_other_route_alone_are_not_lost() {
+        let routes = TwoRoutes::start();
+        for number in 1..4 {
+            routes.send(number, number == 1);
+        }
+        routes.play_other_route(VIDEO_TIMEOUT * 2);
+        routes.send(3_604, false);
+        routes.play_other_route(Duration::from_millis(50));
+        routes.send(3_605, true);
+        routes.play_other_route(PUBLISH_INTERVAL * 3);
+        assert_eq!(routes.requests(), []);
+        let counters = &routes.receiver.counters;
+        assert_eq!(counters.lost_frames.load(Ordering::Relaxed), 0);
+        assert_eq!(counters.dropped_waiting_idr.load(Ordering::Relaxed), 1);
+        assert_eq!(counters.last_good_frame.load(Ordering::Relaxed), 3_605);
+        routes.receiver.stop();
     }
 }

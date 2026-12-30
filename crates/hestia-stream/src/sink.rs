@@ -6,6 +6,8 @@ use std::fmt;
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
+use crate::media_route::OtherRoute;
+
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum VideoCodec {
     H264,
@@ -187,6 +189,11 @@ pub trait VideoSink: Send {
     fn attach_hdr_metadata(&mut self, _source: HdrMetadataSource) {}
     /// Reports a permanent sink failure from the decoder thread.
     fn attach_failure_handler(&mut self, _handler: Box<dyn Fn(String) + Send>) {}
+    /// A second route that feeds the same decoder. While it plays, the session
+    /// goes on without video of its own.
+    fn other_route(&self) -> Option<Arc<OtherRoute>> {
+        None
+    }
     fn submit(&mut self, frame: EncodedFrame) -> SubmitResult;
     fn cleanup(&mut self) {}
 }
