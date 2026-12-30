@@ -50,6 +50,7 @@ impl MockHost {
     }
 
     /// Stops sending video after the given frames while audio and ENet continue.
+    /// An empty frame is lost on the way.
     pub fn stall_video(key: [u8; 16], frames: Vec<Vec<u8>>, packet_size: usize) -> Self {
         Self::spawn(Ipv4Addr::LOCALHOST.into(), key, frames, packet_size, false, None, false)
     }
@@ -359,7 +360,8 @@ impl MockHost {
                     }
                     let packets = crate::video::packetize(i as u32 + 1, frame, packet_size, 20, seq, i == 0);
                     seq = seq.wrapping_add(packets.len() as u16);
-                    for (n, p) in packets.iter().enumerate() {
+                    let sent = if frame.is_empty() { &[] } else { &packets[..] };
+                    for (n, p) in sent.iter().enumerate() {
                         // Lose one data packet per frame; FEC must cover it.
                         if n == 1 {
                             continue;

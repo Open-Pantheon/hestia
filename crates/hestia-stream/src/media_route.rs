@@ -2,11 +2,12 @@
 
 use std::collections::VecDeque;
 use std::hash::{DefaultHasher, Hash, Hasher};
+use std::sync::atomic::{AtomicU64, Ordering};
 use std::time::{Duration, Instant};
 
 use crate::sink::EncodedFrame;
 
-const VIDEO_TIMEOUT: Duration = Duration::from_millis(250);
+pub(crate) const VIDEO_TIMEOUT: Duration = Duration::from_millis(250);
 /// How long the mirror may take to deliver a picture GameStream already has.
 /// Half the timeout, so a failed mirror still falls back when that passes,
 /// unless pictures are 250 ms or more apart.
@@ -260,6 +261,56 @@ impl VideoRoute {
             Self::Starting(_) | Self::CatchingUp(..) | Self::WebTransport(_) => *self = Self::FallbackPending,
             _ => {}
         }
+    }
+}
+
+/// When a route outside the GameStream session last gave the decoder a picture
+/// and a keyframe. The session reads it for every video packet, so it takes no
+/// lock.
+#[derive(Debug)]
+pub struct OtherRoute {
+    created: Instant,
+    /// Microseconds since `created`; 0 is never.
+    picture: AtomicU64,
+    keyframe: AtomicU64,
+}
+
+impl Default for OtherRoute {
+    fn default() -> Self {
+        Self {
+            created: Instant::now(),
+            picture: AtomicU64::new(0),
+            keyframe: AtomicU64::new(0),
+        }
+    }
+}
+
+impl OtherRoute {
+    /// Call this only for pictures handed to the decoder, not for skipped ones.
+    pub fn played(&self, keyframe: bool, now: Instant) {
+        let at = (now.saturating_duration_since(self.created).as_micros() as u64).max(1);
+        if keyframe {
+            self.keyframe.store(at, Ordering::Relaxed);
+        }
+        self.picture.store(at, Ordering::Relaxed);
+    }
+
+    /// No more pictures will come, so GameStream is needed at once.
+    pub fn ended(&self) {
+        self.picture.store(0, Ordering::Relaxed);
+    }
+
+    pub fn last_picture(&self) -> Option<Instant> {
+        self.time(&self.picture)
+    }
+
+    pub(crate) fn last_keyframe(&self) -> Option<Instant> {
+        self.time(&self.keyframe)
+    }
+
+    fn time(&self, at: &AtomicU64) -> Option<Instant> {
+        let at = at.load(Ordering::Relaxed);
+        (at != 0).then(|| self.created + Duration::from_micros(at))
     }
 }
 

@@ -7,7 +7,7 @@ use std::time::{Duration, Instant};
 use hestia_core::nvhttp::NvHttpClient;
 use hestia_core::nvhttp::launch::WebTransportMediaOffer;
 use hestia_core::report::StreamReport;
-use hestia_core::stream::media_route::{AudioHandoff, Route, VideoAction, VideoRoute};
+use hestia_core::stream::media_route::{AudioHandoff, OtherRoute, Route, VideoAction, VideoRoute};
 use hestia_core::stream::sink::HdrMetadataSource;
 use hestia_core::stream::video::is_keyframe_bitstream;
 use hestia_core::stream::{
@@ -46,6 +46,8 @@ fn lock<T>(shared: &Mutex<T>) -> MutexGuard<'_, T> {
 struct RoutedVideo {
     sink: Box<dyn VideoSink>,
     route: VideoRoute,
+    /// Tells the GameStream session when WebTransport plays.
+    mirror: Arc<OtherRoute>,
     mirror_frames: u32,
     repaired_fragments: u64,
     game_frames: u32,
@@ -67,6 +69,9 @@ impl RoutedVideo {
             VideoAction::Skip => return SubmitResult::Ok,
             VideoAction::RequestKeyframe => return SubmitResult::NeedKeyframe(KeyframeCause::Error),
             VideoAction::Decode => {}
+        }
+        if source == Route::WebTransport {
+            self.mirror.played(frame.keyframe, now);
         }
         match source {
             Route::WebTransport if self.mirror_frames == 0 => self.start_frames = self.game_frames,
@@ -129,6 +134,10 @@ impl VideoSink for GameVideo {
 
     fn attach_failure_handler(&mut self, handler: Box<dyn Fn(String) + Send>) {
         lock(&self.video).sink.attach_failure_handler(handler);
+    }
+
+    fn other_route(&self) -> Option<Arc<OtherRoute>> {
+        Some(lock(&self.video).mirror.clone())
     }
 
     fn submit(&mut self, frame: EncodedFrame) -> SubmitResult {
@@ -264,6 +273,7 @@ impl MirrorPlayback {
         let video = Arc::new(Mutex::new(RoutedVideo {
             sink,
             route: VideoRoute::new(true),
+            mirror: Arc::default(),
             mirror_frames: 0,
             repaired_fragments: 0,
             game_frames: 0,
@@ -315,7 +325,9 @@ impl MirrorPlayback {
                 if let Err(error) = result {
                     log::warn!("WebTransport media switched to GameStream: {error}");
                 }
-                lock(&worker_video).route.mirror_ended();
+                let mut video = lock(&worker_video);
+                video.route.mirror_ended();
+                video.mirror.ended();
             });
         let thread = match thread {
             Ok(thread) => Some(thread),
@@ -569,6 +581,7 @@ mod tests {
     use std::sync::atomic::{AtomicBool, Ordering};
 
     use hestia_core::stream::media_route::OnMirror;
+    use hestia_core::stream::video::{VideoConfig, VideoFeedback, VideoReceiver};
     use hestia_crypto::ClientIdentity;
     use hestia_webtransport::encoded::{EncodedSource, EnqueueError};
     use hestia_webtransport::media::MAX_DATAGRAM_BYTES;
@@ -643,6 +656,7 @@ mod tests {
             video: Arc::new(Mutex::new(RoutedVideo {
                 sink: Box::new(NullVideo),
                 route: VideoRoute::WebTransport(OnMirror::new(last)),
+                mirror: Arc::default(),
                 mirror_frames: 1,
                 repaired_fragments: 0,
                 game_frames: 0,
@@ -1312,5 +1326,62 @@ mod tests {
         lock(&mirror.playback.video).route = VideoRoute::GameStream;
         tokio::time::sleep(Duration::from_secs(1)).await;
         assert!(mirror.is_open());
+    }
+
+    #[tokio::test]
+    async fn webtransport_keeps_the_session_while_gamestream_video_is_blocked() {
+        let mut mirror = start_mirror(H264, OPEN, Box::new(NullVideo), Box::new(NullAudio)).await;
+        let host = UdpSocket::bind((Ipv4Addr::LOCALHOST, 0)).await.unwrap();
+        let config = VideoConfig {
+            report_fec: false,
+            remote: host.local_addr().unwrap(),
+            local: None,
+            ping_payload: None,
+            packet_size: 1392,
+            format: H264,
+            hdr10plus: false,
+            hevc_dolby_vision: false,
+            width: 1280,
+            height: 720,
+            fps: 60,
+            decrypt_key: None,
+            round_trip: Arc::default(),
+            show_through_loss: false,
+        };
+        let sink = std::mem::replace(&mut mirror.video, Box::new(NullVideo));
+        let (feedback, reported) = std::sync::mpsc::channel();
+        let receiver = VideoReceiver::start(config, sink, feedback).unwrap();
+        let (_, client) = host.recv_from(&mut [0; 64]).await.unwrap();
+        // One of the two packets of GameStream's first picture, and no more.
+        let mut packet = [0; 64];
+        packet[0] = 0x90;
+        packet[20] = 1;
+        packet[24] = 0x5;
+        packet[28..32].copy_from_slice(&(2u32 << 22).to_le_bytes());
+        host.send_to(&packet, client).await.unwrap();
+
+        let start = Instant::now();
+        let mut number = 0;
+        while start.elapsed() < Duration::from_secs(8) {
+            let _ = mirror.send_mirror(number);
+            tokio::time::sleep(Duration::from_millis(50)).await;
+            number += 1;
+        }
+        assert!(mirror.mirror_frames() > 100);
+        assert_eq!(reported.try_iter().collect::<Vec<_>>(), []);
+
+        // Without pictures on either route, the session still ends.
+        let stopped = Instant::now();
+        let ended = loop {
+            let mut events = reported.try_iter();
+            if let Some(event) = events.find(|event| !matches!(event, VideoFeedback::NeedIdr { .. })) {
+                break event;
+            }
+            assert!(stopped.elapsed() < Duration::from_secs(7), "still waiting for video");
+            tokio::time::sleep(Duration::from_millis(20)).await;
+        };
+        assert_eq!(ended, VideoFeedback::VideoStalled);
+        assert!(stopped.elapsed() > Duration::from_secs(5), "{:?}", stopped.elapsed());
+        receiver.stop();
     }
 }
