@@ -535,6 +535,63 @@ jobs:
         working-directory: tools/webtransport-control-spike/browser
         run: python3 -m unittest test_paired
 
+  # The crate alone: Hestia's Linux and Android builds don't contain it yet.
+  webtransport-arm64:
+    name: WebTransport transport (ARM64 Linux)
+    runs-on: ubuntu-24.04-arm
+    steps:
+      - uses: actions/checkout@v5
+
+      - uses: dtolnay/rust-toolchain@stable
+
+      - uses: Swatinem/rust-cache@v2
+        with:
+          key: webtransport-arm64
+          save-if: ${{ github.ref == 'refs/heads/main' }}
+          workspaces: crates/hestia-webtransport -> target
+
+      - name: Native transport and Hermes ABI
+        run: |
+          test "$(uname -m)" = aarch64
+          cargo test --locked --manifest-path crates/hestia-webtransport/Cargo.toml --features hermes-abi,browser-websocket
+
+  webtransport-android:
+    name: WebTransport transport (Android build)
+    runs-on: ubuntu-24.04
+    steps:
+      - uses: actions/checkout@v5
+
+      - uses: dtolnay/rust-toolchain@stable
+        with:
+          targets: aarch64-linux-android,armv7-linux-androideabi,x86_64-linux-android,i686-linux-android
+
+      - uses: actions/setup-java@v4
+        with:
+          distribution: temurin
+          java-version: "17"
+
+      # The same NDK as the app.
+      - uses: android-actions/setup-android@v3
+        with:
+          packages: "ndk;30.0.16248370"
+
+      - uses: Swatinem/rust-cache@v2
+        with:
+          key: webtransport-android-ndk30
+          save-if: ${{ github.ref == 'refs/heads/main' }}
+          workspaces: crates/hestia-webtransport -> target
+
+      - name: Install cargo-ndk
+        run: cargo install cargo-ndk --locked
+
+      # Linking the tests also finds missing symbols, which a check doesn't.
+      # Nothing runs here.
+      - name: Build and link for the four Android ABIs
+        working-directory: crates/hestia-webtransport
+        run: |
+          export ANDROID_NDK_HOME="$ANDROID_HOME/ndk/30.0.16248370"
+          cargo ndk -t arm64-v8a -t armeabi-v7a -t x86_64 -t x86 --platform 26 test --locked --no-run
+
   # Every push to main replaces the "nightly" pre-release with fresh builds.
   nightly:
     name: Nightly release
