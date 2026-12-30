@@ -525,6 +525,10 @@ jobs:
       - name: Test the optional WebTransport CLI features
         run: cargo test --locked -p hestia-cli --no-default-features --features webtransport-status,webtransport-media
 
+      - name: Paired capture tool checks
+        working-directory: tools/https-baseline
+        run: python3 -m unittest -v
+
       - name: Compile the browser receiver
         env:
           CARGO_TARGET_WASM32_UNKNOWN_UNKNOWN_RUSTFLAGS: --cfg=web_sys_unstable_apis
