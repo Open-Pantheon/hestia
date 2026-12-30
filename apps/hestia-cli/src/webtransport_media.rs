@@ -23,16 +23,17 @@ use hestia_webtransport::{MediaTicket, attach_media_with_video_repair};
 use tokio::sync::oneshot;
 use tokio::time::timeout;
 
-pub(super) const MIRROR_FORMAT: VideoFormat = VideoFormat {
-    codec: VideoCodec::H264,
-    ten_bit: false,
-    yuv444: false,
-};
 const ATTACH_TIMEOUT: Duration = Duration::from_millis(750);
 /// How long the mirror may take to replace GameStream before it is given up.
 /// A host that has no picture yet doesn't count against it.
 const TAKEOVER_TIMEOUT: Duration = Duration::from_secs(2);
 const ROUTE_CHECK_INTERVAL: Duration = Duration::from_millis(50);
+
+/// Whether the mirror supports `format`. The transport has no keyframe flag,
+/// so AV1 and PyroWave can't start.
+pub(super) fn can_mirror(format: VideoFormat) -> bool {
+    matches!(format.codec, VideoCodec::H264 | VideoCodec::Hevc) && !format.ten_bit && !format.yuv444
+}
 
 type SharedVideo = Arc<Mutex<RoutedVideo>>;
 type SharedAudio = Arc<Mutex<RoutedAudio>>;
@@ -91,7 +92,7 @@ impl RoutedVideo {
 
 struct GameVideo {
     video: SharedVideo,
-    ready: Option<oneshot::Sender<()>>,
+    ready: Option<oneshot::Sender<VideoFormat>>,
 }
 
 impl VideoSink for GameVideo {
@@ -113,7 +114,7 @@ impl VideoSink for GameVideo {
     fn setup(&mut self, format: VideoFormat, width: u32, height: u32, fps: u32) -> Result<(), String> {
         lock(&self.video).sink.setup(format, width, height, fps)?;
         if let Some(ready) = self.ready.take() {
-            let _ = ready.send(());
+            let _ = ready.send(format);
         }
         Ok(())
     }
@@ -441,13 +442,18 @@ impl Drop for MirrorPlayback {
 async fn receive(
     client: NvHttpClient,
     offer: WebTransportMediaOffer,
-    sink_ready: oneshot::Receiver<()>,
+    sink_ready: oneshot::Receiver<VideoFormat>,
     video: &SharedVideo,
     audio: Option<&SharedAudio>,
 ) -> WorkerResult<()> {
     // Connect alongside RTSP. Claim the encoder only when the negotiated sink is ready.
     let session = timeout(ATTACH_TIMEOUT, connect_paired(&client, offer.endpoint)).await??;
-    sink_ready.await?;
+    let format = sink_ready.await?;
+    if !can_mirror(format) {
+        session.close(0, "unsupported video format");
+        session.closed().await;
+        return Ok(());
+    }
     if lock(video).route == VideoRoute::GameStream {
         return Ok(());
     }
@@ -526,7 +532,7 @@ async fn receive(
                     lock(video).repaired_fragments = repaired;
                     reported_repairs = repaired;
                 }
-                let keyframe = |bytes: &[u8]| is_keyframe_bitstream(bytes, VideoCodec::H264);
+                let keyframe = |bytes: &[u8]| is_keyframe_bitstream(bytes, format.codec);
                 while let Some(picture) = assembler.take_next_recovering(keyframe) {
                     let is_keyframe = keyframe(&picture.bytes);
                     if is_keyframe {
@@ -571,6 +577,27 @@ mod tests {
     use tokio::net::UdpSocket;
 
     use super::*;
+
+    const H264: VideoFormat = eight_bit(VideoCodec::H264);
+
+    const fn eight_bit(codec: VideoCodec) -> VideoFormat {
+        VideoFormat {
+            codec,
+            ten_bit: false,
+            yuv444: false,
+        }
+    }
+
+    /// The start code and first NAL header byte of a picture.
+    fn nal_header(codec: VideoCodec, keyframe: bool) -> Vec<u8> {
+        let header = match (codec, keyframe) {
+            (VideoCodec::Hevc, true) => 0x26,
+            (VideoCodec::Hevc, false) => 0x02,
+            (_, true) => 0x65,
+            (_, false) => 0x41,
+        };
+        vec![0, 0, 0, 1, header]
+    }
 
     struct NullVideo;
     impl VideoSink for NullVideo {
@@ -737,7 +764,7 @@ mod tests {
             false,
             || {},
         );
-        video.setup(MIRROR_FORMAT, 1280, 720, 60).unwrap();
+        video.setup(H264, 1280, 720, 60).unwrap();
         timeout(Duration::from_secs(5), async {
             while !source.take_keyframe_request() {
                 tokio::time::sleep(Duration::from_millis(5)).await;
@@ -857,7 +884,12 @@ mod tests {
         requests: u32,
     }
 
-    async fn start_mirror(link: Link, video: Box<dyn VideoSink>, audio: Box<dyn AudioSink>) -> Mirror {
+    async fn start_mirror(
+        format: VideoFormat,
+        link: Link,
+        video: Box<dyn VideoSink>,
+        audio: Box<dyn AudioSink>,
+    ) -> Mirror {
         let host = ClientIdentity::generate().unwrap();
         let client = Arc::new(ClientIdentity::generate().unwrap());
         let listener = Listener::bind(
@@ -885,7 +917,7 @@ mod tests {
             || {},
         );
         audio.setup(&AudioFormat::stereo()).unwrap();
-        video.setup(MIRROR_FORMAT, 1280, 720, 60).unwrap();
+        video.setup(format, 1280, 720, 60).unwrap();
         Mirror {
             source,
             link,
@@ -910,7 +942,7 @@ mod tests {
     /// Streams one second of 60 fps video and 5 ms Opus over both routes.
     /// GameStream copies arrive `game_delay` packets of Opus time late, and the
     /// host captures its first picture `host_delay` after the client is ready.
-    async fn start_stream(link: Link, game_delay: usize, host_delay: Duration) -> Start {
+    async fn start_stream(format: VideoFormat, link: Link, game_delay: usize, host_delay: Duration) -> Start {
         let recorder = Recorder::default();
         let Mirror {
             source,
@@ -918,13 +950,15 @@ mod tests {
             mut audio,
             playback,
             ..
-        } = start_mirror(link, Box::new(recorder.clone()), Box::new(recorder.clone())).await;
+        } = start_mirror(format, link, Box::new(recorder.clone()), Box::new(recorder.clone())).await;
         tokio::time::sleep(host_delay).await;
 
         let (mut pictures, mut requested_keyframes, mut keyframe) = (0, 0, true);
         let mut in_flight = std::collections::VecDeque::new();
         let start = Instant::now();
         let mut ticks = tokio::time::interval(Duration::from_millis(5));
+        // A host doesn't send what it missed in one burst after a stall.
+        ticks.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
         for packet in 0u32..200 {
             ticks.tick().await;
             let opus = [&[0xfc; 60], &packet.to_be_bytes()[..]].concat();
@@ -933,7 +967,7 @@ mod tests {
                 let requested = source.take_keyframe_request();
                 requested_keyframes += u32::from(pictures > 0 && (requested || keyframe));
                 keyframe |= requested;
-                let mut data = vec![0, 0, 0, 1, if keyframe { 0x65 } else { 0x41 }];
+                let mut data = nal_header(format.codec, keyframe);
                 data.resize(if keyframe { 20_000 } else { 3_000 }, 1);
                 data.extend(pictures.to_be_bytes());
                 let _ = source.try_video(pictures, u64::from(packet) * 5_000, data.clone());
@@ -1004,6 +1038,7 @@ mod tests {
     async fn a_stream_starts_on_gamestream_and_moves_to_webtransport() {
         for (mirror_delay, game_delay) in [(0, 0), (0, 3), (20, 0)] {
             let start = start_stream(
+                H264,
                 Link::Delayed(Duration::from_millis(mirror_delay)),
                 game_delay,
                 Duration::ZERO,
@@ -1017,14 +1052,35 @@ mod tests {
     #[tokio::test]
     async fn a_host_that_is_slow_to_start_still_moves_to_webtransport() {
         let host_delay = TAKEOVER_TIMEOUT + Duration::from_millis(500);
-        let start = start_stream(OPEN, 0, host_delay).await;
+        let start = start_stream(H264, OPEN, 0, host_delay).await;
         assert_prompt_and_continuous(&start, 0);
         assert!(start.mirrored.0 > 30 && start.mirrored.1 > 100, "{:?}", start.mirrored);
     }
 
     #[tokio::test]
+    async fn hevc_moves_to_webtransport() {
+        let start = start_stream(eight_bit(VideoCodec::Hevc), OPEN, 0, Duration::ZERO).await;
+        assert_prompt_and_continuous(&start, 0);
+        assert!(start.mirrored.0 > 30 && start.mirrored.1 > 100, "{:?}", start.mirrored);
+    }
+
+    #[tokio::test]
+    async fn unsupported_formats_stay_on_gamestream() {
+        let hdr = VideoFormat {
+            ten_bit: true,
+            ..eight_bit(VideoCodec::Hevc)
+        };
+        for format in [hdr, eight_bit(VideoCodec::Av1), eight_bit(VideoCodec::PyroWave)] {
+            let start = start_stream(format, OPEN, 0, Duration::ZERO).await;
+            assert_prompt_and_continuous(&start, 0);
+            assert_eq!((start.requested_keyframes, start.mirrored), (0, (0, 0)), "{format:?}");
+            assert_eq!((start.played.pictures.len(), start.played.opus.len()), (60, 200));
+        }
+    }
+
+    #[tokio::test]
     async fn gamestream_plays_on_when_webtransport_stays_far_behind() {
-        let start = start_stream(Link::Delayed(Duration::from_millis(100)), 0, Duration::ZERO).await;
+        let start = start_stream(H264, Link::Delayed(Duration::from_millis(100)), 0, Duration::ZERO).await;
         assert_prompt_and_continuous(&start, 0);
         assert_eq!(start.mirrored, (0, 0));
         assert_eq!((start.played.pictures.len(), start.played.opus.len()), (60, 200));
@@ -1032,7 +1088,7 @@ mod tests {
 
     #[tokio::test]
     async fn a_blocked_webtransport_port_does_not_delay_the_start() {
-        let start = start_stream(Link::Blocked, 0, Duration::ZERO).await;
+        let start = start_stream(H264, Link::Blocked, 0, Duration::ZERO).await;
         assert_prompt_and_continuous(&start, 0);
         assert_eq!((start.requested_keyframes, start.mirrored), (0, (0, 0)));
         assert_eq!(start.played.pictures.len(), 60);
@@ -1110,7 +1166,7 @@ mod tests {
     /// after it the client's worker and the host's sender ended.
     async fn after_fallback(impaired: Link) -> (u32, Option<Duration>, Option<Duration>) {
         const OBSERVED: Duration = Duration::from_secs(5);
-        let mut mirror = start_mirror(OPEN, Box::new(NullVideo), Box::new(NullAudio)).await;
+        let mut mirror = start_mirror(H264, OPEN, Box::new(NullVideo), Box::new(NullAudio)).await;
         let (mut client_ended, mut host_ended) = (None, None);
         let (mut playing, mut fallback) = (None, None::<Instant>);
         let mut ticks = tokio::time::interval(Duration::from_micros(16_667));
@@ -1170,7 +1226,7 @@ mod tests {
     #[tokio::test]
     async fn a_mirror_that_cannot_catch_up_is_closed() {
         let far_behind = Link::Delayed(Duration::from_millis(100));
-        let mut mirror = start_mirror(far_behind, Box::new(NullVideo), Box::new(NullAudio)).await;
+        let mut mirror = start_mirror(H264, far_behind, Box::new(NullVideo), Box::new(NullAudio)).await;
         let start = Instant::now();
         let mut number = 0;
         while mirror.send(number) != Err(EnqueueError::Closed) {
@@ -1185,7 +1241,7 @@ mod tests {
 
     #[tokio::test]
     async fn a_paused_source_or_a_short_outage_keeps_the_mirror() {
-        let mut mirror = start_mirror(OPEN, Box::new(NullVideo), Box::new(NullAudio)).await;
+        let mut mirror = start_mirror(H264, OPEN, Box::new(NullVideo), Box::new(NullAudio)).await;
         mirror.play(0..300, true).await;
         tokio::time::sleep(Duration::from_secs(3)).await;
         assert!(mirror.is_open(), "ended while paused");
@@ -1203,7 +1259,7 @@ mod tests {
 
     #[tokio::test]
     async fn a_pause_on_both_routes_keeps_playing_webtransport() {
-        let mut mirror = start_mirror(OPEN, Box::new(NullVideo), Box::new(NullAudio)).await;
+        let mut mirror = start_mirror(H264, OPEN, Box::new(NullVideo), Box::new(NullAudio)).await;
         let mut numbers = 0..;
         // GameStream's copy of each picture arrives first.
         for pause in [0, 260, 400, 1_000] {
@@ -1226,7 +1282,7 @@ mod tests {
     async fn one_lost_picture_at_a_low_frame_rate_keeps_webtransport() {
         const PERIOD: Duration = Duration::from_millis(66);
         let recorder = Recorder::default();
-        let mut mirror = start_mirror(OPEN, Box::new(recorder.clone()), Box::new(NullAudio)).await;
+        let mut mirror = start_mirror(H264, OPEN, Box::new(recorder.clone()), Box::new(NullAudio)).await;
         let mut ticks = tokio::time::interval(PERIOD);
         for number in 0..40 {
             ticks.tick().await;
@@ -1248,7 +1304,7 @@ mod tests {
 
     #[tokio::test]
     async fn a_video_fallback_keeps_the_mirror_while_audio_uses_it() {
-        let mut mirror = start_mirror(OPEN, Box::new(NullVideo), Box::new(NullAudio)).await;
+        let mut mirror = start_mirror(H264, OPEN, Box::new(NullVideo), Box::new(NullAudio)).await;
         mirror.play(0..300, true).await;
         lock(&mirror.playback.video).route = VideoRoute::WaitingForGameStreamKeyframe;
         tokio::time::sleep(Duration::from_secs(1)).await;

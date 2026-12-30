@@ -116,11 +116,11 @@ enum Command {
         /// Play the audio on this machine.
         #[arg(long)]
         audio: bool,
-        /// Opt in to H.264 SDR video over paired WebTransport with GameStream fallback.
+        /// Opt in to 8-bit H.264 or HEVC video over paired WebTransport with GameStream fallback.
         #[cfg(feature = "webtransport-video")]
         #[arg(long)]
         webtransport_video: bool,
-        /// Opt in to H.264 SDR video and stereo Opus over paired WebTransport.
+        /// Opt in to 8-bit H.264 or HEVC video and stereo Opus over paired WebTransport.
         #[cfg(feature = "webtransport-video")]
         #[arg(long, conflicts_with = "webtransport_video")]
         webtransport_media: bool,

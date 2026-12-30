@@ -568,7 +568,8 @@ cargo run -p hestia-cli --no-default-features --features openh264,webtransport-v
   stream mypc Desktop --webtransport-video --seconds 10
 ~~~
 
-The option requests H.264 SDR video for that launch. The video decoder uses
+The stream uses your usual settings. WebTransport carries 8-bit H.264 and
+HEVC video, and other formats stay on GameStream. The video decoder uses
 the paired WebTransport offer when it becomes ready, and switches to
 GameStream at a fresh keyframe if the mirror stalls. GameStream carries
 audio and control. The report records the first picture submitted to the
@@ -584,7 +585,7 @@ cargo run -p hestia-cli --no-default-features --features openh264,audio,webtrans
   stream mypc Desktop --webtransport-media --audio --seconds 10
 ~~~
 
-This mode requests stereo audio. During video recovery, healthy mirror
+Surround audio stays on GameStream. During video recovery, healthy mirror
 Opus can continue while the decoder waits for a keyframe. Stale mirror
 audio can switch early to GameStream. The Opus decoder resets at the
 audio handoff and playback keeps the same PCM device. The video-only

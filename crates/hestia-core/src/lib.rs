@@ -1890,7 +1890,9 @@ impl HestiaClient {
         .map(|(session, ())| session)
     }
 
-    fn launch_with_video_options<T>(
+    /// [`launch_with_video`](Self::launch_with_video) that can also ask for
+    /// an experimental mirrored media offer.
+    pub fn launch_with_video_options<T>(
         &self,
         id: &str,
         app_id: u32,
