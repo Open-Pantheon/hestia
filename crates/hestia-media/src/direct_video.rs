@@ -138,10 +138,10 @@ impl Measurement {
     }
 
     /// `target_ns` is the system time the picture is released for, 0 for none.
-    pub(crate) fn expect_callback(&self, pts: i64, target_ns: i64) {
+    pub(crate) fn expect_callback(&self, pts: i64, target_ns: i64, host_time: Option<u32>) {
         self.stats
             .direct_video
-            .expect_callback(self.id, pts, Instant::now(), target_ns);
+            .expect_callback(self.id, pts, Instant::now(), target_ns, host_time);
     }
 
     pub(crate) fn release_result(&self, pts: i64, visible: bool, ok: bool) {
@@ -152,6 +152,16 @@ impl Measurement {
 
     pub(crate) fn discard_older(&self, visible: bool) {
         self.stats.direct_video.discard_older(self.id, visible);
+    }
+
+    /// The pictures shown since the last call, with their render times.
+    pub(crate) fn take_rendered(&self) -> std::collections::VecDeque<(i64, i64)> {
+        self.stats.direct_video.take_rendered(self.id)
+    }
+
+    /// See [`DirectVideoStats::repeats_requested_times`].
+    pub(crate) fn repeats_requested_times(&self) -> bool {
+        self.stats.direct_video.repeats_requested_times()
     }
 }
 
@@ -201,6 +211,9 @@ fn codec_pointer(codec: &MediaCodec) -> Option<*mut ndk_sys::AMediaCodec> {
 pub(crate) fn measure(codec: &MediaCodec, stats: Arc<DecodeStats>, fps: u32) -> Measurement {
     let id = NEXT_CODEC_ID.fetch_add(1, Ordering::Relaxed);
     stats.direct_video.begin_codec(id, fps, Instant::now());
+    stats
+        .direct_video
+        .set_clock(Instant::now(), crate::mediacodec::monotonic_ns());
     let measurement = Measurement { id, stats };
     static SET: OnceLock<Option<SetCallback>> = OnceLock::new();
     let set = SET.get_or_init(|| {

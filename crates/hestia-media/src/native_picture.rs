@@ -479,10 +479,10 @@ pub struct GpuRendererStatus {
     /// The DRM render node of the renderer's GPU, when it knows it.
     #[cfg(target_os = "linux")]
     render_node: Mutex<Option<PathBuf>>,
-    /// What the window's EGL display offers a 10-bit (HDR) surface, as the
-    /// renderer found it (Linux; reported only).
+    /// What the window has for a 10-bit (HDR) surface below it, or why it
+    /// can't have one, as the renderer found it (Linux).
     #[cfg(target_os = "linux")]
-    ten_bit_window: Mutex<Option<String>>,
+    ten_bit_window: Mutex<Option<Result<String, String>>>,
     /// The renderer draws [`P010Picture`]s (Linux).
     #[cfg(target_os = "linux")]
     ten_bit: AtomicBool,
@@ -494,13 +494,13 @@ pub struct GpuRendererStatus {
 impl GpuRendererStatus {
     /// Records what the renderer found for 10-bit window surfaces.
     #[cfg(target_os = "linux")]
-    pub fn set_ten_bit_window(&self, found: String) {
+    pub fn set_ten_bit_window(&self, found: Result<String, String>) {
         *self.ten_bit_window.lock().unwrap_or_else(|p| p.into_inner()) = Some(found);
     }
 
     /// What the renderer found for 10-bit window surfaces, once it looked.
     #[cfg(target_os = "linux")]
-    pub fn ten_bit_window(&self) -> Option<String> {
+    pub fn ten_bit_window(&self) -> Option<Result<String, String>> {
         self.ten_bit_window.lock().unwrap_or_else(|p| p.into_inner()).clone()
     }
 
@@ -793,6 +793,13 @@ impl GpuOutput {
     #[cfg(target_os = "linux")]
     pub fn ten_bit_dmabuf(&self) -> bool {
         self.dmabuf() && self.ten_bit() && self.renderer.ten_bit_dmabuf.load(Ordering::Acquire)
+    }
+
+    /// How HDR video would be shown in this window now. `Err` says what is
+    /// missing.
+    #[cfg(target_os = "linux")]
+    pub fn hdr_shown(&self) -> Result<crate::wayland_colour::HdrShown, String> {
+        crate::wayland_colour::hdr_shown()?.in_window(self.renderer.ten_bit_window().as_ref())
     }
 
     /// The renderer draws 10-bit [`DmabufPicture`]s with separate chroma

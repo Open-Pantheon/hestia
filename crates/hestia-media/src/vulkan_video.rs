@@ -64,22 +64,44 @@ pub fn ten_bit_offer() -> Option<String> {
     TEN_BIT_OFFER.lock().unwrap_or_else(|p| p.into_inner()).clone()
 }
 
+/// Before a launch, which may not probe Vulkan Video at all.
+pub fn forget_ten_bit_offer() {
+    *TEN_BIT_OFFER.lock().unwrap_or_else(|p| p.into_inner()) = None;
+}
+
 /// Opens FFmpeg's Vulkan device on the renderer's GPU and offers the codecs
 /// it decodes. `None` (with the reason logged) when there is no renderer to
 /// take DMA-BUFs, no Vulkan driver, or no Vulkan Video decode.
 pub fn probe(colorimetry: Colorimetry, output: Option<Arc<GpuOutput>>) -> Option<DecoderChoice> {
-    open(colorimetry, output, false)
+    open(colorimetry, output, false, Device::open)
 }
 
 /// Like [`probe`] for `hestia check-decode`: 10-bit is offered whenever the
 /// device decodes it, with no window or HDR screen to show it on.
 pub fn probe_for_check(colorimetry: Colorimetry, output: Arc<GpuOutput>) -> Option<DecoderChoice> {
-    open(colorimetry, Some(output), true)
+    open(colorimetry, Some(output), true, Device::open)
 }
 
-fn open(colorimetry: Colorimetry, output: Option<Arc<GpuOutput>>, check: bool) -> Option<DecoderChoice> {
+/// The device [`probe`] opens for `window`, by name, and the codecs it decodes
+/// in 10 bits, whether or not HDR can be shown. The error is why there is none.
+pub fn ten_bit_device(window: &GpuOutput) -> Result<(String, Vec<VideoCodec>), String> {
+    let device = Device::open(window.render_node().as_deref())?;
+    Ok((format!("Vulkan Video on {}", device.name), device.ten_bit.clone()))
+}
+
+fn open(
+    colorimetry: Colorimetry,
+    output: Option<Arc<GpuOutput>>,
+    check: bool,
+    device: impl FnOnce(Option<&Path>) -> Result<Device, String>,
+) -> Option<DecoderChoice> {
     let output = output?;
-    match Device::open(output.render_node().as_deref()) {
+    if !output.dmabuf() {
+        // This decoder never copies through CPU memory; the others can.
+        info!("Vulkan Video unavailable: the window's GPU renderer doesn't import DMA-BUFs");
+        return None;
+    }
+    match device(output.render_node().as_deref()) {
         Ok(device) => {
             let formats = device
                 .codecs
@@ -124,7 +146,7 @@ fn open(colorimetry: Colorimetry, output: Option<Arc<GpuOutput>>, check: bool) -
 
 /// Whether 10-bit pictures from Vulkan Video can be shown as HDR here: a
 /// 10-bit decode, the window importing 10-bit DMA-BUFs (Vulkan Video never
-/// copies through CPU memory), and an HDR screen.
+/// copies through CPU memory), an HDR screen, and a surface for it.
 fn can_show_ten_bit(ten_bit: &[VideoCodec], output: &GpuOutput) -> Result<(), String> {
     if ten_bit.is_empty() {
         Err("the Vulkan driver decodes no codec in 10 bits".into())
@@ -133,7 +155,7 @@ fn can_show_ten_bit(ten_bit: &[VideoCodec], output: &GpuOutput) -> Result<(), St
     } else if !output.ten_bit_dmabuf() {
         Err("the window's GPU renderer doesn't import 10-bit DMA-BUFs".into())
     } else {
-        crate::wayland_colour::hdr_screen()
+        output.hdr_shown().map(|_| ())
     }
 }
 
@@ -161,6 +183,7 @@ struct Device {
     /// 10-bit).
     ten_bit: Vec<VideoCodec>,
     name: String,
+    driver_version: u32,
 }
 
 // SAFETY: the raw `AVBufferRef` is only unreferenced in `Drop`, and every
@@ -263,6 +286,7 @@ impl Device {
             codecs,
             ten_bit,
             name,
+            driver_version: properties.driver_version,
         })
     }
 
@@ -556,6 +580,9 @@ struct Copier {
     pool: vk::CommandPool,
     commands: vk::CommandBuffer,
     fence: vk::Fence,
+    /// A copy was submitted and `fence` has not been seen signalled yet.
+    /// Only then will a wait for the fence end.
+    pending: bool,
 }
 
 impl Copier {
@@ -586,6 +613,7 @@ impl Copier {
                 pool,
                 commands,
                 fence,
+                pending: false,
             }),
             (commands, fence) => {
                 unsafe {
@@ -605,7 +633,7 @@ impl Copier {
     ///
     /// # Safety
     /// `frame` must be a decoded `AV_PIX_FMT_VULKAN` frame from this device.
-    unsafe fn copy(&self, frame: *const ff::AVFrame, slot: &Slot) -> Result<(), String> {
+    unsafe fn copy(&mut self, frame: *const ff::AVFrame, slot: &Slot) -> Result<(), String> {
         let d = &self.device.device;
         let frames = unsafe { (*(*frame).hw_frames_ctx).data as *mut ff::AVHWFramesContext };
         let vk_frames = unsafe { &*((*frames).hwctx as *const ff::AVVulkanFramesContext) };
@@ -618,9 +646,12 @@ impl Copier {
             unsafe { unlock(frames, vkf) };
         }
         result?;
-        let waited = unsafe { d.wait_for_fences(&[self.fence], true, 1_000_000_000) };
-        unsafe { d.reset_fences(&[self.fence]) }.map_err(|e| format!("fence reset: {e}"))?;
-        waited.map_err(|e| format!("waiting for the picture copy: {e}"))
+        self.pending = true;
+        // After a failed wait the fence stays as it is, for `drop` to wait on.
+        unsafe { d.wait_for_fences(&[self.fence], true, 1_000_000_000) }
+            .map_err(|e| format!("waiting for the picture copy: {e}"))?;
+        self.pending = false;
+        unsafe { d.reset_fences(&[self.fence]) }.map_err(|e| format!("fence reset: {e}"))
     }
 
     unsafe fn record_and_submit(&self, vkf: &mut ff::AVVkFrame, slot: &Slot) -> Result<(), String> {
@@ -725,7 +756,9 @@ impl Drop for Copier {
     fn drop(&mut self) {
         let d = &self.device.device;
         unsafe {
-            let _ = d.wait_for_fences(&[self.fence], true, 1_000_000_000);
+            if self.pending {
+                let _ = d.wait_for_fences(&[self.fence], true, 1_000_000_000);
+            }
             d.destroy_fence(self.fence, None);
             d.destroy_command_pool(self.pool, None);
         }
@@ -952,7 +985,7 @@ impl VulkanDecoder {
                 return Ok(false);
             }
         };
-        let copier = self.copier.as_ref().ok_or("not configured")?;
+        let copier = self.copier.as_mut().ok_or("not configured")?;
         unsafe { copier.copy(frame, &slot) }.map_err(|e| self.fail(e))?;
         let host = self.host_hdr();
         // FFmpeg gives each picture the transfer function of its own headers.
@@ -975,6 +1008,13 @@ impl VulkanDecoder {
 impl FrameDecoder for VulkanDecoder {
     fn name(&self) -> &'static str {
         NAME
+    }
+
+    fn driver(&self) -> String {
+        format!(
+            "Vulkan Video on {} (driver {:#x})",
+            self.device.name, self.device.driver_version
+        )
     }
 
     fn supports(&self, format: VideoFormat) -> bool {
@@ -1101,7 +1141,32 @@ impl Drop for VulkanDecoder {
 
 #[cfg(test)]
 mod tests {
+    use std::time::Duration;
+
     use super::*;
+    use crate::native_picture::GpuRendererStatus;
+
+    #[test]
+    fn a_window_without_dmabuf_import_leaves_the_stream_to_another_decoder() {
+        let status = Arc::new(GpuRendererStatus::default());
+        let device_asked = || {
+            let mut asked = false;
+            let output = Arc::new(GpuOutput::new(status.clone()));
+            let choice = open(Colorimetry::default(), Some(output), false, |_| {
+                asked = true;
+                Err("no device in this test".into())
+            });
+            assert!(choice.is_none());
+            asked
+        };
+        assert!(!device_asked(), "no GPU renderer, as with the software one");
+        status.ready();
+        assert!(!device_asked(), "a renderer without DMA-BUF import, as on X11 with GLX");
+        status.set_dmabuf(None);
+        assert!(device_asked());
+        status.dmabuf_failed("test".into());
+        assert!(!device_asked(), "an import failed earlier");
+    }
 
     #[test]
     fn nv12_layout_keeps_rows_aligned_and_chroma_after_luma() {
@@ -1182,6 +1247,89 @@ mod tests {
         match Device::open(None) {
             Ok(device) => println!("{}: {:?}", device.name, device.codecs),
             Err(why) => println!("refused: {why}"),
+        }
+    }
+
+    /// An NV12 Vulkan frame of `device`, as the decoders return them.
+    unsafe fn vulkan_frame(device: &Device, width: u32, height: u32) -> *mut ff::AVFrame {
+        unsafe {
+            let mut frames = ff::av_hwframe_ctx_alloc(device.hw);
+            let context = &mut *((*frames).data as *mut ff::AVHWFramesContext);
+            context.format = ff::AVPixelFormat::AV_PIX_FMT_VULKAN;
+            context.sw_format = ff::AVPixelFormat::AV_PIX_FMT_NV12;
+            context.width = width as c_int;
+            context.height = height as c_int;
+            assert_eq!(ff::av_hwframe_ctx_init(frames), 0);
+            let frame = ff::av_frame_alloc();
+            assert_eq!(ff::av_hwframe_get_buffer(frames, frame, 0), 0);
+            ff::av_buffer_unref(&mut frames);
+            frame
+        }
+    }
+
+    /// A slot in ordinary memory: software drivers often cannot export it.
+    unsafe fn plain_slot(device: &Arc<Device>, layout: Layout) -> Slot {
+        let d = &device.device;
+        let info = vk::BufferCreateInfo::default()
+            .size(layout.size)
+            .usage(vk::BufferUsageFlags::TRANSFER_DST);
+        unsafe {
+            let buffer = d.create_buffer(&info, None).unwrap();
+            let needs = d.get_buffer_memory_requirements(buffer);
+            let allocate = vk::MemoryAllocateInfo::default()
+                .allocation_size(needs.size)
+                .memory_type_index(device.memory_type(needs.memory_type_bits).unwrap());
+            let memory = d.allocate_memory(&allocate, None).unwrap();
+            d.bind_buffer_memory(buffer, memory, 0).unwrap();
+            Slot {
+                device: device.clone(),
+                buffer,
+                memory,
+                fd: std::fs::File::open("/dev/null").unwrap().into(),
+                layout,
+                buffer_id: 0,
+            }
+        }
+    }
+
+    #[test]
+    #[ignore = "needs a Vulkan driver"]
+    fn dropping_the_copier_waits_only_for_an_unfinished_copy() {
+        let device = Arc::new(Device::open(None).unwrap());
+        let slot = unsafe { plain_slot(&device, Layout::nv12(256, 128)) };
+        let drop_time = |copier: Copier| {
+            let started = Instant::now();
+            drop(copier);
+            started.elapsed()
+        };
+        let quick = Duration::from_millis(100);
+        assert!(drop_time(Copier::new(&device).unwrap()) < quick, "never used");
+        unsafe {
+            let mut frame = vulkan_frame(&device, 256, 128);
+            let mut copier = Copier::new(&device).unwrap();
+            copier.copy(frame, &slot).unwrap();
+            copier.copy(frame, &slot).unwrap();
+            assert!(drop_time(copier) < quick, "every copy finished");
+
+            // A picture whose decoding ends only after the copy's time limit.
+            let vkf = (*frame).data[0] as *mut ff::AVVkFrame;
+            let semaphore = vk::Semaphore::from_raw((*vkf).sem[0] as u64);
+            (*vkf).sem_value[0] += 1;
+            let decoded = (*vkf).sem_value[0];
+            let mut copier = Copier::new(&device).unwrap();
+            copier.copy(frame, &slot).unwrap_err();
+            let d = &device.device;
+            std::thread::scope(|scope| {
+                scope.spawn(|| {
+                    std::thread::sleep(Duration::from_millis(300));
+                    let signal = vk::SemaphoreSignalInfo::default().semaphore(semaphore).value(decoded);
+                    d.signal_semaphore(&signal).unwrap();
+                });
+                drop(copier);
+                let reached = d.get_semaphore_counter_value(semaphore);
+                assert_eq!(reached, Ok(decoded + 1), "copy still running");
+            });
+            ff::av_frame_free(&mut frame);
         }
     }
 }

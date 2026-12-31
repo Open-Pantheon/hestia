@@ -3,8 +3,8 @@
 //! Bitstream parsing and reference handling come from cros-codecs (ChromeOS'
 //! stateless decoders, vendored in `third_party/cros-codecs` with a
 //! low-delay mode); the GPU decodes through libva. H.264, HEVC and AV1,
-//! 8-bit 4:2:0; HEVC Main10 and AV1 10-bit 4:2:0 when asked for (not offered
-//! to hosts yet: see [`VaapiDecoder::formats`]).
+//! 8-bit 4:2:0; HEVC Main10 and AV1 10-bit 4:2:0 when the window can show it
+//! (see [`VaapiDecoder::formats`]).
 //!
 //! **Memory.** The driver allocates NV12 surfaces (P010 for 10-bit streams)
 //! for the stream's coded size, and each one is exported once as a DMA-BUF. cros-codecs decodes
@@ -783,11 +783,27 @@ pub fn describe_devices() -> Vec<String> {
         .collect()
 }
 
+/// The device [`probe`] would choose for `window`, by name, and the codecs it
+/// decodes in 10 bits, whether or not HDR can be shown.
+pub fn ten_bit_device(window: Option<&GpuOutput>) -> Option<(String, Vec<VideoCodec>)> {
+    let (node, caps) = choose_device(window)?;
+    Some((format!("VA-API on {} ({})", node.display(), caps.vendor), caps.ten_bit))
+}
+
 /// Opens VA-API on the window renderer's GPU, or the first render node that
 /// works, and checks which codecs it decodes and that decoding into shared
 /// memory works there. `None` when nothing does: the caller uses software.
 pub fn probe(colorimetry: Colorimetry, output: Option<Arc<GpuOutput>>) -> Option<DecoderChoice> {
-    let preferred = output.as_ref().and_then(|o| o.render_node());
+    let (node, caps) = choose_device(output.as_deref())?;
+    let _ = TEN_BIT.set(caps.ten_bit.clone());
+    let mut decoder = VaapiDecoder::new(node, caps, colorimetry, output);
+    decoder.offer_ten_bit = decoder.can_show_ten_bit();
+    let formats = decoder.formats();
+    Some((Box::new(decoder), formats))
+}
+
+fn choose_device(window: Option<&GpuOutput>) -> Option<(PathBuf, Capabilities)> {
+    let preferred = window.and_then(GpuOutput::render_node);
     for node in render_nodes(preferred) {
         match catch_unwind(|| Capabilities::query(&node)) {
             Ok(Ok(caps)) => {
@@ -798,11 +814,7 @@ pub fn probe(colorimetry: Colorimetry, output: Option<Arc<GpuOutput>>) -> Option
                     caps.codecs,
                     caps.ten_bit
                 );
-                let _ = TEN_BIT.set(caps.ten_bit.clone());
-                let mut decoder = VaapiDecoder::new(node, caps, colorimetry, output);
-                decoder.offer_ten_bit = decoder.can_show_ten_bit();
-                let formats = decoder.formats();
-                return Some((Box::new(decoder), formats));
+                return Some((node, caps));
             }
             Ok(Err(e)) => info!("VA-API on {}: {e}", node.display()),
             Err(panic) => warn!(
@@ -1392,19 +1404,17 @@ impl VaapiDecoder {
     }
 
     /// Whether 10-bit pictures would be shown as HDR: the device decodes
-    /// 10 bits, the window's renderer draws them, and the compositor has a
-    /// screen in HDR mode. (A screen that isn't stays on SDR video, which the
-    /// host renders better than a tone map here.) Logs what is missing.
+    /// 10 bits, the window's renderer draws them, the compositor has a screen
+    /// in HDR mode, and the window can have a surface for it. (A screen that
+    /// isn't in HDR mode stays on SDR video, which the host renders better than
+    /// a tone map here.) Logs what is missing.
     fn can_show_ten_bit(&self) -> bool {
         let missing = if self.ten_bit.is_empty() {
             format!("the {} VA-API driver decodes no codec in 10 bits", self.vendor)
-        } else if !self.output.as_ref().is_some_and(|gpu| gpu.ten_bit()) {
-            "the window's GPU renderer doesn't draw 10-bit pictures".into()
-        } else {
-            match crate::wayland_colour::hdr_screen() {
-                Ok(()) => {
-                    let copies =
-                        !self.output.as_ref().is_some_and(|gpu| gpu.ten_bit_dmabuf()) || self.copy_only.is_some();
+        } else if let Some(gpu) = self.output.as_ref().filter(|gpu| gpu.ten_bit()) {
+            match gpu.hdr_shown() {
+                Ok(_) => {
+                    let copies = !gpu.ten_bit_dmabuf() || self.copy_only.is_some();
                     let offer = format!(
                         "offered in {:?} ({})",
                         self.ten_bit,
@@ -1416,10 +1426,21 @@ impl VaapiDecoder {
                 }
                 Err(e) => e,
             }
+        } else {
+            "the window's GPU renderer doesn't draw 10-bit pictures".into()
         };
         info!("HDR video: not offered: {missing}");
         *TEN_BIT_OFFER.lock().unwrap_or_else(|p| p.into_inner()) = Some(format!("not offered: {missing}"));
         false
+    }
+
+    fn close_session(&mut self) {
+        if let Some(session) = self.session.take()
+            && session.thread != std::thread::current().id()
+        {
+            // Its `Rc`s must not be touched here; leaking it is the safe choice.
+            std::mem::forget(session);
+        }
     }
 
     fn fail(&mut self, why: String) {
@@ -1473,8 +1494,8 @@ impl VaapiDecoder {
         self.session.as_mut()
     }
 
-    /// Whether pictures leave by a copy rather than as DMA-BUFs. 10-bit
-    /// pictures always do: the renderer imports NV12 only.
+    /// Whether pictures leave by a copy rather than as DMA-BUFs: where the
+    /// renderer doesn't import NV12, or P010 for 10-bit pictures.
     fn copies(&self) -> bool {
         let ten_bit = self.format.is_some_and(|f| f.ten_bit);
         self.copy_only.is_some()
@@ -1620,12 +1641,7 @@ impl VaapiDecoder {
 
 impl Drop for VaapiDecoder {
     fn drop(&mut self) {
-        if let Some(session) = self.session.take()
-            && session.thread != std::thread::current().id()
-        {
-            // Its `Rc`s must not be touched here; leaking it is the safe choice.
-            std::mem::forget(session);
-        }
+        self.close_session();
     }
 }
 
@@ -1637,6 +1653,10 @@ impl FrameDecoder for VaapiDecoder {
             OutputMode::GpuColour => "VA-API (hardware, copied, GPU colour)",
             OutputMode::CpuColour => "VA-API (hardware, copied, CPU colour)",
         }
+    }
+
+    fn driver(&self) -> String {
+        format!("VA-API on {} ({})", self.node.display(), self.vendor)
     }
 
     fn supports(&self, format: VideoFormat) -> bool {
@@ -1671,6 +1691,8 @@ impl FrameDecoder for VaapiDecoder {
         }))
         .map_err(|p| format!("VA-API setup: {}", panic_message(p.as_ref())))??;
         info!("VA-API: {format:?} {width}x{height}@{fps} on {}", self.node.display());
+        self.close_session();
+        self.failed = None;
         self.format = Some(format);
         self.transfer = TRANSFER_UNSPECIFIED;
         Ok(())
@@ -2029,6 +2051,7 @@ mod tests {
                     idr_requested_at: None,
                     loss_detected_at: None,
                     host_latency: None,
+                    host_time: None,
                 });
                 decoder.transfer
             };

@@ -1,6 +1,6 @@
 # Video pipeline
 
-How a frame travels from the host to the screen in Hestia RS, what each
+How a frame travels from the host to the screen in Hestia, what each
 platform does differently, which settings change it, and how to tell from a
 stream report where time goes.
 
@@ -67,6 +67,41 @@ when it was only too slow: it returns every picture from the call that fed
 it, so the IDR is all it needs, and reopening its pipeline would start the
 next backlog.
 
+A decoder can also fall behind *inside itself*: it keeps its input buffers
+full, so the queue above never ages, while the pictures it is holding stack
+up behind it and the stream slides tens of milliseconds late. A watch in the
+decode loop judges three witnesses of that hold and flushes for a keyframe
+while the backlog is still young. A **streak**: three consecutive pictures
+whose codec input→output time crosses the per-picture bar (three frame
+periods, never under 30 ms) — one or two slow pictures are a keyframe's
+decode or a catch-up burst, decoded through, three in a row are not. A
+**sustained mean**: the rolling four-second mean of that latency, judged
+against the same bar, because a hold whose pictures jitter across it never
+builds a streak even though four seconds of it is plainly late. And
+**residency**: pictures fed with no output coming back, past a hundred ms of
+video, which catches a decoder that stops emitting entirely — invisible to
+the first two, which only see pictures that come out. A decoder that has
+never run fast is judged only after ninety pictures (startup runs slow and
+must not count against the codec), and after a flush it must prove it can
+run fast again before the next judgment, so a pipeline that is simply deep
+is not punished with a keyframe it cannot use.
+
+The bar is the bar for the whole session: nothing a decoder does lifts it.
+An earlier design learned the session's largest self-recovered catch-up run
+and judged above it, on the reasoning that links deliver in clumps and a
+healthy decoder drains them tens of milliseconds late without being held.
+That memory was the right fix for the wrong cause — the clumpy tail it was
+calming was the decoder backlog itself, and once Balanced pacing always
+drains (so nothing is held in the codec to pile up), the healthy tail went
+with it: codec p99 fell from tens of milliseconds to under eight over twenty
+thousand pictures. A learned bar then carried a real cost of its own: one
+startup spike could lift it above a hold that settled just beneath, and a
+twenty-three-second hold ran unjudged under a hundred-millisecond ceiling
+learned from a single eighty-millisecond spike. With the cause gone and the
+masking real, the memory came out. A hold is simply a hold now — above the
+bar for three pictures, or four seconds on average, it flushes — and no
+episode can change the bar for the next one.
+
 ## 3. Decoders
 
 | Platform | Decoder | Output |
@@ -81,6 +116,34 @@ next backlog.
 stream starts and tells the host which formats it can take. For SDR,
 turning off **Hardware decoding** selects the OpenH264 fallback.
 
+On Android, when no hardware decoder takes the requested resolution at the
+requested frame rate, the stream runs at the highest lower rate (144, 120, 90, 60
+or 30 fps) that one takes, and a notice says so.
+
+### Codec "Auto"
+
+With **Codec** on Auto and at least two SDR codecs shared with the host, Hestia
+decodes a short bundled clip in each of them and offers the fastest first. That
+runs while the host starts the app, and must end within 3 seconds of the launch
+page. A quick host can be ready earlier, so the stream may wait for it. The
+result is therefore stored (`codec-checks.json` in the data directory) and used
+for the next launches, until one of these changes: the Hestia build, the Android
+build or Linux kernel, the video driver or codec components, the resolution or
+frame rate, the codecs shared with the host, or where the decoded pictures go
+(direct video, GPU, CPU, Strict GPU-only).
+
+Nothing is measured or stored when the decoder offers 10 bits for one of these
+codecs. That is so for HDR streams, and on Linux also for SDR streams while the
+system could show HDR, for example with a screen in HDR mode (see "HDR on Linux"
+below). The decoder's own order is used then, and the stream report has no "Auto
+codec benchmark" row.
+
+Results where a codec failed, fell behind or ran out of time are not stored. A
+stored one is dropped after 7 days, because the device may have been hot or
+busy, and when a stream can't start, its decoder fails, or it ends before any
+picture was decoded. The stream report's "Auto codec benchmark" row says whether
+the result is new or stored, and from when.
+
 ### High Definition Media on Android
 
 In **Settings → High Definition Media**, choose **HDR** for standard HDR10 or
@@ -93,7 +156,7 @@ brightness to the client display** for that app in Hermes. The Android
 switch is on by default and can be turned off for the device. The feature
 uses HDR10 output. The HDR10+ and Dolby Vision modes have separate controls.
 
-Hestia RS checks for a hardware HDR decoder at the requested resolution and
+Hestia checks for a hardware HDR decoder at the requested resolution and
 frame rate and selects direct playback for the session. HDR10+ also needs
 a compatible display and decoder, support on the host, and a shared
 10-bit HEVC or AV1 mode. Playback can fall back to HDR10 or SDR. The stream
@@ -131,7 +194,7 @@ luminance of this screen".
 ### HDR on Linux (beta)
 
 In **Settings → High Definition Media**, **HDR (beta)** asks the host for
-HDR10 (HEVC Main10 or AV1 10-bit). It is off by default. Hestia RS offers
+HDR10 (HEVC Main10 or AV1 10-bit). It is off by default. Hestia offers
 10-bit only when all of these hold when the stream starts:
 
 * the VA-API driver decodes the codec in 10 bits (for PyroWave, see
@@ -139,11 +202,46 @@ HDR10 (HEVC Main10 or AV1 10-bit). It is off by default. Hestia RS offers
 * the window's GPU renderer draws 10-bit pictures (16-bit textures);
 * the compositor has colour management (`wp_color_manager_v1`) that takes PQ
   BT.2020 video, and a screen is in HDR mode (KDE Plasma 6: System Settings →
-  Display → Enable HDR; GNOME: Settings → Displays → HDR).
+  Display → Enable HDR; GNOME: Settings → Displays → HDR; for Hyprland and Sway
+  see below);
+* the window can have a 10-bit surface for it, and that surface has not failed
+  since Hestia started.
 
-Otherwise the stream is SDR and a short notice says 10-bit wasn't
-negotiated; the log and the stream report's "HDR on this client" section
-say which piece was missing ("VA-API HDR10 offer").
+Otherwise the stream is SDR and a short notice says why;
+the log and the stream report's "HDR on this client" section
+say which piece was missing ("VA-API HDR10 offer"). **Check HDR
+compatibility** on a host's tools page asks the same questions without a
+stream: the screens and their modes, the 10-bit decoders under this host's
+settings, whether the window can have an HDR surface, and the best format
+shared with the host. The decoder an HDR stream would use gets the trial a
+stream makes for the resolution, also when no screen is in HDR mode. For Vulkan
+Video that trial doesn't ask for the size, so only a stream can tell whether it
+works there. The check names what is missing. HDR10+ isn't shown on Linux: there
+it is HDR10.
+
+Hyprland and Sway have no such switch. It is a line in their config:
+
+* Hyprland: `cm = "hdr"` and `bitdepth = 10` in the monitor's `hl.monitor({ … })`
+  in `hyprland.lua`, or `bitdepth, 10, cm, hdr` at the end of its `monitor` line in
+  `hyprland.conf`. Hyprland's automatic HDR (`render.cm_auto_hdr`) doesn't
+  help: it waits for an app that shows HDR, and Hestia waits for a screen in HDR
+  mode.
+* Sway 1.12 and later: `output <name> hdr on`. The screen and Sway's renderer
+  must support it.
+
+HDR in Hestia hasn't been tried on either of them yet.
+
+For testing, the environment variable `HESTIA_HDR_OUTPUT` overrides the
+compositor's part:
+
+* `auto` (the default): as above;
+* `hdr`: screens count as HDR even if none seems to be in HDR mode. The
+  compositor must still take PQ BT.2020 video;
+* `tonemap`: HDR10 is taken whatever the screens are and tone-mapped to SDR in
+  the window (see below), with no HDR surface.
+
+The decoder and renderer conditions stay. An override is logged once and named
+in the stream report and in the compatibility check.
 
 HDR10 video goes on a 10-bit Wayland surface below the window, tagged PQ
 BT.2020 for the compositor, which maps it to the screen. The window draws
@@ -176,8 +274,8 @@ primaries and luminance, primaries must lie within BT.2020 (or within 0.002 of
 it, as DCI-P3's red does), and MaxFALL must not exceed MaxCLL. The surface is
 described again when the host's metadata changes.
 
-If the HDR surface can't be made, or the screen leaves HDR mode before the
-stream starts, 10-bit video is tone-mapped into the window (BT.2390, from the
+If the HDR surface fails during a stream, or the screen leaves HDR mode before
+the stream starts, 10-bit video is tone-mapped into the window (BT.2390, from the
 host's MaxCLL or mastering peak, or 1000 cd/m² when it sends neither, to SDR
 white at 203 cd/m²).
 
@@ -195,6 +293,10 @@ report has it under "HDR10 game tone mapping".
 A host whose own screen isn't in HDR mode sends SDR in the 10-bit stream and
 says so. That video is drawn in the window with the stream's own colours, with
 no HDR surface or tone map, and a notice says the host is sending SDR.
+
+Hermes can say before the stream starts that it will be SDR, for example for an
+app on a private desktop. Hestia then asks for 8-bit video, which costs less to
+copy and decode, and shows Hermes's reason. This also applies on Android.
 
 The statistics overlay says which of these a 10-bit stream gets: `HDR` (handed to
 the compositor as HDR), `HDR shown as SDR` or `10-bit SDR`. The stream report
@@ -238,7 +340,7 @@ and OpenH264 decodes.
   import is refused, the device switches to decoding into the driver's own
   surfaces, the ones the DMA-BUFs were exported from, and the access unit
   is decoded again at once; the device stays in that mode for the rest of
-  the process, so the benchmark's discovery carries over to the stream.
+  the process, so a benchmark's discovery carries over to the stream.
   `HESTIA_VAAPI_SURFACES=driver` or `=imported` fixes the mode instead.
 * **Latency**: upstream cros-codecs finishes a picture only when the next
   one starts and outputs it only when its DPB needs the room (one to
@@ -287,16 +389,16 @@ run time, so GStreamer stays optional.
   again on a new pipeline at once; if it fails there too, OpenH264 takes over,
   as for VA-API's H.264.
 * **Checked** in CI through FFmpeg's software decoder (`avdec_h264`) in the
-  same pipeline: its pictures, as NV12 and I420, must equal OpenH264's. The
-  hardware decoders themselves have not been tried on a board yet.
+  same pipeline: its pictures, as NV12 and I420, must equal OpenH264's. Of
+  the hardware decoders, only `v4l2h264dec` has been tried, on one device.
 
 ### MediaCodec Direct video (Android)
 
-For HEVC Main 10 in Direct video, Hestia RS uses the vendor's
+For HEVC Main 10 in Direct video, Hestia uses the vendor's
 `vdec-lowlatency` option on Realtek Codec2 decoders. Android's standard
 `low-latency` option can leave some TCL TVs waiting for frames.
 
-If this Realtek decoder fails to start or stalls, Hestia RS tries once with
+If this Realtek decoder fails to start or stalls, Hestia tries once with
 its low-latency options disabled. Three input timeouts within ten seconds
 also trigger recovery on this path.
 
@@ -348,9 +450,9 @@ installing `nasm`, rebuild it: `cargo clean -p openh264-sys2`.
 ## 4. Presentation
 
 The decoder thread hands each picture to a presenter (`presentation.rs` in
-`hestia-frontend`), which keeps only the newest one in a `PictureMailbox`
-shared with the UI thread. A newer picture replaces one that was not shown
-yet (counted as "replaced before handoff" / "replaced before draw"). The
+`hestia-frontend`), which keeps the newest one in a `PictureMailbox`
+shared with the UI thread. By default a newer picture replaces one that was
+not shown yet (counted as "replaced before handoff" / "replaced before draw"). The
 renderers below belong to the Slint shell (`apps/hestia-app`); another UI
 toolkit would provide its own (see [FRONTENDS.md](FRONTENDS.md)).
 
@@ -358,7 +460,7 @@ toolkit would provide its own (see [FRONTENDS.md](FRONTENDS.md)).
   them into an image on the event loop, then creates a texture for that image
   and uploads it, every frame.
 * **Native pictures** only request a redraw. The window's GPU renderer takes
-  the newest one inside Slint's rendering notifier, with Slint's GL context
+  the next one inside Slint's rendering notifier, with Slint's GL context
   current, and draws it into one RGBA texture that the stream view keeps
   showing as a borrowed texture. Every bit of GL state it changes is put
   back afterwards.
@@ -401,6 +503,102 @@ each one reaches the screen up to a refresh sooner. KWin does this for a
 full-screen window when Display settings → "Allow tearing in full screen"
 is on; elsewhere the hint changes nothing. The report counts the frames the
 compositor showed that way.
+
+Settings → **Video frame pacing** decides which native picture a refresh
+draws (Direct video on Android has its own schedule, `pacing.rs`):
+
+* *Prefer lowest latency* (default): the newest. When a picture is late, one
+  refresh repeats the old picture and the next drops one of the two that
+  arrived together.
+* *Smoothest*: keeps one earlier picture and draws it first, so two that
+  arrive together take successive refreshes. Unless the display is faster
+  than the stream, the pictures then stay one refresh behind until another
+  late one uses that up.
+* *Balanced*: like Smoothest, but when every picture of two seconds had to
+  wait for the display (4 ms or more), it drops one to return to the lowest
+  delay (*of these, dropped to catch up* in the report). When that did not
+  help, because the window is slow or the pictures arrive just too late for a
+  refresh, it waits twice as long before the next try, up to 64 seconds. With
+  a picture late about once a second it behaves like Smoothest, delay
+  included; the rarer late pictures are, the closer it gets to the lowest
+  latency, in delay and in drops. It can drop more than the lowest latency
+  when the stream is slightly faster than the display. On displays of 120 Hz
+  and more a wait is often shorter than 4 ms, so it catches up less often. A
+  stream much faster than the display (90 fps on 60 Hz) stays behind, as with
+  Smoothest: a drop would not shorten that queue.
+
+Pictures converted on the CPU are not paced: the newest one is shown.
+
+### Variable refresh
+
+A screen with variable refresh (VRR, FreeSync, G-Sync) refreshes when a picture
+comes. That removes the wait for the next refresh, but every difference in how
+long pictures travel and decode then shows as uneven motion.
+
+Settings → Decoding → **Follow the game's rhythm (beta)** (desktop, off by
+default) shows each picture the same time after the host captured it
+(`host_pacing.rs`). Hestia learns from the last 240 pictures how long most of
+them need, and lets the early ones wait for that. No picture waits longer than
+4 ms or half the time between two pictures; one that comes later than planned is
+shown at once. This works on top of the frame pacing above and stops by itself,
+picture by picture, when
+
+* the compositor doesn't report variable refresh, or can't tell (gamescope),
+* the pictures come about as fast as the screen's highest rate. Choose the frame
+  rate marked *for variable refresh*, such as 116 fps on a 120 Hz screen,
+* the host sends no usable times.
+
+If no picture was shown this way twelve seconds into a stream, Hestia says why,
+where it can tell.
+
+To use it, turn on variable refresh for the screen: in KDE Plasma under Display
+Configuration → Adaptive sync → Automatic, in Hyprland with `vrr = 2`. Then
+stream in full screen, at that frame rate. The report says *shown in the host's rhythm: X of Y
+pictures* with the reasons for the others, and *as they are shown* under **Frame
+rhythm** says how even it was. A simulation (not a measurement):
+`cargo test -p hestia-media motion_follows -- --nocapture`. This hasn't been
+tried on a real screen with variable refresh yet.
+
+A simulation (not a measurement) in `picture_mailbox.rs` compares the three:
+`cargo test -p hestia-media costs_less_delay -- --nocapture`.
+
+Direct video on Android has no window that draws; there the pacing decides
+which refresh a decoded picture is released for (`pacing.rs`):
+
+* *Prefer lowest latency* releases the newest picture for right now. Of two
+  released within one refresh, the display shows only the newer one.
+* *Balanced* also releases the newest picture at once, but for a refresh of its
+  own: the next one a picture can still make, or the one after it when that is
+  taken. If that is taken too, as in a burst, the picture replaces the last
+  one, and so does the first picture after a burst, so its delay doesn't stay.
+  When every picture of two seconds had to wait for an earlier one, one is
+  replaced to bring the delay down. When that lasted less than a second, the
+  next try waits twice as long, up to 64 seconds. When clearly more pictures
+  come than the display has refreshes, as with 120 fps at 60 Hz, none waits:
+  each refresh gets the newest. Nothing stays in the codec, and a release is
+  never timed before an earlier one.
+* *Smoothest* shows pictures oldest first, one per refresh, in a queue of up to
+  50 ms. While it is full, output waits in the codec; of more pictures than
+  fit, the oldest are dropped.
+
+*The next refresh a picture can make* depends on the device. A phone may need a
+few milliseconds from the release to the refresh, a TV about a whole refresh.
+Balanced and Smoothest start with half a refresh before the vsync timestamps
+and then learn both the real refreshes and the time needed from the system's
+render times (Android 13+). The time stays between a quarter of a refresh and
+two refreshes. It grows only when more pictures missed a refresh than made it
+with less time, and a longer time is forgotten within half a minute or so.
+Without render times the start values stay. They also stay on devices whose
+render times aren't real: Android's codecs may call back as soon as a picture
+is queued and just repeat the time it was released for. Pacing ignores such
+times once 30 in a row match the requested ones to the microsecond and at least
+one of them is impossible: not after the release, or not yet reached when the
+callback came. A later time that differs ends that. When no time within the
+bounds explains them, the start values apply for 2 seconds and learning starts
+over; each time in a row doubles that, up to 64 seconds. The same happens when
+pictures also appear halfway between the refreshes Android reports, as on a
+120 Hz display that gives the app 60 Hz. Render times that are off by a constant
+few milliseconds can't be told apart from refreshes that are.
 
 ## 5. Cost per 1080p frame (desktop)
 
@@ -446,19 +644,113 @@ The report's video sections, from the network to the screen:
   many were replaced before being shown; on Wayland, how many frames with a
   new picture the compositor showed, discarded (a newer one replaced them),
   showed without a copy, or showed without waiting for a refresh (tearing).
+  *Replaced before draw* includes the pictures dropped to catch up.
+  *Variable refresh* is what the compositor reported, not proof that the
+  panel's rate changed: *reported for 1180 of 1200 pictures* counts the ones
+  shown without a constant refresh rate, *not reported (fixed 60.0 Hz)* means
+  every one had a constant rate (the latest is shown), and *cannot tell* means
+  there was no feedback, or gamescope, which always reports a fixed rate.
+  *Refreshes between new pictures, estimated from timing* leaves out pictures
+  without a constant rate, and says so when there were any.
+* **Frame rhythm**: where motion becomes uneven. The host puts a time on each
+  picture (the RTP timestamp, 90 kHz). For each picture and the one before it,
+  the report compares the gap between the host's times with the gap between
+  the same two pictures when they arrived (first packet), were decoded and
+  were shown. Only gaps are compared, so the clocks need not agree.
+  * *Uneven motion* is the short answer: *already in the host's times*, *added
+    after the host's times* (and at which of those stages it can be seen), both,
+    *little*, or *cannot tell* with the reason. More than one uneven gap in a
+    hundred counts.
+  * *Host's frame times* counts gaps that differ from the gap before by more
+    than half a frame (8.5 ms at 60 fps). A game that runs below the stream's
+    rate, or a desktop that only changes now and then, has many.
+  * *As pictures arrive* / *as they are decoded* / *as they are shown* count
+    gaps that are more than half a frame off the host's, and say by how much
+    (p50/p95/p99). One late picture makes two: a long gap and a short one. A
+    display that isn't at a multiple of the stream's rate is off by up to one
+    of its refreshes. That can stay under the limit and show only in the
+    percentiles: 40 fps on a 60 Hz display is always off by 8.3 ms.
+  * Pictures the pacing skipped or the network lost are no error by themselves:
+    the next one shown is compared with the last one shown, by both clocks.
+    They still make motion coarser, so *uneven motion* adds how many of the
+    pictures that arrived have no time on screen, when that is more than one
+    in a hundred. Pictures the host repeated are passed over, and so are gaps
+    over 250 ms (pauses, restarts).
+  * **The host's times are not the game's.** Hermes takes them at capture, and
+    0.8.1 and older move one within a quarter of a frame of a steady beat onto
+    that beat. An even host line doesn't prove that the game was even.
+  * The shown times come from the compositor (Wayland) or, on Android 13+,
+    from direct video's render callbacks.
+    Without them, or when they only repeat the release times (see *direct
+    video* below), the line stops at the decoder and says so. *Cannot tell*
+    about the host means its times stand still, run backwards or don't run at
+    90 kHz, as with hosts that don't send any.
 * **Direct video** (Android): releases to the surface and the system's
   render callbacks (Android 13+). *Visible buffer release to render (system
   clock)* is the time from a picture's release to the refresh that showed
   it, as the system reports it; *… to callback arrival* adds the callback's
   own delivery. Pictures are released for the current system time, which
   lets the window replace one still waiting for the screen with a newer one
-  instead of queuing both.
-* **Settings**: whether hardware decoding and the GPU path were on.
+  instead of queuing both; *Balanced* and *Smoothest* time them half a refresh
+  before the one they are meant for.
+  *Real display times: not reported by this device* means the render times only
+  repeat the times the pictures were released for. The report then leaves out
+  everything it would take from them: the time to the screen, the gaps between
+  shown pictures and what was not confirmed.
+  *Released but not confirmed on screen* counts the releases whose callback
+  hadn't come after 5 seconds. Most of them were replaced by a newer picture for
+  the same refresh, but a callback can also get lost. *Pictures queued for a
+  later refresh* and *pictures dropped to catch up* are the pacing's own
+  decisions; the latter includes the pictures Balanced replaced in a burst or
+  because the stream is faster than the display.
+* **Display refresh** (Android, in every pacing mode): which rate the display
+  really ran at.
+  * *Panel and app* is the short answer. The panel's rate is that of its active
+    mode (`Display.getMode()`). The app's is `Display.getRefreshRate()`, the
+    rate of the vsync callbacks Android gives it. From Android 12 the two can
+    differ: *DIFFERENT: the panel runs at 120 Hz, the app gets only every 2nd
+    refresh (60 Hz)*. Up to Android 11 they are the same. The rate the pacing
+    measured from those callbacks (*display refresh seen by pacing*) is compared
+    as well. *Prefer lowest latency* and streams without direct video don't
+    measure one, and the line says so. The pacing's rate is the one it had most
+    often. It counts only while pictures are shown, and not within about a
+    second of a change, when the two sides can be a moment apart. The line is
+    about the rates the display had longest, counted once a second, because the
+    touch that ends a stream can change them. Rates within 3 % count as the
+    same, so 59.94 and 60 Hz do.
+  * *At the start* is from before the stream asks for a rate, *at the end*
+    from just before the stream stops. Changes in between are in the report's
+    events with their time, the first 100 of them.
+  * *Rate asked for* is what `Surface.setFrameRate` was given on Android 11+,
+    for direct video and, above 60 fps, for the app's own window. It is the
+    stream's frame rate. Direct video with *Prefer lowest latency* asks for the
+    highest rate of the panel that is a whole multiple of it, such as 120 Hz
+    for 60 fps: a picture then waits less for the next refresh. It is a hint: Android may keep another rate.
+    *Rates the panel has* lists those at the active size, and a faster one if
+    another size has it.
+  * It doesn't show when a picture was on screen: the *Direct video* and *Frame
+    rhythm* lines do. On a panel with a variable refresh rate the mode's rate is
+    the highest.
+* **Settings**: whether hardware decoding and the GPU path were on, and the
+  frame pacing (on Android only where it takes effect).
 
 The live diagnosis (stats overlay, and per second in the report) blames
-**decode** when decoding plus conversion takes more than 60% of the frame
-time, and **display** when decoded pictures are replaced before being shown
-(more than 2%).
+**decode** when fewer pictures come out of the decoder than went in for two
+seconds, and **client frame drops** when the client discards more than 5% of
+the decoded pictures (at least three in a second) instead of showing them. A
+picture discarded now and then is only counted.
+
+**Fewer frames from the host** states that the host averaged less than 90% of
+the requested frame rate over five seconds, at least three of them below it,
+while the picture was moving and nothing was lost on the way. It isn't an error, so it has no warning sign and isn't
+counted as a spike: a game capped at 30 fps looks like this. When it isn't
+intended, look at the game, the capture or the encoder on the host. It says
+nothing while the picture stands still, when Hermes only repeats it now and
+then (told by the bitrate; PyroWave spends as much on still pictures, so it is
+never judged). Any other verdict goes first.
+
+The summary's *Frames* line adds up a session: what the host sent of what was
+asked for, what the network lost, and what the client skipped or discarded.
 
 ### Chasing lag
 
@@ -476,8 +768,8 @@ picture's way into parts that can be compared:
   the toolkit.
 
 After the draw, *GPU draw submission to on screen* (Wayland) and *visible
-buffer release to render* (Android direct video) carry the way to the
-refresh that showed the picture.
+buffer release to render* (Android direct video, on devices that report real
+display times) carry the way to the refresh that showed the picture.
 
 What the report doesn't see: one-way network delay (only the round trip),
 input's way back to the host, the display's delay where the window can't
@@ -531,7 +823,7 @@ waiting to decode can be replaced by the newest one.
 
 With **HDR (beta)** on, PyroWave carries HDR10 from a host that says it can.
 No Hermes release does yet, and this has not run against a host or on a GPU.
-Without it, the app refuses PyroWave with HDR on.
+From other hosts PyroWave streams in 8-bit SDR, with a notice.
 
 * Before launch, the host's `/serverinfo` must have `HermesPyroWaveHdr10` set
   to 1. `ServerCodecModeSupport` has no part in it: other hosts give its
@@ -563,7 +855,7 @@ For a local Linux build, run `scripts/build-pyrowave.sh linux target/debug/lib`
 the decoder with the encoded test picture on Linux (CI uses Mesa 26 Lavapipe with `LP_NATIVE_VECTOR_WIDTH=512`):
 
 ```sh
-LD_LIBRARY_PATH="$PWD/target/debug/lib" cargo test -p hestia-media decodes_reference_frame_on_vulkan -- --ignored
+LD_LIBRARY_PATH="$PWD/target/debug/lib" cargo test -p hestia-media decodes_reference_frame_on_vulkan -- --ignored --test-threads=1
 ```
 
 For local Android packaging, set `ANDROID_NDK_HOME` to the app's NDK, then

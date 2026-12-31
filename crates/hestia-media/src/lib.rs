@@ -53,10 +53,13 @@ pub mod dump;
 pub mod gpu_video;
 #[cfg(target_os = "linux")]
 mod gst_decoder;
+pub mod host_pacing;
 #[cfg(all(target_os = "linux", feature = "openh264"))]
 mod linux_decoder;
 #[cfg(target_os = "android")]
 pub mod mediacodec;
+#[cfg(any(target_os = "android", test))]
+mod mediacodec_setup;
 pub mod microphone;
 pub mod native_picture;
 pub mod null;
@@ -71,6 +74,7 @@ mod pyrowave;
 mod pyrowave_dmabuf;
 #[cfg(target_os = "linux")]
 mod pyrowave_readback;
+pub mod rhythm;
 #[cfg(feature = "openh264")]
 pub mod software_h264;
 #[cfg(all(feature = "vaapi", target_os = "linux"))]
@@ -80,6 +84,8 @@ pub mod video_decoder;
 mod vk_gpu;
 #[cfg(all(feature = "vulkan-video", target_os = "linux"))]
 pub mod vulkan_video;
+#[cfg(target_os = "linux")]
+pub mod wayland_clipboard;
 #[cfg(target_os = "linux")]
 pub mod wayland_colour;
 #[cfg(target_os = "linux")]
@@ -182,12 +188,12 @@ pub enum DirectPacing {
     /// Release each picture as soon as it is decoded.
     #[default]
     Immediate,
-    /// At most one picture per display refresh. Pictures ready together
-    /// take successive refreshes, queued at most about one 60 Hz refresh
-    /// past the next one; older pictures beyond that are dropped.
+    /// At most one picture per display refresh. A picture whose refresh is
+    /// taken waits for the one after it; beyond that the newest picture
+    /// replaces the last one.
     Balanced,
-    /// Like Balanced, with a queue of up to about 50 ms, so a burst after a
-    /// network stall is shown instead of dropped.
+    /// One picture per refresh, oldest first, with a queue of up to about
+    /// 50 ms, so a burst after a network stall is shown instead of dropped.
     Smoothest,
 }
 

@@ -71,20 +71,33 @@ pub fn pyrowave_decoder(
 }
 
 /// [`pyrowave_decoder`] for an HDR launch: it offers PyroWave in 10 bits
-/// only. The error says what this client is missing for it; the stream can
-/// still be SDR then. `strict_gpu_only`: pictures must stay in GPU memory.
+/// only. The error says what is missing for it, `host` being whether the host
+/// sends it; the stream can still be SDR then. `strict_gpu_only`: pictures must stay in GPU memory.
 #[cfg(target_os = "linux")]
 pub fn pyrowave_ten_bit_decoder(
     width: u32,
     height: u32,
     hardware: bool,
     gpu: Option<Arc<GpuOutput>>,
+    host: bool,
     strict_gpu_only: bool,
 ) -> Result<DecoderChoice, String> {
     if !hardware {
         return Err("Enable hardware decoding to use PyroWave".into());
     }
-    crate::pyrowave::open_ten_bit(width, height, gpu, strict_gpu_only)
+    crate::pyrowave::open_ten_bit(width, height, gpu, host, strict_gpu_only)
+}
+
+/// Whether [`pyrowave_ten_bit_decoder`]'s decoder opens at this size, whether
+/// or not HDR can be shown.
+#[cfg(target_os = "linux")]
+pub fn check_pyrowave_ten_bit(
+    width: u32,
+    height: u32,
+    gpu: Option<Arc<GpuOutput>>,
+    strict_gpu_only: bool,
+) -> Result<(), String> {
+    crate::pyrowave::check_ten_bit(width, height, gpu, strict_gpu_only)
 }
 
 /// The last HDR launch's answer from [`pyrowave_ten_bit_decoder`], for the
@@ -132,6 +145,8 @@ pub fn select_decoder_for_renderer(
             .into_iter()
             .filter(|&f| !f.ten_bit || decoder.supports(f))
             .collect();
+        #[cfg(all(target_os = "linux", feature = "openh264"))]
+        let decoder = crate::linux_decoder::without_fallback(decoder, colorimetry);
         return Ok((decoder, formats));
     }
     if hardware && let Some(decoder) = probe_hardware(colorimetry) {

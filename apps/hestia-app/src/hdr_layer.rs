@@ -172,26 +172,31 @@ impl Mastering {
     }
 }
 
+/// The window's Wayland display and surface.
+pub(crate) fn window_surface(window: &slint::Window) -> Result<(NonNull<c_void>, NonNull<c_void>), String> {
+    window
+        .with_winit_window(|window| {
+            let display = match window.display_handle().ok()?.as_raw() {
+                RawDisplayHandle::Wayland(handle) => handle.display,
+                _ => return None,
+            };
+            let surface = match window.window_handle().ok()?.as_raw() {
+                RawWindowHandle::Wayland(handle) => handle.surface,
+                _ => return None,
+            };
+            Some((display, surface))
+        })
+        .flatten()
+        .ok_or_else(|| "the window is not a Wayland window".into())
+}
+
 impl HdrLayer {
     /// Below `window`'s Wayland surface, when the compositor takes PQ
     /// BT.2020 video. Call on the UI thread with the window's GL context
     /// current (the 10-bit surface uses its EGL display).
     /// `metadata`: the host's HDR10 metadata so far.
     pub(crate) fn new(window: &slint::Window, metadata: Option<HdrStaticMetadata>) -> Result<Self, String> {
-        let (display, parent) = window
-            .with_winit_window(|window| {
-                let display = match window.display_handle().ok()?.as_raw() {
-                    RawDisplayHandle::Wayland(handle) => handle.display,
-                    _ => return None,
-                };
-                let surface = match window.window_handle().ok()?.as_raw() {
-                    RawWindowHandle::Wayland(handle) => handle.surface,
-                    _ => return None,
-                };
-                Some((display, surface))
-            })
-            .flatten()
-            .ok_or("the window is not a Wayland window")?;
+        let (display, parent) = window_surface(window)?;
         let physical = window.size();
         // SAFETY: winit's display and the window's surface, both alive as
         // long as the window, which outlives its renderer (the owner).
@@ -366,7 +371,7 @@ impl HdrLayer {
 
     /// Shows a picture across the window (`physical` pixels, `scale` per
     /// logical pixel), placed as `video_scale` says; the swap commits it.
-    /// `after_draw` as in [`TenBitSurface::show`].
+    /// `after_draw` as in [`TenBitSurface::show`], with the layer's surface.
     pub(crate) fn show<R>(
         &mut self,
         picture: TenBitPicture<'_>,
@@ -374,12 +379,14 @@ impl HdrLayer {
         physical: (u32, u32),
         scale: f32,
         video_scale: VideoScale,
-        after_draw: impl FnOnce() -> R,
+        after_draw: impl FnOnce(&WlSurface) -> R,
     ) -> Result<R, String> {
         self.fit(physical, scale)?;
         // Committed with the picture's buffer by the swap.
         self.follow_metadata(metadata);
-        let after = self.gl.show(picture, physical, video_scale, after_draw)?;
+        let after = self
+            .gl
+            .show(picture, physical, video_scale, || after_draw(&self.surface))?;
         self.shown = Some((physical, video_scale));
         // Nothing is expected here; keeps the queue from growing.
         let _ = self.queue.dispatch_pending(&mut self.state);

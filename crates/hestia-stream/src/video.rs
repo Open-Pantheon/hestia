@@ -23,6 +23,7 @@ use hestia_crypto::stream::{GCM_TAG_LEN, gcm_decrypt_in_place, gcm_session};
 use log::{debug, info, warn};
 
 use crate::fec;
+use crate::media_route::VIDEO_TIMEOUT;
 use crate::pool::{BufferPool, PooledBytes};
 use crate::sink::{EncodedFrame, KeyframeCause, KeyframeRequester, SubmitResult, VideoCodec, VideoFormat, VideoSink};
 
@@ -112,6 +113,8 @@ pub struct AssembledFrame {
     pub keyframe: bool,
     pub host_latency_100us: u16,
     pub received_at: Instant,
+    /// The RTP timestamp of its packets.
+    pub timestamp: u32,
 }
 
 #[derive(Debug, Default, Clone, Copy, PartialEq, Eq)]
@@ -163,8 +166,8 @@ pub struct FrameFecStatus(pub [u8; 21]);
 
 /// Shard buffers are all the same size and every packet copies into one, so
 /// they are recycled instead of allocated per packet: about 4 000 allocations
-/// a second at 4K. A frame holds up to 4 blocks of up to 255 shards, so the
-/// ring is sized for a couple of frames and nothing more.
+/// a second at 4K. The ring is sized for a couple of ordinary frames and
+/// nothing more; the largest have a few thousand shards.
 const MAX_POOLED_SHARDS: usize = 512;
 
 #[derive(Default)]
@@ -278,9 +281,21 @@ impl Block {
 struct FrameState {
     number: u32,
     received_at: Instant,
+    timestamp: u32,
     blocks: [Option<Block>; 4],
     last_block: usize,
     result: Option<Option<AssembledFrame>>,
+}
+
+impl FrameState {
+    /// Whether the frame header, at the start of the first shard, says so.
+    /// An incomplete frame may lack that shard: then it doesn't count as one.
+    fn is_keyframe(&self) -> bool {
+        self.blocks[0]
+            .as_ref()
+            .and_then(|block| block.shards[0].as_ref())
+            .is_some_and(|shard| shard.get(SHARD_HEADER_LEN + 3) == Some(&2))
+    }
 }
 
 /// Reassembles frames from shards. Pure logic, no I/O. Newer frames may finish
@@ -322,6 +337,9 @@ pub enum AssemblerOutput {
     Frame(AssembledFrame),
     /// A frame was lost; the decoder needs an IDR to recover.
     NeedIdr,
+    /// The lost frame reported next was a keyframe; its first packet came
+    /// at this time.
+    KeyframeLost(Instant),
 }
 
 impl FrameAssembler {
@@ -377,9 +395,12 @@ impl FrameAssembler {
 
     fn packet_info(&self, packet: &[u8]) -> Option<PacketInfo> {
         let info = parse_packet(packet)?;
-        let total_shards = usize::from(info.data_shards) + usize::from(info.parity_shards());
+        let parity_shards = usize::from(info.parity_shards());
+        let total_shards = usize::from(info.data_shards) + parity_shards;
+        // Only a block with parity is limited by the code. The host sends the
+        // blocks of a very large frame without, with up to 1023 packets each.
         (info.data_shards != 0
-            && total_shards <= fec::MAX_SHARDS
+            && (parity_shards == 0 || total_shards <= fec::MAX_SHARDS)
             && usize::from(info.fec_index) < total_shards
             && info.block <= info.last_block
             && packet.len() <= self.shard_len)
@@ -418,6 +439,7 @@ impl FrameAssembler {
                     FrameState {
                         number: info.frame,
                         received_at: now,
+                        timestamp: info.timestamp,
                         blocks: Default::default(),
                         last_block: usize::from(info.last_block),
                         result: None,
@@ -450,6 +472,7 @@ impl FrameAssembler {
                             &payloads,
                             self.codec,
                             frame.received_at,
+                            frame.timestamp,
                             &self.pool,
                         ));
                         Self::recycle_blocks(&mut frame.blocks, &mut self.shard_pool);
@@ -531,7 +554,15 @@ impl FrameAssembler {
                         self.stats.frames += 1;
                         out.push(AssemblerOutput::Frame(frame));
                     }
-                    Some(_) => self.stats.dropped_waiting_idr += 1,
+                    Some(_) => {
+                        // The stream begins with a keyframe. A delta frame
+                        // seen first means that it was lost before any packet
+                        // of it came, so nothing else reports it.
+                        if self.stats.frames + self.stats.lost_frames + self.stats.dropped_waiting_idr == 0 {
+                            out.push(AssemblerOutput::NeedIdr);
+                        }
+                        self.stats.dropped_waiting_idr += 1;
+                    }
                     None => self.mark_lost(1, out),
                 }
                 continue;
@@ -564,6 +595,9 @@ impl FrameAssembler {
                     {
                         out.push(AssemblerOutput::FecStatus(block.status()));
                     }
+                }
+                if self.codec != VideoCodec::PyroWave && expired.is_keyframe() {
+                    out.push(AssemblerOutput::KeyframeLost(expired.received_at));
                 }
                 Self::recycle_blocks(&mut expired.blocks, &mut self.shard_pool);
                 1
@@ -661,6 +695,20 @@ impl FrameAssembler {
         self.stats.max_reorder_window_us = self.stats.max_reorder_window_us.max(us);
     }
 
+    /// Continues at `frame` once a keyframe comes, without counting what the
+    /// other route played alone as lost. Returns whether anything was skipped.
+    fn skip_to(&mut self, frame: u32) -> bool {
+        if !self.next_frame.is_some_and(|next| frame_before(next, frame)) {
+            return false;
+        }
+        for mut skipped in self.pending.drain(..) {
+            Self::recycle_blocks(&mut skipped.blocks, &mut self.shard_pool);
+        }
+        self.next_frame = Some(frame);
+        self.wait_for_keyframe();
+        true
+    }
+
     fn mark_lost(&mut self, count: u32, out: &mut Vec<AssemblerOutput>) {
         self.stats.lost_frames += u64::from(count);
         if self.codec == VideoCodec::PyroWave {
@@ -673,9 +721,24 @@ impl FrameAssembler {
     }
 }
 
+/// Tells the host's frame times from the ones on repeated pictures.
+#[derive(Default)]
+struct HostTimes {
+    reports_latency: bool,
+}
+
+impl HostTimes {
+    /// Hermes and Sunshine send no latency (0) with a picture they encoded
+    /// again: it has no capture time, and its timestamp is when it was sent.
+    fn of(&mut self, frame: &AssembledFrame) -> Option<u32> {
+        self.reports_latency |= frame.host_latency_100us > 0;
+        (frame.host_latency_100us > 0 || !self.reports_latency).then_some(frame.timestamp)
+    }
+}
+
 /// Joins shard payloads into an access unit and strips the frame header.
 pub fn depacketize(frame: u32, payloads: &[Vec<u8>], codec: VideoCodec) -> Option<AssembledFrame> {
-    depacketize_at(frame, payloads, codec, Instant::now(), &BufferPool::default())
+    depacketize_at(frame, payloads, codec, Instant::now(), 0, &BufferPool::default())
 }
 
 fn depacketize_at(
@@ -683,6 +746,7 @@ fn depacketize_at(
     payloads: &[impl AsRef<[u8]>],
     codec: VideoCodec,
     received_at: Instant,
+    timestamp: u32,
     pool: &BufferPool,
 ) -> Option<AssembledFrame> {
     let first = payloads.first()?.as_ref();
@@ -716,6 +780,7 @@ fn depacketize_at(
             keyframe: true,
             host_latency_100us: latency,
             received_at,
+            timestamp,
         });
     }
 
@@ -739,13 +804,15 @@ fn depacketize_at(
             data.pop();
         }
     }
-    let keyframe = frame_type == 2 || is_keyframe_bitstream(&data, codec);
+    // AV1 has no start codes to look for, so there the type alone decides.
+    let keyframe = frame_type == 2 || (codec != VideoCodec::Av1 && is_keyframe_bitstream(&data, codec));
     Some(AssembledFrame {
         frame,
         data,
         keyframe,
         host_latency_100us: latency,
         received_at,
+        timestamp,
     })
 }
 
@@ -959,7 +1026,7 @@ pub struct VideoCounters {
     pub packets: AtomicU64,
     pub fec_reports_sent: AtomicU64,
     /// [`crate::control::Control::report_loss_stats`] sends that left the socket.
-    /// The host needs them to size adaptive FEC, so a session that shows none
+    /// They only reach the host's log, so a session that shows none
     /// means the client never counted a loss, not that the link was clean.
     pub loss_stats_sent: AtomicU64,
     pub bytes: AtomicU64,
@@ -1207,7 +1274,7 @@ impl VideoReceiver {
                         while !stop.load(Ordering::Relaxed) {
                             seq += 1;
                             let _ = socket.send_to(&ping_packet(payload.as_ref(), seq), remote);
-                            std::thread::sleep(PING_INTERVAL);
+                            std::thread::park_timeout(PING_INTERVAL);
                         }
                     })?,
             );
@@ -1234,9 +1301,7 @@ impl VideoReceiver {
 
     fn shutdown(&mut self) {
         self.stop.store(true, Ordering::Relaxed);
-        for t in self.threads.drain(..) {
-            let _ = t.join();
-        }
+        crate::join_all(&mut self.threads);
     }
 }
 
@@ -1256,6 +1321,8 @@ enum VideoInactivity {
 struct VideoActivity {
     started: Instant,
     last_packet: Option<Instant>,
+    /// When the other route last played a picture, if there is one.
+    other_picture: Option<Instant>,
     probed: bool,
 }
 
@@ -1264,6 +1331,7 @@ impl VideoActivity {
         Self {
             started,
             last_packet: None,
+            other_picture: None,
             probed: false,
         }
     }
@@ -1275,8 +1343,21 @@ impl VideoActivity {
         self.probed = false;
     }
 
+    fn other_route_played(&mut self, at: Instant) {
+        if self.other_picture.replace(at) != Some(at) {
+            self.probed = false;
+        }
+    }
+
+    /// Whether the other route went on after the last packet here.
+    fn paused(&self) -> bool {
+        self.last_packet
+            .zip(self.other_picture)
+            .is_some_and(|(packet, other)| other.saturating_duration_since(packet) >= VIDEO_TIMEOUT)
+    }
+
     fn inactivity(&mut self, now: Instant) -> Option<VideoInactivity> {
-        let Some(last) = self.last_packet else {
+        let Some(last) = self.last_packet.max(self.other_picture) else {
             return (now.duration_since(self.started) >= FIRST_DATA_TIMEOUT)
                 .then_some(VideoInactivity::WaitingForFirstPacket);
         };
@@ -1306,13 +1387,14 @@ impl DecoderRequests {
             KeyframeCause::Error => &self.error,
             KeyframeCause::Backlog => &self.backlog,
         }
-        .store(true, Ordering::Relaxed);
+        .store(true, Ordering::Release);
     }
 
-    /// Takes both: one keyframe answers them, at the error's pace.
+    /// Takes both: one keyframe answers them, at the error's pace. Acquire, so
+    /// that the keyframe a request is about is visible too.
     fn take(&self) -> Option<KeyframeCause> {
-        let error = self.error.swap(false, Ordering::Relaxed);
-        let backlog = self.backlog.swap(false, Ordering::Relaxed);
+        let error = self.error.swap(false, Ordering::Acquire);
+        let backlog = self.backlog.swap(false, Ordering::Acquire);
         if error {
             Some(KeyframeCause::Error)
         } else {
@@ -1590,6 +1672,7 @@ fn receive_loop(
     let session = cfg.decrypt_key.as_ref().map(gcm_session);
     let mut activity = VideoActivity::new(Instant::now());
     let mut first_frame = false;
+    let mut host_times = HostTimes::default();
     let mut check_hdr10plus = cfg.hdr10plus;
     let has_hdr10plus = match cfg.format.codec {
         VideoCodec::Av1 => contains_av1_hdr10plus,
@@ -1597,6 +1680,10 @@ fn receive_loop(
     };
     let mut check_dolby_vision = cfg.hevc_dolby_vision;
     let mut idr = IdrRequests::default();
+    let other_route = sink.other_route();
+    let mut other_keyframe = None;
+    // This copy needs a keyframe, but the other route still plays without one.
+    let mut held_back = false;
     // Packet and byte totals accumulate here and reach the shared counters on
     // a cadence (see PUBLISH_*), not once per datagram.
     let mut packet_run = 0u64;
@@ -1614,7 +1701,19 @@ fn receive_loop(
         {
             idr.note_timing(&counters.recovery);
         }
-        if let Some(cause) = decoder_wants_idr.take()
+        // Taken before the keyframe is read: a request about a keyframe that
+        // comes in between must not count as answered by it.
+        let decoder_request = decoder_wants_idr.take();
+        // Looked at before the request is handled: it may be about this keyframe.
+        let keyframe = other_route.as_ref().and_then(|other| other.last_keyframe());
+        if keyframe != other_keyframe {
+            other_keyframe = keyframe;
+            if idr.pending_since.is_none_or(|asked| keyframe > Some(asked)) {
+                idr.keyframe_arrived();
+                held_back |= assembler.waiting_for_idr;
+            }
+        }
+        if let Some(cause) = decoder_request
             && cfg.format.codec != VideoCodec::PyroWave
         {
             assembler.wait_for_keyframe();
@@ -1664,6 +1763,11 @@ fn receive_loop(
         } else {
             None
         };
+        let mut other_plays = false;
+        if let Some(at) = other_route.as_ref().and_then(|other| other.last_picture()) {
+            activity.other_route_played(at);
+            other_plays = now.saturating_duration_since(at) < VIDEO_TIMEOUT;
+        }
         // One clock reading per turn, shared by expiry, the assembler and the
         // idle checks; `Instant::now()` is a syscall on some platforms and this
         // loop runs once per datagram.
@@ -1672,6 +1776,9 @@ fn receive_loop(
             if let Some((packet, info)) =
                 packet.and_then(|packet| assembler.packet_info(packet).map(|info| (packet, info)))
             {
+                if activity.paused() {
+                    held_back |= assembler.skip_to(info.frame);
+                }
                 activity.received(now);
                 outputs.extend(assembler.add_shard(packet, info, now));
             }
@@ -1703,6 +1810,9 @@ fn receive_loop(
         for output in outputs {
             match output {
                 AssemblerOutput::FecStatus(status) => emit(VideoFeedback::FecStatus(status)),
+                AssemblerOutput::KeyframeLost(first_packet) => idr.keyframe_lost(first_packet),
+                // The first picture can't wait: a fallback needs to have seen one.
+                AssemblerOutput::NeedIdr if other_plays && first_frame => held_back = true,
                 AssemblerOutput::NeedIdr => {
                     if let Some(reason) = idr.want(now, IdrReason::Loss) {
                         counters.recovery.request(reason, idr.loss_detected_at, emit);
@@ -1730,6 +1840,7 @@ fn receive_loop(
                     counters.frames.fetch_add(1, Ordering::Relaxed);
                     counters.last_good_frame.store(frame.frame, Ordering::Relaxed);
                     if frame.keyframe {
+                        held_back = false;
                         let (request, loss) = idr.keyframe_arrived();
                         recovered_loss = loss.or(recovered_loss);
                         if let Some(request) = request {
@@ -1743,6 +1854,7 @@ fn receive_loop(
                             .fetch_add(u64::from(frame.host_latency_100us) * 100, Ordering::Relaxed);
                         counters.host_latency_frames.fetch_add(1, Ordering::Relaxed);
                     }
+                    let host_time = host_times.of(&frame);
                     let encoded = EncodedFrame {
                         frame_number: frame.frame,
                         keyframe: frame.keyframe,
@@ -1751,6 +1863,7 @@ fn receive_loop(
                         idr_requested_at: recovered_request,
                         loss_detected_at: recovered_loss,
                         host_latency: Some(Duration::from_micros(frame.host_latency_100us as u64 * 100)),
+                        host_time,
                     };
                     let honour = cfg.format.codec != VideoCodec::PyroWave;
                     if gate.offer(sink.as_mut(), encoded, honour) == Offered::NeedKeyframe {
@@ -1764,6 +1877,13 @@ fn receive_loop(
         if let Some(cause) = gate.waiting() {
             assembler.wait_for_keyframe();
             if let Some(reason) = idr.want(Instant::now(), cause.into()) {
+                counters.recovery.request(reason, idr.loss_detected_at, emit);
+            }
+        }
+        // Without packets here, a keyframe couldn't arrive either.
+        if held_back && !other_plays && activity.last_packet == Some(now) {
+            held_back = false;
+            if let Some(reason) = idr.want(now, IdrReason::Loss) {
                 counters.recovery.request(reason, idr.loss_detected_at, emit);
             }
         }
@@ -1811,10 +1931,12 @@ impl From<KeyframeCause> for IdrReason {
 /// Keyframe requests: one in flight at a time. Losses while waiting don't
 /// ask again (each IDR is large; asking per lost frame floods a lossy link
 /// with keyframes and makes the loss worse); if none arrives within the
-/// retry time, ask once more. A loss right after a usable keyframe waits for
-/// the minimum gap since the last request. Both follow the link's round
-/// trip once it is known ([`IdrRequests::adapt`]). When keyframes don't help
-/// (the decoder fails again right after each one), requests space out, up to
+/// retry time, ask once more, or already after the minimum gap when the
+/// keyframe came but was lost ([`IdrRequests::keyframe_lost`]). A loss
+/// right after a usable keyframe waits for the minimum gap since the last
+/// request. Both follow the link's round trip once it is known
+/// ([`IdrRequests::adapt`]). When keyframes don't help (the decoder fails
+/// again right after each one), requests space out, up to
 /// [`IdrRequests::MAX_GAP`] apart, until the stream runs cleanly again.
 /// A decoder that only fell behind is not failing: its request waits for the
 /// minimum gap at most, and neither adds to that spacing nor cuts it short.
@@ -1823,6 +1945,8 @@ struct IdrRequests {
     /// First assembly loss in this episode, including deferred requests.
     loss_detected_at: Option<Instant>,
     pending_since: Option<Instant>,
+    /// The keyframe that answered the pending request was lost.
+    answer_lost: bool,
     first_request: Option<Instant>,
     last_sent: Option<Instant>,
     /// The last request that wasn't for a backlog: how long ago the decoder
@@ -1846,6 +1970,7 @@ impl Default for IdrRequests {
         Self {
             loss_detected_at: None,
             pending_since: None,
+            answer_lost: false,
             first_request: None,
             last_sent: None,
             last_recovery: None,
@@ -1955,6 +2080,7 @@ impl IdrRequests {
             self.last_recovery = Some(now);
         }
         self.pending_since = Some(now);
+        self.answer_lost = false;
         self.first_request.get_or_insert(now);
         self.last_sent = Some(now);
         self.grew = false;
@@ -1962,11 +2088,19 @@ impl IdrRequests {
         reason
     }
 
+    /// A keyframe was lost whose first packet came at `first_packet`. If that
+    /// was after the pending request, it most likely was the answer. An older
+    /// keyframe says nothing about it: the answer may still be on its way.
+    fn keyframe_lost(&mut self, first_packet: Instant) {
+        self.answer_lost |= self.pending_since.is_some_and(|asked| first_packet > asked);
+    }
+
     /// A request is due: the pending one went unanswered for too long, or
     /// a held-back one's gap has passed.
     fn retry_due(&mut self, now: Instant) -> Option<IdrReason> {
+        let retry = if self.answer_lost { self.min_gap } else { self.retry };
         match (self.pending_since, self.last_sent) {
-            (Some(at), _) if now.duration_since(at) >= self.retry => Some(self.send(now, IdrReason::Retry)),
+            (Some(at), _) if now.duration_since(at) >= retry => Some(self.send(now, IdrReason::Retry)),
             (None, Some(last)) => self
                 .deferred
                 .filter(|&reason| now.duration_since(last) >= self.spacing(reason))
@@ -2082,6 +2216,7 @@ mod tests {
             idr_requested_at: None,
             loss_detected_at: None,
             host_latency: None,
+            host_time: None,
         }
     }
 
@@ -2175,6 +2310,32 @@ mod tests {
     }
 
     #[test]
+    fn video_inactivity_counts_the_other_route() {
+        let start = Instant::now();
+        let mut watchdog = VideoActivity::new(start);
+        for second in 0..20 {
+            let now = start + Duration::from_secs(second);
+            watchdog.other_route_played(now);
+            assert_eq!(watchdog.inactivity(now + Duration::from_secs(1)), None);
+        }
+        // Both routes are silent from here on.
+        let last = start + Duration::from_secs(19);
+        for _ in 0..3 {
+            watchdog.other_route_played(last);
+        }
+        assert_eq!(
+            watchdog.inactivity(last + VIDEO_STALL_PROBE),
+            Some(VideoInactivity::Probe)
+        );
+        watchdog.other_route_played(last);
+        assert_eq!(watchdog.inactivity(last + VIDEO_STALL_PROBE), None);
+        assert_eq!(
+            watchdog.inactivity(last + VIDEO_STALL_TIMEOUT),
+            Some(VideoInactivity::Stalled)
+        );
+    }
+
+    #[test]
     fn reassembles_with_losses() {
         let mut asm = FrameAssembler::new(PACKET_SIZE as u32, VideoCodec::H264);
         let data = h264_frame(10_000, true);
@@ -2195,6 +2356,56 @@ mod tests {
         assert_eq!(frames[0].data, data);
         assert!(frames[0].keyframe);
         assert_eq!(asm.stats.recovered_packets, 2);
+    }
+
+    /// The packets of a frame the host found too large for parity: four
+    /// blocks, each with more data packets than the code could cover.
+    fn packetize_without_parity(frame: u32, data: &[u8], idr: bool) -> Vec<Vec<u8>> {
+        let blocksize = PACKET_SIZE + MAX_RTP_HEADER_LEN;
+        let capacity = blocksize - SHARD_HEADER_LEN;
+        let mut payload = vec![0x01, 0, 0, if idr { 2 } else { 1 }, 0, 0, 0, 0];
+        payload.extend_from_slice(data);
+        let last = (payload.len() - 1) % capacity + 1;
+        payload[4..6].copy_from_slice(&(last as u16).to_le_bytes());
+        let chunks: Vec<&[u8]> = payload.chunks(capacity).collect();
+        let per_block = chunks.len().div_ceil(4);
+        let mut packets = Vec::new();
+        for (block, chunks) in chunks.chunks(per_block).enumerate() {
+            for (index, chunk) in chunks.iter().enumerate() {
+                let mut packet = vec![0u8; blocksize];
+                let nv = MAX_RTP_HEADER_LEN;
+                packet[0] = 0x80 | FLAG_EXTENSION;
+                packet[2..4].copy_from_slice(&(packets.len() as u16).to_be_bytes());
+                packet[nv + 4..nv + 8].copy_from_slice(&frame.to_le_bytes());
+                packet[nv + 8] = FLAG_CONTAINS_PIC_DATA;
+                packet[nv + 11] = (block << 4 | 3 << 6) as u8;
+                let fec_info = (index << 12 | chunks.len() << 22) as u32;
+                packet[nv + 12..nv + 16].copy_from_slice(&fec_info.to_le_bytes());
+                packet[SHARD_HEADER_LEN..SHARD_HEADER_LEN + chunk.len()].copy_from_slice(chunk);
+                packets.push(packet);
+            }
+        }
+        packets
+    }
+
+    #[test]
+    fn a_frame_too_large_for_parity_is_assembled() {
+        let data = h264_frame(1_800_000, true);
+        for codec in [VideoCodec::H264, VideoCodec::PyroWave] {
+            let mut asm = FrameAssembler::new(PACKET_SIZE as u32, codec);
+            let packets = packetize_without_parity(1, &data, true);
+            assert!(packets.len() > 4 * fec::MAX_SHARDS, "{} packets", packets.len());
+            let out: Vec<_> = packets.iter().flat_map(|p| asm.add(p)).collect();
+            assert!(
+                matches!(&out[..], [AssemblerOutput::Frame(f)] if f.keyframe && f.data == data),
+                "{codec:?}: {} outputs",
+                out.len()
+            );
+            // One packet less and the frame is lost, as there is nothing to
+            // rebuild it from.
+            let mut asm = FrameAssembler::new(PACKET_SIZE as u32, codec);
+            assert!(packets[1..].iter().all(|p| asm.add(p).is_empty()));
+        }
     }
 
     #[test]
@@ -2222,6 +2433,39 @@ mod tests {
         assert_eq!(asm.stats.dropped_waiting_idr, 1);
         let out = feed(&mut asm, 4, true, 0);
         assert!(matches!(&out[..], [AssemblerOutput::Frame(f)] if f.keyframe && f.frame == 4));
+    }
+
+    #[test]
+    fn a_frame_keeps_the_hosts_time_even_when_recovered() {
+        let mut asm = FrameAssembler::new(PACKET_SIZE as u32, VideoCodec::H264);
+        let mut feed = |number: u32, timestamp: u32, lost: usize| {
+            let mut packets = packetize(number, &h264_frame(5000, number == 1), PACKET_SIZE, 50, 0, number == 1);
+            for packet in &mut packets {
+                packet[4..8].copy_from_slice(&timestamp.to_be_bytes());
+            }
+            let mut out: Vec<_> = packets.iter().skip(lost).flat_map(|p| asm.add(p)).collect();
+            match out.remove(0) {
+                AssemblerOutput::Frame(frame) => frame,
+                other => panic!("{other:?}"),
+            }
+        };
+        assert_eq!(feed(1, 0xffff_fc18, 0).timestamp, 0xffff_fc18);
+        assert_eq!(feed(2, 500, 1).timestamp, 500, "the first packet was lost");
+    }
+
+    #[test]
+    fn a_repeated_frame_has_no_host_time() {
+        let mut frame = depacketize(1, &[vec![1; 64]], VideoCodec::H264).unwrap();
+        let mut times = HostTimes::default();
+        let mut time = |latency, timestamp| {
+            frame.host_latency_100us = latency;
+            frame.timestamp = timestamp;
+            times.of(&frame)
+        };
+        assert_eq!(time(0, 1), Some(1), "a host that reports no latency at all");
+        assert_eq!(time(50, 2), Some(2));
+        assert_eq!(time(0, 3), None);
+        assert_eq!(time(50, 4), Some(4));
     }
 
     #[test]
@@ -2428,9 +2672,11 @@ mod tests {
             }
             out
         };
-        // Before the first keyframe nothing can be decoded.
+        // Before the first keyframe nothing can be decoded. It was lost, so it
+        // is asked for, once.
+        assert_eq!(feed(&mut asm, 0, false, 0), [AssemblerOutput::NeedIdr]);
         assert!(feed(&mut asm, 1, false, 0).is_empty());
-        assert_eq!(asm.stats.dropped_waiting_idr, 1);
+        assert_eq!(asm.stats.dropped_waiting_idr, 2);
         assert!(matches!(feed(&mut asm, 2, true, 0)[..], [AssemblerOutput::Frame(_)]));
         // Frame 3 is lost: the keyframe is still asked for, but frame 4 goes on.
         assert!(feed(&mut asm, 3, false, 3).is_empty());
@@ -2449,7 +2695,7 @@ mod tests {
         asm.wait_for_keyframe();
         assert!(feed(&mut asm, 8, false, 0).is_empty());
         assert!(matches!(&feed(&mut asm, 9, true, 0)[..], [AssemblerOutput::Frame(f)] if f.keyframe));
-        assert_eq!(asm.stats.dropped_waiting_idr, 2);
+        assert_eq!(asm.stats.dropped_waiting_idr, 3);
         assert_eq!(asm.stats.lost_frames, 1);
     }
 
@@ -2577,6 +2823,81 @@ mod tests {
         assert_eq!(idr.keyframe_arrived(), (None, None));
         assert_eq!(idr.retry_due(ms(5000)), None);
         assert_eq!(idr.want(ms(5001), IdrReason::Loss), Some(IdrReason::Loss));
+    }
+
+    #[test]
+    fn a_lost_keyframe_is_told_apart_from_other_losses() {
+        let expire = |codec, idr, kept: std::ops::Range<usize>| {
+            let mut asm = FrameAssembler::new(PACKET_SIZE as u32, codec);
+            let start = Instant::now();
+            let lost = packetize(9, &h264_frame(4000, idr), PACKET_SIZE, 20, 0, idr);
+            let next = packetize(10, &h264_frame(4000, false), PACKET_SIZE, 20, 8, false);
+            for p in &lost[kept] {
+                assert!(asm.add_at(p, start).is_empty());
+            }
+            let newer = start + Duration::from_millis(16);
+            assert!(asm.add_at(&next[1], newer).is_empty());
+            (start, asm.expire(newer + REORDER_WINDOW))
+        };
+        let (start, out) = expire(VideoCodec::H264, true, 0..2);
+        assert_eq!(out, [AssemblerOutput::KeyframeLost(start), AssemblerOutput::NeedIdr]);
+        // Without the first shard nothing says what the frame was.
+        assert_eq!(expire(VideoCodec::H264, true, 1..3).1, [AssemblerOutput::NeedIdr]);
+        assert_eq!(expire(VideoCodec::H264, false, 0..2).1, [AssemblerOutput::NeedIdr]);
+        assert_eq!(expire(VideoCodec::PyroWave, true, 0..2).1, []);
+    }
+
+    #[test]
+    fn a_lost_keyframe_is_asked_for_again_after_the_minimum_gap() {
+        let t0 = Instant::now();
+        let ms = |n| t0 + Duration::from_millis(n);
+        let mut idr = IdrRequests::default();
+        idr.adapt(
+            Duration::from_millis(20),
+            Duration::from_millis(2),
+            Duration::from_millis(16),
+        );
+        assert_eq!((idr.retry, idr.min_gap), (ms(200) - t0, ms(100) - t0));
+        // A keyframe already arriving when the request went out isn't its answer.
+        assert_eq!(idr.want(ms(0), IdrReason::Loss), Some(IdrReason::Loss));
+        idr.keyframe_lost(ms(0));
+        assert_eq!(idr.want(ms(20), IdrReason::Loss), None);
+        assert_eq!(idr.retry_due(ms(199)), None);
+        assert_eq!(idr.retry_due(ms(200)), Some(IdrReason::Retry));
+        // The answer is lost: the next request keeps the minimum gap.
+        idr.keyframe_lost(ms(230));
+        assert_eq!(idr.want(ms(250), IdrReason::Loss), None);
+        assert_eq!(idr.retry_due(ms(299)), None);
+        assert_eq!(idr.retry_due(ms(300)), Some(IdrReason::Retry));
+        // It has its own answer to wait for, for the full time.
+        assert_eq!(idr.want(ms(320), IdrReason::Loss), None);
+        assert_eq!(idr.retry_due(ms(499)), None);
+        // Known only after the gap has passed: ask right away.
+        idr.keyframe_lost(ms(330));
+        assert_eq!(idr.want(ms(499), IdrReason::Loss), Some(IdrReason::Retry));
+        assert_eq!(idr.keyframe_arrived(), (Some(t0), Some(t0)), "still the same recovery");
+        // With no request pending there is nothing to shorten.
+        idr.keyframe_lost(ms(520));
+        assert_eq!(idr.retry_due(ms(5000)), None);
+    }
+
+    #[test]
+    fn a_lost_keyframe_keeps_the_spacing_of_decoder_errors() {
+        let t0 = Instant::now();
+        let ms = |n| t0 + Duration::from_millis(n);
+        let mut idr = IdrRequests::default();
+        assert!(idr.want(ms(0), IdrReason::Decoder).is_some());
+        idr.keyframe_arrived();
+        assert!(idr.want(ms(100), IdrReason::Decoder).is_none());
+        assert!(idr.retry_due(ms(250)).is_some());
+        idr.keyframe_arrived();
+        assert!(idr.want(ms(300), IdrReason::Decoder).is_none());
+        assert!(idr.retry_due(ms(750)).is_some());
+        let gap = idr.gap;
+        assert!(gap > idr.min_gap);
+        idr.keyframe_lost(ms(800));
+        assert_eq!(idr.retry_due(ms(1000)), Some(IdrReason::Retry));
+        assert_eq!(idr.gap, gap);
     }
 
     #[test]
@@ -2923,6 +3244,7 @@ mod tests {
 #[cfg(test)]
 mod receive_tests {
     use super::*;
+    use crate::media_route::OtherRoute;
 
     #[test]
     fn batch_reader_sees_every_datagram() {
@@ -2947,5 +3269,240 @@ mod receive_tests {
             }
         }
         assert_eq!(seen, vec![0, 1, 2, 3, 4]);
+    }
+
+    #[derive(Default)]
+    struct NullSink {
+        other_route: Option<Arc<OtherRoute>>,
+        requester: Arc<std::sync::OnceLock<KeyframeRequester>>,
+    }
+
+    impl VideoSink for NullSink {
+        fn setup(&mut self, _: VideoFormat, _: u32, _: u32, _: u32) -> Result<(), String> {
+            Ok(())
+        }
+        fn attach_keyframe_requester(&mut self, requester: KeyframeRequester) {
+            let _ = self.requester.set(requester);
+        }
+        fn other_route(&self) -> Option<Arc<OtherRoute>> {
+            self.other_route.clone()
+        }
+        fn submit(&mut self, _: EncodedFrame) -> SubmitResult {
+            SubmitResult::Ok
+        }
+    }
+
+    const PACKET_SIZE: usize = 1392;
+
+    /// A running receiver, the host's socket and the address to send to, and
+    /// what the receiver reported when.
+    fn start_receiver(
+        sink: NullSink,
+    ) -> (
+        VideoReceiver,
+        UdpSocket,
+        SocketAddr,
+        std::sync::mpsc::Receiver<(Instant, VideoFeedback)>,
+    ) {
+        let host = UdpSocket::bind("127.0.0.1:0").unwrap();
+        host.set_read_timeout(Some(Duration::from_secs(5))).unwrap();
+        let cfg = VideoConfig {
+            report_fec: true,
+            remote: host.local_addr().unwrap(),
+            local: None,
+            ping_payload: None,
+            packet_size: PACKET_SIZE as u32,
+            format: VideoFormat {
+                codec: VideoCodec::H264,
+                ten_bit: false,
+                yuv444: false,
+            },
+            hdr10plus: false,
+            hevc_dolby_vision: false,
+            width: 1280,
+            height: 720,
+            fps: 60,
+            decrypt_key: None,
+            round_trip: Arc::default(),
+            show_through_loss: false,
+        };
+        let (events, reported) = std::sync::mpsc::channel();
+        let receiver = VideoReceiver::start_with_events(cfg, Box::new(sink), move |event| {
+            let _ = events.send((Instant::now(), event));
+        })
+        .unwrap();
+        let (_, to) = host.recv_from(&mut [0; 64]).unwrap();
+        (receiver, host, to, reported)
+    }
+
+    /// The parts of a frame of `len` bytes, with sequence numbers of its own.
+    fn frame(number: u32, len: usize, idr: bool) -> Vec<Vec<u8>> {
+        packetize(number, &vec![1; len], PACKET_SIZE, 20, number as u16 * 8, idr)
+    }
+
+    #[test]
+    fn a_lost_answer_is_requested_again_before_the_retry_time() {
+        let (receiver, host, to, reported) = start_receiver(NullSink::default());
+        let requested = || loop {
+            let (at, event) = reported.recv_timeout(Duration::from_secs(5)).unwrap();
+            if matches!(event, VideoFeedback::NeedIdr { .. }) {
+                return at;
+            }
+        };
+        host.send_to(&frame(1, 4000, false)[0], to).unwrap();
+        host.send_to(&frame(2, 500, false)[0], to).unwrap();
+        let first = requested();
+        // The keyframe comes, but only its first packet makes it.
+        host.send_to(&frame(3, 4000, true)[0], to).unwrap();
+        host.send_to(&frame(4, 500, false)[0], to).unwrap();
+        let waited = requested() - first;
+        assert!(waited < IdrRequests::RETRY * 3 / 4, "{waited:?}");
+        assert!(waited > IdrRequests::MIN_GAP / 2, "{waited:?}");
+        let recovery = &receiver.counters.recovery;
+        assert_eq!(recovery.loss_requests.load(Ordering::Relaxed), 1);
+        assert_eq!(recovery.retries.load(Ordering::Relaxed), 1);
+        receiver.stop();
+    }
+
+    /// A receiver whose other route has just played a picture.
+    struct TwoRoutes {
+        receiver: VideoReceiver,
+        host: UdpSocket,
+        to: SocketAddr,
+        reported: std::sync::mpsc::Receiver<(Instant, VideoFeedback)>,
+        other_route: Arc<OtherRoute>,
+        requester: Arc<std::sync::OnceLock<KeyframeRequester>>,
+    }
+
+    impl TwoRoutes {
+        fn start() -> Self {
+            let other_route = Arc::new(OtherRoute::default());
+            let requester = Arc::default();
+            let (receiver, host, to, reported) = start_receiver(NullSink {
+                other_route: Some(other_route.clone()),
+                requester: Arc::clone(&requester),
+            });
+            other_route.played(true, Instant::now());
+            Self {
+                receiver,
+                host,
+                to,
+                reported,
+                other_route,
+                requester,
+            }
+        }
+
+        fn send(&self, number: u32, idr: bool) {
+            for packet in frame(number, 500, idr) {
+                self.host.send_to(&packet, self.to).unwrap();
+            }
+        }
+
+        /// Plays a picture over the other route every 10 ms.
+        fn play_other_route(&self, time: Duration) {
+            let end = Instant::now() + time;
+            while Instant::now() < end {
+                self.other_route.played(false, Instant::now());
+                std::thread::sleep(Duration::from_millis(10));
+            }
+        }
+
+        /// When a keyframe was asked for since the last call.
+        fn requests(&self) -> Vec<Instant> {
+            self.reported
+                .try_iter()
+                .filter(|(_, event)| matches!(event, VideoFeedback::NeedIdr { .. }))
+                .map(|(at, _)| at)
+                .collect()
+        }
+    }
+
+    #[test]
+    fn a_loss_waits_for_a_keyframe_request_until_the_other_route_stops() {
+        for ended in [false, true] {
+            let routes = TwoRoutes::start();
+            routes.send(1, true);
+            routes.send(3, false);
+            routes.play_other_route(Duration::from_millis(400));
+            assert_eq!(routes.requests(), [], "the other route still played");
+
+            let stopped = Instant::now();
+            if ended {
+                routes.other_route.ended();
+            }
+            for number in 4..40 {
+                routes.send(number, false);
+                std::thread::sleep(Duration::from_millis(10));
+            }
+            let requests = routes.requests();
+            assert_eq!(requests.len(), 1, "{requests:?}");
+            let waited = requests[0] - stopped;
+            let limit = if ended { Duration::ZERO } else { VIDEO_TIMEOUT };
+            assert!(waited < limit + Duration::from_millis(100), "{waited:?}");
+            routes.receiver.stop();
+        }
+    }
+
+    #[test]
+    fn a_missing_first_picture_is_asked_for_at_once() {
+        let routes = TwoRoutes::start();
+        routes.send(2, false);
+        routes.play_other_route(Duration::from_millis(100));
+        assert_eq!(routes.requests().len(), 1);
+        routes.receiver.stop();
+    }
+
+    #[test]
+    fn a_keyframe_on_the_other_route_answers_the_decoder() {
+        let routes = TwoRoutes::start();
+        let ask = || routes.requester.get().unwrap().request(KeyframeCause::Error);
+        ask();
+        routes.play_other_route(Duration::from_millis(50));
+        routes.other_route.played(true, Instant::now());
+        routes.play_other_route(IdrRequests::RETRY * 2);
+        assert_eq!(routes.requests().len(), 1);
+
+        // The decoder drops everything until it gets a keyframe, so a lost one
+        // has to be asked for again.
+        ask();
+        routes.play_other_route(IdrRequests::RETRY * 3 / 2);
+        assert_eq!(routes.requests().len(), 2);
+        routes.receiver.stop();
+    }
+
+    #[test]
+    fn a_bad_keyframe_on_the_other_route_does_not_answer_its_own_error() {
+        let routes = TwoRoutes::start();
+        let ask = || routes.requester.get().unwrap().request(KeyframeCause::Error);
+        ask();
+        for _ in 0..2 {
+            routes.play_other_route(Duration::from_millis(50));
+            assert_eq!(routes.requests().len(), 1);
+            routes.other_route.played(true, Instant::now());
+            ask();
+            routes.play_other_route(IdrRequests::MIN_GAP * 3);
+        }
+        assert_eq!(routes.requests().len(), 1);
+        routes.receiver.stop();
+    }
+
+    #[test]
+    fn pictures_sent_over_the_other_route_alone_are_not_lost() {
+        let routes = TwoRoutes::start();
+        for number in 1..4 {
+            routes.send(number, number == 1);
+        }
+        routes.play_other_route(VIDEO_TIMEOUT * 2);
+        routes.send(3_604, false);
+        routes.play_other_route(Duration::from_millis(50));
+        routes.send(3_605, true);
+        routes.play_other_route(PUBLISH_INTERVAL * 3);
+        assert_eq!(routes.requests(), []);
+        let counters = &routes.receiver.counters;
+        assert_eq!(counters.lost_frames.load(Ordering::Relaxed), 0);
+        assert_eq!(counters.dropped_waiting_idr.load(Ordering::Relaxed), 1);
+        assert_eq!(counters.last_good_frame.load(Ordering::Relaxed), 3_605);
+        routes.receiver.stop();
     }
 }

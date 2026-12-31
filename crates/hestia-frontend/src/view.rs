@@ -3,7 +3,7 @@
 use hestia_core::nvhttp::{AppInfo, codecs};
 use hestia_core::{
     AudioLayout, CodecPreference, HostRecord, HostSnapshot, LaunchMode, MediaEncryptionPolicy, Preset, StreamSettings,
-    VideoRange, VideoScale,
+    StreamingProtocol, VideoRange, VideoScale,
 };
 
 use crate::ui::{AppCard, HostCard, SettingsForm, View};
@@ -23,6 +23,7 @@ pub fn mode_options(native: Option<(u32, u32, u32)>, s: &StreamSettings) -> (Vec
     if let Some((w, h, hz)) = native {
         sizes.push((w, h));
         rates.push(hz);
+        rates.extend(variable_refresh_rate(hz));
     }
     sizes.push((s.width, s.height));
     rates.push(s.fps);
@@ -31,6 +32,20 @@ pub fn mode_options(native: Option<(u32, u32, u32)>, s: &StreamSettings) -> (Vec
     rates.sort_unstable();
     rates.dedup();
     (sizes, rates)
+}
+
+/// The frame rate for variable refresh on a desktop screen of up to `hz`: a
+/// little slower, so that no picture has to queue for the screen.
+fn variable_refresh_rate(hz: u32) -> Option<u32> {
+    (cfg!(target_os = "linux") && (100..=600).contains(&hz)).then(|| hz - (hz * hz).div_ceil(3_600))
+}
+
+fn frame_rate_label(fps: u32, native: Option<(u32, u32, u32)>) -> String {
+    if native.is_some_and(|(_, _, hz)| variable_refresh_rate(hz) == Some(fps)) {
+        format!("{fps} fps (for variable refresh)")
+    } else {
+        format!("{fps} fps")
+    }
 }
 
 pub fn resolution_label((w, h): (u32, u32), native: Option<(u32, u32, u32)>) -> String {
@@ -216,7 +231,7 @@ fn settings_form_with(s: &StreamSettings, native: Option<(u32, u32, u32)>, pyrow
     let index = |found: Option<usize>| found.unwrap_or(0) as i32;
     SettingsForm {
         resolution_options: sizes.iter().map(|&m| resolution_label(m, native)).collect(),
-        fps_options: rates.iter().map(|f| format!("{f} fps")).collect(),
+        fps_options: rates.iter().map(|&fps| frame_rate_label(fps, native)).collect(),
         preset: index(Preset::ALL.iter().position(|&p| p == s.preset)),
         preset_hint: preset_hint(native),
         video_scale: s.video_scale.index(),
@@ -255,6 +270,11 @@ fn settings_form_with(s: &StreamSettings, native: Option<(u32, u32, u32)>, pyrow
                 .iter()
                 .position(|&policy| policy == s.media_encryption),
         ),
+        streaming_protocol: index(
+            StreamingProtocol::ALL
+                .iter()
+                .position(|&protocol| protocol == s.streaming_protocol),
+        ),
         gamescope: s.launch_mode == LaunchMode::Gamescope,
         optimize: s.optimize_game_settings,
         clipboard: s.clipboard_sync,
@@ -268,8 +288,10 @@ fn settings_form_with(s: &StreamSettings, native: Option<(u32, u32, u32)>, pyrow
         gpu_video: s.gpu_video,
         direct_video: s.direct_video,
         allow_tearing: s.allow_tearing,
+        follow_host_rhythm: s.follow_host_rhythm,
         system_keys: s.system_keys,
         controller_model: s.controller_model.map_or(0, |model| model as i32),
+        controller_rumble: s.controller_rumble,
         device_motion: s.device_motion,
         frame_pacing: index(hestia_core::FramePacing::ALL.iter().position(|&p| p == s.frame_pacing)),
         show_video_through_loss: s.show_video_through_loss,
@@ -361,6 +383,10 @@ pub fn settings_from_form(form: &SettingsForm, base: &StreamSettings) -> StreamS
             .get(form.media_encryption as usize)
             .copied()
             .unwrap_or(base.media_encryption),
+        streaming_protocol: StreamingProtocol::ALL
+            .get(form.streaming_protocol as usize)
+            .copied()
+            .unwrap_or(base.streaming_protocol),
         launch_mode: if form.gamescope {
             LaunchMode::Gamescope
         } else {
@@ -387,10 +413,12 @@ pub fn settings_from_form(form: &SettingsForm, base: &StreamSettings) -> StreamS
         gpu_video: form.gpu_video,
         direct_video: form.direct_video,
         allow_tearing: form.allow_tearing,
+        follow_host_rhythm: form.follow_host_rhythm,
         system_keys: form.system_keys,
         controller_model: hestia_core::stream::input::ControllerModel::ALL
             .into_iter()
             .find(|m| *m as i32 == form.controller_model),
+        controller_rumble: form.controller_rumble,
         device_motion: form.device_motion,
         frame_pacing: hestia_core::FramePacing::ALL
             .get(form.frame_pacing as usize)
@@ -407,8 +435,13 @@ pub fn settings_from_form(form: &SettingsForm, base: &StreamSettings) -> StreamS
 }
 
 /// Shows `s` in the settings form and updates the picture scale.
+/// A preset shows what it means on this display, whatever screen it was saved on.
 pub fn load_settings_into(ui: &dyn View, s: &StreamSettings, native: Option<(u32, u32, u32)>) {
-    ui.show_settings(settings_form(s, native));
+    let mut s = s.clone();
+    if let Some(native) = native {
+        hestia_core::presets::fit(&mut s, native, crate::platform::native_rate_known());
+    }
+    ui.show_settings(settings_form(&s, native));
     ui.set_stream_video_scale(s.video_scale.index());
 }
 
@@ -417,12 +450,12 @@ pub fn read_settings_from(ui: &dyn View, base: &StreamSettings) -> StreamSetting
     settings_from_form(&ui.settings_form(), base)
 }
 
-/// "Hestia RS 0.1.0 (abc1234)"; CI sets HESTIA_BUILD_ID to the commit.
+/// "Hestia 0.1.0 (abc1234)"; CI sets HESTIA_BUILD_ID to the commit.
 pub fn version_text() -> String {
     let build = option_env!("HESTIA_BUILD_ID")
         .filter(|id| !id.is_empty())
         .map_or_else(|| "local build".to_owned(), |id| id.chars().take(7).collect());
-    format!("Hestia RS {} ({build})", env!("CARGO_PKG_VERSION"))
+    format!("Hestia {} ({build})", env!("CARGO_PKG_VERSION"))
 }
 
 #[cfg(test)]
@@ -445,7 +478,14 @@ mod mode_tests {
                 (3840, 2160)
             ]
         );
-        assert_eq!(rates, vec![30, 60, 90, 120, 144]);
+        assert_eq!(rates, vec![30, 60, 90, 116, 120, 144]);
+        for (hz, fps) in [(60, None), (120, Some(116)), (144, Some(138)), (240, Some(224))] {
+            assert_eq!(variable_refresh_rate(hz), fps);
+        }
+        let label = frame_rate_label(116, Some((2400, 1080, 120)));
+        assert_eq!(label, "116 fps (for variable refresh)");
+        assert_eq!(numbers(&label), vec![116]);
+        assert_eq!(frame_rate_label(120, Some((2400, 1080, 120))), "120 fps");
         assert_eq!(
             resolution_label((2400, 1080), Some((2400, 1080, 120))),
             "2400 × 1080 (native)"
@@ -466,6 +506,22 @@ mod mode_tests {
     }
 
     #[test]
+    fn another_screen_keeps_what_the_form_was_edited_to() {
+        let laptop = Some((1920, 1200, 60));
+        let mut edited = StreamSettings::default();
+        (edited.width, edited.height, edited.fps, edited.bitrate_kbps) = (1920, 1200, 60, 33_000);
+        edited.microphone = true;
+        let form = settings_form_with(&edited, laptop, true);
+        let read = settings_from_form(&form, &StreamSettings::default());
+        let form = settings_form_with(&read, Some((3840, 2160, 165)), true);
+        assert_eq!(settings_from_form(&form, &StreamSettings::default()), edited);
+        assert_eq!(form.preset_hint, "This display: 3840 × 2160 at 165 Hz");
+        assert_eq!(form.resolution_options[form.resolution as usize], "1920 × 1200");
+        assert!(form.resolution_options.iter().any(|o| o == "3840 × 2160 (native)"));
+        assert!(form.fps_options.iter().any(|o| o == "165 fps"));
+    }
+
+    #[test]
     fn the_settings_form_round_trips() {
         let native = Some((2400, 1080, 120));
         let mut s = StreamSettings::default();
@@ -476,9 +532,11 @@ mod mode_tests {
         s.gpu_video = false;
         s.direct_video = false;
         s.allow_tearing = true;
+        s.follow_host_rhythm = true;
         s.system_keys = false;
         s.frame_pacing = hestia_core::FramePacing::Balanced;
         s.controller_model = Some(hestia_core::stream::input::ControllerModel::DualShock4);
+        s.controller_rumble = false;
         s.device_motion = true;
         s.show_video_through_loss = true;
         s.strict_gpu_only = true;
@@ -490,6 +548,7 @@ mod mode_tests {
         s.launch_mode = LaunchMode::Gamescope;
         s.gamepad_source = hestia_core::settings::GamepadSource::All;
         s.media_encryption = MediaEncryptionPolicy::Require;
+        s.streaming_protocol = StreamingProtocol::WebTransport;
         let form = settings_form_with(&s, native, true);
         assert_eq!(
             form.resolution_options[form.resolution as usize],
@@ -502,6 +561,7 @@ mod mode_tests {
             resolution: 99,
             fps: -1,
             media_encryption: -1,
+            streaming_protocol: -1,
             gamepad_source: -1,
             ..form
         };
@@ -509,6 +569,7 @@ mod mode_tests {
         assert_eq!((back.width, back.height), (s.width, s.height));
         assert_eq!(back.fps, 30, "a negative index picks the first rate");
         assert_eq!(back.media_encryption, MediaEncryptionPolicy::Require);
+        assert_eq!(back.streaming_protocol, StreamingProtocol::WebTransport);
         assert_eq!(back.gamepad_source, s.gamepad_source);
     }
 

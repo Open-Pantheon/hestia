@@ -2,6 +2,7 @@
 //! Never feed a negotiated HEVC or AV1 stream to the H.264 decoder.
 
 use std::sync::Arc;
+use std::sync::atomic::Ordering;
 use std::time::{Duration, Instant};
 
 use hestia_stream::sink::HdrMetadataSource;
@@ -23,17 +24,13 @@ pub(crate) fn with_fallback(
             formats.push(format);
         }
     }
-    (
-        Box::new(LinuxDecoder {
-            decoder,
-            colorimetry,
-            gpu,
-            stats: None,
-            config: None,
-            can_retry: false,
-        }),
-        formats,
-    )
+    (Box::new(LinuxDecoder::new(decoder, colorimetry, gpu, true)), formats)
+}
+
+/// `decoder` alone, for Strict GPU-only: opened again when it is stuck, and
+/// never replaced by OpenH264.
+pub(crate) fn without_fallback(decoder: Box<dyn FrameDecoder>, colorimetry: Colorimetry) -> Box<dyn FrameDecoder> {
+    Box::new(LinuxDecoder::new(decoder, colorimetry, None, false))
 }
 
 struct LinuxDecoder {
@@ -44,14 +41,53 @@ struct LinuxDecoder {
     // one was left.
     stats: Option<Arc<DecodeStats>>,
     config: Option<(VideoFormat, u32, u32, u32)>,
+    /// OpenH264 may take H.264 over.
+    software: bool,
     can_retry: bool,
+    /// Keyframes in a row that did not decode.
+    failed_keyframes: u32,
+    /// When it was last opened again.
+    reopened: Option<Instant>,
+    /// Why this decoder stopped, when it was not the hardware one's word.
+    failed: Option<String>,
 }
 
+/// Keyframes in a row that a decoder may fail before it is opened again: its
+/// session may be lost, with the driver or the GPU restarted.
+const REOPEN_AFTER: u32 = 3;
+/// One that breaks again this soon stays broken. The stream ends with the
+/// reason instead of showing a picture now and then.
+const REOPEN_GAP: Duration = Duration::from_secs(60);
+
 impl LinuxDecoder {
+    fn new(
+        decoder: Box<dyn FrameDecoder>,
+        colorimetry: Colorimetry,
+        gpu: Option<Arc<GpuOutput>>,
+        software: bool,
+    ) -> Self {
+        Self {
+            decoder,
+            colorimetry,
+            gpu,
+            stats: None,
+            config: None,
+            software,
+            can_retry: false,
+            failed_keyframes: 0,
+            reopened: None,
+            failed: None,
+        }
+    }
+
     fn switch(&mut self, why: &str) -> Result<(), String> {
         let mut software = OpenH264Decoder::with_gpu_output(self.colorimetry, self.gpu.clone())?;
         if let Some(stats) = &self.stats {
             software.attach_stats(stats.clone());
+            // Without a profile for the format, there was nothing to fail.
+            if self.config.is_some_and(|(format, ..)| self.decoder.supports(format)) {
+                stats.decoder_failed.store(true, Ordering::Relaxed);
+            }
         }
         if let Some((format, width, height, fps)) = self.config {
             software.configure(format, width, height, fps)?;
@@ -62,8 +98,56 @@ impl LinuxDecoder {
         Ok(())
     }
 
-    fn software_format(format: VideoFormat) -> bool {
-        format.codec == VideoCodec::H264 && !format.ten_bit && !format.yuv444
+    /// For a stream that OpenH264 can't take over: opens the decoder again when
+    /// not even keyframes decode, and stops when that doesn't help either.
+    fn decode_or_reopen(
+        &mut self,
+        frame: &EncodedFrame,
+        out: &mut DecodedFrame,
+        timing: FrameTiming,
+    ) -> Result<Option<FrameTiming>, String> {
+        let result = self.decoder.decode_timed(frame, out, timing);
+        let why = match &result {
+            Ok(Some(_)) => {
+                self.failed_keyframes = 0;
+                return result;
+            }
+            Err(why) if frame.keyframe && self.decoder.terminal_error().is_none() => why.clone(),
+            _ => return result,
+        };
+        self.failed_keyframes += 1;
+        if self.failed_keyframes < REOPEN_AFTER {
+            return result;
+        }
+        let name = self.decoder.name();
+        let reopened = match self.config {
+            Some((format, width, height, fps))
+                if self.failed_keyframes == REOPEN_AFTER
+                    && self.reopened.is_none_or(|at| at.elapsed() >= REOPEN_GAP) =>
+            {
+                self.reopened = Some(Instant::now());
+                log::warn!("{name}: {why}. Opening it again");
+                self.decoder.configure(format, width, height, fps)
+            }
+            _ => Err(why),
+        };
+        match reopened {
+            Ok(()) => {
+                let result = self.decoder.decode_timed(frame, out, timing);
+                if matches!(result, Ok(Some(_))) {
+                    self.failed_keyframes = 0;
+                }
+                result
+            }
+            Err(why) => {
+                self.failed = Some(format!("{name} stopped: {why}"));
+                Err(why)
+            }
+        }
+    }
+
+    fn software_format(&self, format: VideoFormat) -> bool {
+        self.software && format.codec == VideoCodec::H264 && !format.ten_bit && !format.yuv444
     }
 }
 
@@ -76,13 +160,24 @@ impl FrameDecoder for LinuxDecoder {
         self.decoder.name()
     }
 
+    fn driver(&self) -> String {
+        self.decoder.driver()
+    }
+
     fn supports(&self, format: VideoFormat) -> bool {
-        self.decoder.supports(format) || Self::software_format(format)
+        self.decoder.supports(format) || self.software_format(format)
+    }
+
+    fn in_hardware(&self, format: VideoFormat) -> bool {
+        self.decoder.in_hardware(format)
     }
 
     fn configure(&mut self, format: VideoFormat, width: u32, height: u32, fps: u32) -> Result<(), String> {
         self.config = Some((format, width, height, fps));
-        self.can_retry = Self::software_format(format);
+        self.failed_keyframes = 0;
+        self.reopened = None;
+        self.failed = None;
+        self.can_retry = self.software_format(format);
         if !self.decoder.supports(format) && self.can_retry {
             return self.switch("no hardware H.264 profile");
         }
@@ -122,7 +217,7 @@ impl FrameDecoder for LinuxDecoder {
     }
 
     fn terminal_error(&self) -> Option<&str> {
-        self.decoder.terminal_error()
+        self.failed.as_deref().or_else(|| self.decoder.terminal_error())
     }
 
     fn decode(&mut self, frame: &EncodedFrame, out: &mut DecodedFrame) -> Result<bool, String> {
@@ -137,10 +232,10 @@ impl FrameDecoder for LinuxDecoder {
         out: &mut DecodedFrame,
         timing: FrameTiming,
     ) -> Result<Option<FrameTiming>, String> {
-        let result = self.decoder.decode_timed(frame, out, timing);
         if !self.can_retry {
-            return result;
+            return self.decode_or_reopen(frame, out, timing);
         }
+        let result = self.decoder.decode_timed(frame, out, timing);
         // A terminal device error cannot be repaired with an IDR. A normal
         // corrupt packet after startup still uses the usual recovery path.
         let failure = self
@@ -178,6 +273,145 @@ mod tests {
         }
     }
 
+    /// Decodes HEVC once it was opened `works_after` times.
+    struct Lost {
+        opened: Arc<std::sync::atomic::AtomicU32>,
+        works_after: u32,
+    }
+    impl FrameDecoder for Lost {
+        fn name(&self) -> &'static str {
+            "lost"
+        }
+        fn supports(&self, format: VideoFormat) -> bool {
+            format.codec == VideoCodec::Hevc
+        }
+        fn configure(&mut self, _: VideoFormat, _: u32, _: u32, _: u32) -> Result<(), String> {
+            self.opened.fetch_add(1, Ordering::Relaxed);
+            Ok(())
+        }
+        fn decode(&mut self, _: &EncodedFrame, _: &mut DecodedFrame) -> Result<bool, String> {
+            if self.opened.load(Ordering::Relaxed) >= self.works_after {
+                Ok(true)
+            } else {
+                Err("device lost".into())
+            }
+        }
+    }
+
+    #[test]
+    fn a_lost_decoder_is_opened_once_more_or_stops() {
+        let hevc = VideoFormat {
+            codec: VideoCodec::Hevc,
+            ten_bit: false,
+            yuv444: false,
+        };
+        for (works_after, software) in [(2, true), (3, true), (2, false), (3, false)] {
+            let opened = Arc::new(std::sync::atomic::AtomicU32::new(0));
+            let lost = Lost {
+                opened: opened.clone(),
+                works_after,
+            };
+            let h264 = VideoFormat {
+                codec: VideoCodec::H264,
+                ..hevc
+            };
+            let probe: crate::DecoderChoice = (Box::new(lost), vec![hevc]);
+            let mut decoder = if software {
+                let (decoder, formats) = with_fallback(probe, Colorimetry::default(), None);
+                assert_eq!(formats, [hevc, h264]);
+                decoder
+            } else {
+                without_fallback(probe.0, Colorimetry::default())
+            };
+            assert!(decoder.in_hardware(hevc) && !decoder.in_hardware(h264));
+            assert_eq!(decoder.supports(h264), software);
+            decoder.configure(hevc, 1280, 720, 60).unwrap();
+            let mut decode = |keyframe| {
+                let frame = EncodedFrame {
+                    frame_number: 1,
+                    keyframe,
+                    data: vec![0].into(),
+                    received_at: Instant::now(),
+                    idr_requested_at: None,
+                    loss_detected_at: None,
+                    host_latency: None,
+                    host_time: None,
+                };
+                let result = decoder.decode(&frame, &mut DecodedFrame::default());
+                (result.is_ok(), decoder.terminal_error().is_some())
+            };
+            // Only keyframes count: the others need one first.
+            for _ in 0..10 {
+                assert_eq!(decode(false), (false, false));
+            }
+            assert_eq!(decode(true), (false, false));
+            assert_eq!(decode(true), (false, false));
+            assert_eq!(opened.load(Ordering::Relaxed), 1);
+            let works = works_after == 2;
+            assert_eq!(decode(true), (works, false));
+            assert_eq!(decode(true), (works, !works));
+            assert_eq!(opened.load(Ordering::Relaxed), 2);
+        }
+    }
+
+    /// The picture that comes right after opening the decoder again ends that
+    /// failure: the next bad keyframe is the first of a new one. Only when it
+    /// breaks again at once, the stream ends.
+    #[test]
+    fn a_decoder_that_came_back_may_fail_again() {
+        struct Script(std::vec::IntoIter<bool>);
+        impl FrameDecoder for Script {
+            fn name(&self) -> &'static str {
+                "script"
+            }
+            fn supports(&self, _: VideoFormat) -> bool {
+                true
+            }
+            fn configure(&mut self, _: VideoFormat, _: u32, _: u32, _: u32) -> Result<(), String> {
+                Ok(())
+            }
+            fn decode(&mut self, _: &EncodedFrame, _: &mut DecodedFrame) -> Result<bool, String> {
+                let works = self.0.next().unwrap();
+                works.then_some(true).ok_or_else(|| "device lost".into())
+            }
+        }
+        // Three failures and the retry that works, all of it twice, and three more.
+        let script = vec![
+            false, false, false, true, false, false, false, true, false, false, false,
+        ];
+        let script = Box::new(Script(script.into_iter()));
+        let mut decoder = LinuxDecoder::new(script, Colorimetry::default(), None, false);
+        let hevc = VideoFormat {
+            codec: VideoCodec::Hevc,
+            ten_bit: false,
+            yuv444: false,
+        };
+        decoder.configure(hevc, 1280, 720, 60).unwrap();
+        let keyframe = EncodedFrame {
+            frame_number: 1,
+            keyframe: true,
+            data: vec![0].into(),
+            received_at: Instant::now(),
+            idr_requested_at: None,
+            loss_detected_at: None,
+            host_latency: None,
+            host_time: None,
+        };
+        for _ in 0..2 {
+            // A minute after the last time.
+            decoder.reopened = decoder.reopened.map(|at| at.checked_sub(REOPEN_GAP).unwrap());
+            for decoded in [false, false, true] {
+                assert_eq!(decoder.decode(&keyframe, &mut DecodedFrame::default()).is_ok(), decoded);
+                assert_eq!(decoder.terminal_error(), None);
+            }
+        }
+        // Right after it was opened again, it is broken for good.
+        for stopped in [false, false, true] {
+            assert!(decoder.decode(&keyframe, &mut DecodedFrame::default()).is_err());
+            assert_eq!(decoder.terminal_error().is_some(), stopped);
+        }
+    }
+
     #[test]
     fn replays_h264_idr_but_never_changes_the_wire_codec() {
         let (mut decoder, formats) = with_fallback((Box::new(Broken), vec![]), Colorimetry::default(), None);
@@ -192,8 +426,11 @@ mod tests {
             idr_requested_at: None,
             loss_detected_at: None,
             host_latency: None,
+            host_time: None,
         };
         let mut out = DecodedFrame::default();
+        let stats = Arc::new(DecodeStats::default());
+        decoder.attach_stats(stats.clone());
         decoder
             .configure(
                 VideoFormat {
@@ -208,9 +445,11 @@ mod tests {
         assert!(decoder.decode(&frame, &mut out).is_err());
         assert_eq!(decoder.name(), "broken");
         decoder.configure(h264, 1280, 720, 60).unwrap();
+        assert!(!stats.decoder_failed.load(Ordering::Relaxed));
         assert!(decoder.decode(&frame, &mut out).unwrap());
         assert_eq!((out.width, out.height), (1280, 720));
         assert!(decoder.name().starts_with("OpenH264"));
+        assert!(stats.decoder_failed.load(Ordering::Relaxed));
     }
 
     /// Whether a backlog reopens a decoder is asked of this wrapper, not of

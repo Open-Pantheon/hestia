@@ -22,6 +22,8 @@ pub use types::*;
 const BASE: &str = "/api/hestia/v1";
 const CAPABILITIES_TIMEOUT: Duration = Duration::from_secs(2);
 const DEFAULT_TIMEOUT: Duration = Duration::from_secs(5);
+/// The host answers once the app and its undo commands are done.
+const RECOVER_TIMEOUT: Duration = Duration::from_secs(30);
 const CLIPBOARD_TIMEOUT: Duration = Duration::from_secs(1);
 const REPORT_TIMEOUT: Duration = Duration::from_secs(15);
 /// Clipboard payload limit enforced by Hestia/Hermes.
@@ -177,7 +179,7 @@ impl<'a> HestiaApi<'a> {
         self.post(
             "/display/recover",
             &serde_json::json!({ "force": force }),
-            DEFAULT_TIMEOUT,
+            RECOVER_TIMEOUT,
         )
     }
 
@@ -233,13 +235,10 @@ impl<'a> HestiaApi<'a> {
         Ok(String::from_utf8_lossy(&response.body).into_owned())
     }
 
-    /// How Hermes serves the current stream (capture path, encoder, GPU).
+    /// How Hermes serves the current stream (capture path, encoder, GPU, screen).
     /// Hosts without the endpoint answer 404 ([`ApiError::is_unsupported`]).
-    pub fn stream_info(&self) -> Result<StreamReadiness> {
-        let envelope: types::StreamInfoEnvelope = self.get("/stream/info", DEFAULT_TIMEOUT)?;
-        envelope
-            .readiness
-            .ok_or_else(|| ApiError::Rejected("stream info has no readiness check".into()))
+    pub fn stream_info(&self) -> Result<StreamInfo> {
+        self.get("/stream/info", DEFAULT_TIMEOUT)
     }
 
     pub fn commands(&self) -> Result<Vec<ServerCommand>> {

@@ -1,4 +1,4 @@
-//! `hestia` — command-line front-end to the Hestia RS core. Shares its data
+//! `hestia` — command-line front-end to the Hestia core. Shares its data
 //! directory with the desktop app, so a host paired here shows up there.
 
 use std::path::PathBuf;
@@ -15,7 +15,7 @@ mod stream;
 mod transport_status;
 
 #[derive(Parser)]
-#[command(name = "hestia", version, about = "Hestia RS command-line client for Hermes hosts")]
+#[command(name = "hestia", version, about = "Hestia command-line client for Hermes hosts")]
 struct Cli {
     /// Data directory (identity, hosts, settings). Defaults to the app's.
     #[arg(long, global = true, env = "HESTIA_DATA_DIR")]
@@ -116,11 +116,11 @@ enum Command {
         /// Play the audio on this machine.
         #[arg(long)]
         audio: bool,
-        /// Opt in to H.264 SDR video over paired WebTransport with GameStream fallback.
+        /// Opt in to 8-bit H.264 or HEVC video over paired WebTransport with GameStream fallback.
         #[cfg(feature = "webtransport-video")]
         #[arg(long)]
         webtransport_video: bool,
-        /// Opt in to H.264 SDR video and stereo Opus over paired WebTransport.
+        /// Opt in to 8-bit H.264 or HEVC video and stereo Opus over paired WebTransport.
         #[cfg(feature = "webtransport-video")]
         #[arg(long, conflicts_with = "webtransport_video")]
         webtransport_media: bool,
@@ -395,7 +395,7 @@ fn run(cli: Cli) -> Result<()> {
             for h in hosts {
                 println!(
                     "{:<24} {:<22} {:<8} {}",
-                    h.name,
+                    h.display_name(),
                     h.active_address(),
                     if h.is_paired() { "paired" } else { "unpaired" },
                     h.id
@@ -468,7 +468,7 @@ fn run(cli: Cli) -> Result<()> {
                 .iter()
                 .find(|a| a.id.to_string() == app || a.title.eq_ignore_ascii_case(&app))
                 .ok_or_else(|| format!("no app matching '{app}'"))?;
-            let mut settings = client.settings();
+            let mut settings = client.settings_for_host(&id).0;
             settings.width = width.unwrap_or(settings.width);
             settings.height = height.unwrap_or(settings.height);
             settings.fps = fps.unwrap_or(settings.fps);
@@ -499,7 +499,7 @@ fn run(cli: Cli) -> Result<()> {
                     if vd.hdr { " HDR" } else { "" }
                 );
             }
-            println!("Note: the streaming pipeline is still in development; use `hestia quit` to stop the app.");
+            println!("This only starts the app. `hestia stream` streams it, `hestia quit` stops it.");
         }
         Command::Stream {
             host,
@@ -520,7 +520,7 @@ fn run(cli: Cli) -> Result<()> {
             webtransport_media,
         } => {
             let id = resolve(&client, &host)?.id;
-            let mut settings = client.settings();
+            let mut settings = client.settings_for_host(&id).0;
             settings.width = width.unwrap_or(settings.width);
             settings.height = height.unwrap_or(settings.height);
             settings.fps = fps.unwrap_or(settings.fps);
@@ -552,7 +552,7 @@ fn run(cli: Cli) -> Result<()> {
             )?;
         }
         Command::Quit { host } => {
-            let id = resolve(&client, &host)?.id;
+            let id = saved_host(&client, &host)?.id;
             client.quit(&id)?;
             println!("Quit requested.");
         }
@@ -614,12 +614,12 @@ fn run(cli: Cli) -> Result<()> {
         } => {
             let id = resolve(&client, &host)?.id;
             let bitrate = bitrate.unwrap_or_else(|| client.settings_for_host(&id).0.bitrate_kbps);
-            let result = client.test_media_route(&id, bitrate, packet_size)?;
+            let result = client.test_media_route(&id, bitrate, 0, packet_size)?;
             print!("{}", result.render());
         }
         Command::HostReport { host, output } => {
             let id = resolve(&client, &host)?.id;
-            let text = client.with_api(&id, |api| api.diagnostics_report())??;
+            let text = hestia_core::redact::redact(&client.with_api(&id, |api| api.diagnostics_report())??);
             match output {
                 Some(path) if path.as_os_str() == "-" => print!("{text}"),
                 Some(path) => {
@@ -651,9 +651,9 @@ fn run(cli: Cli) -> Result<()> {
             println!("{}", serde_json::to_string_pretty(&value)?);
         }
         Command::Forget { host } => {
-            let record = resolve(&client, &host)?;
+            let record = saved_host(&client, &host)?;
             client.forget(&record.id)?;
-            println!("Forgot {}.", record.name);
+            println!("Forgot {}.", record.display_name());
         }
     }
     Ok(())
@@ -684,21 +684,46 @@ fn discover(client: Option<&HestiaClient>, seconds: u64) -> Result<()> {
     Ok(())
 }
 
-fn resolve(client: &HestiaClient, query: &str) -> Result<HostRecord> {
-    let hosts = client.hosts();
-    let matches: Vec<&HostRecord> = hosts
-        .iter()
-        .filter(|h| h.id == query || h.name.eq_ignore_ascii_case(query) || h.knows(query))
-        .collect();
-    match matches.as_slice() {
-        [one] => Ok((*one).clone()),
-        [] => {
-            // Allow addressing a host that isn't saved yet.
-            let snapshot = client.add_manual(query)?;
-            Ok(snapshot.record)
-        }
-        _ => Err(format!("'{query}' matches several hosts; use the id from `hestia list`").into()),
+/// The saved host that `query` means: its id, a name or an address.
+fn find_saved(client: &HestiaClient, query: &str) -> Result<Option<HostRecord>> {
+    let named = |name: &str| name.eq_ignore_ascii_case(query);
+    let mut matches = client
+        .hosts()
+        .into_iter()
+        .filter(|h| h.id == query || named(&h.name) || named(h.display_name()) || h.knows(query));
+    match (matches.next(), matches.next()) {
+        (Some(_), Some(_)) => Err(format!("'{query}' matches several hosts; use the id from `hestia list`").into()),
+        (one, _) => Ok(one),
     }
+}
+
+fn saved_host(client: &HestiaClient, query: &str) -> Result<HostRecord> {
+    find_saved(client, query)?.ok_or_else(|| format!("no saved host '{query}'; see `hestia list`").into())
+}
+
+/// [`saved_host`], or the one that answers at the address `query`, which is
+/// saved then. A mistyped name leaves nothing behind.
+fn resolve(client: &HestiaClient, query: &str) -> Result<HostRecord> {
+    if let Some(host) = find_saved(client, query)? {
+        return Ok(host);
+    }
+    let before = client.hosts();
+    client.add_manual(query).map(|snapshot| snapshot.record).map_err(|e| {
+        // The app may have added another host meanwhile: only this address.
+        let typed = hestia_core::address::parse(query).map(|(address, _)| address);
+        let added = |h: &HostRecord| {
+            h.manual
+                && !h.has_unique_id()
+                && typed.as_ref().is_ok_and(|address| h.knows(address))
+                && before.iter().all(|old| old.id != h.id)
+        };
+        for silent in client.hosts().into_iter().filter(added) {
+            if let Err(e) = client.forget(&silent.id) {
+                eprintln!("could not remove '{query}' again: {e}");
+            }
+        }
+        e.into()
+    })
 }
 
 fn print_snapshot(s: &HostSnapshot) {
@@ -818,4 +843,30 @@ fn fingerprint(der: &[u8]) -> String {
         .map(|b| format!("{b:02x}"))
         .collect::<Vec<_>>()
         .join(":")
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn a_mistyped_host_is_not_saved() {
+        let dir = std::env::temp_dir().join(format!("hestia-cli-hosts-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        let client = HestiaClient::open(&dir).unwrap();
+        // Nothing listens there.
+        assert!(client.add_manual("127.0.0.1:9").is_err());
+        let id = client.hosts()[0].id.clone();
+        client.edit_host_details(&id, "Den", "", "").unwrap();
+
+        for query in ["den", "127.0.0.1", id.as_str()] {
+            assert_eq!(saved_host(&client, query).unwrap().id, id, "{query}");
+        }
+        assert!(saved_host(&client, "dem").is_err());
+        for query in ["127.0.0.2:9", "127.0.0.1:19", "no such address"] {
+            assert!(resolve(&client, query).is_err(), "{query}");
+        }
+        assert_eq!(client.hosts().len(), 1);
+        std::fs::remove_dir_all(&dir).unwrap();
+    }
 }

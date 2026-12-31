@@ -4,11 +4,14 @@
 //! The buffer aims to hold [`TARGET_LATENCY_MS`] before it plays. Each time
 //! it runs dry while playing (a Wi-Fi stall, Bluetooth sharing the radio) it
 //! aims for more, up to [`MAX_TARGET_LATENCY_MS`], and gives that back
-//! slowly once the link has been steady. It starts up again after a dry run
-//! on [`REPRIME_MS`] rather than a whole new target, because the packets are
-//! still arriving and the wait would be a dropout of its own. Lost packets
-//! are faded around instead of cut, and skipping ahead after a burst
-//! crossfades.
+//! slowly once the link has been steady. A gap longer than the longest
+//! buffer stays a dropout either way, so nothing is added for it. It starts
+//! up again after a dry run on [`REPRIME_MS`] rather than a whole new target,
+//! because the packets are still arriving and the wait would be a dropout of
+//! its own. The silence of a dry run leaves the packets that come late queued
+//! on top of the target; once the link is steady that surplus is skipped, so
+//! the sound catches up with the picture. Lost packets are faded around instead
+//! of cut, and every skip crossfades.
 
 use std::collections::VecDeque;
 use std::sync::{Arc, Mutex, MutexGuard, TryLockError};
@@ -37,6 +40,10 @@ const SHRINK_FRAMES: usize = 5 * FRAMES_PER_MS;
 const REPRIME_MS: usize = 10;
 const REPRIME_FRAMES: usize = REPRIME_MS * FRAMES_PER_MS;
 const QUIET_FRAMES: u64 = 10 * SAMPLE_RATE as u64;
+/// Less than this above the target is not worth a skip after a dry run.
+const MIN_SURPLUS_FRAMES: usize = 10 * FRAMES_PER_MS;
+/// The longest a surplus is watched before it is skipped.
+const MAX_SURPLUS_WAIT: u64 = 32 * QUIET_FRAMES;
 /// How much has to have been played before a dropout is worth buying latency
 /// for. The first seconds of a stream are its decoder warming up, and a dry
 /// buffer then says nothing about the link the packets arrive over.
@@ -60,10 +67,24 @@ pub struct Fifo {
     target: usize,
     /// Frames the last output callback asked for.
     callback_frames: usize,
+    /// Frames of silence played since the buffer ran dry.
+    dry: usize,
+    /// The target before the current dry run raised it.
+    grown_from: Option<usize>,
     /// Frames played since the last underrun (or target reduction).
     steady: u64,
     /// Frames the output has taken since it started.
     played: u64,
+    /// A dry run may have left more queued than the target.
+    late: bool,
+    /// The least that was waiting when a callback came, over the last
+    /// `watched` frames of play. That much was never needed.
+    lowest: usize,
+    watched: u64,
+    /// How long to watch before skipping a surplus.
+    surplus_wait: u64,
+    /// Surplus skipped since the last dry run.
+    skipped: usize,
     /// The next decoded audio follows a gap and fades in.
     fade_in: bool,
     stats: Arc<AudioStats>,
@@ -84,8 +105,15 @@ impl Fifo {
             ending: false,
             target: TARGET_FRAMES,
             callback_frames: 0,
+            dry: 0,
+            grown_from: None,
             steady: 0,
             played: 0,
+            late: false,
+            lowest: usize::MAX,
+            watched: 0,
+            surplus_wait: QUIET_FRAMES,
+            skipped: 0,
             fade_in: false,
             stats,
         }
@@ -161,15 +189,19 @@ impl Fifo {
     }
 
     /// Too far ahead of the target (a burst after a stall): skip to the
-    /// target, crossfading from what would have played into what will.
+    /// target.
     fn trim(&mut self) {
         let queued = self.queued_frames();
-        if queued <= self.target + HEADROOM_FRAMES {
-            return;
+        if queued > self.target + HEADROOM_FRAMES {
+            self.skip(queued - self.target);
         }
-        let skip = queued - self.target;
+    }
+
+    /// Skips `skip` frames, crossfading from what would have played into what
+    /// will.
+    fn skip(&mut self, skip: usize) {
         let channels = self.channels;
-        let fade = FADE_FRAMES.min(self.target);
+        let fade = FADE_FRAMES.min(self.queued_frames().saturating_sub(skip));
         for frame in 0..fade {
             let mix = (frame + 1) as f32 / (fade + 1) as f32;
             for channel in 0..channels {
@@ -201,13 +233,49 @@ impl Fifo {
     /// The buffer ran dry while playing: aim for more next time.
     fn underrun(&mut self) {
         self.stats.underruns.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+        self.dry = 0;
+        self.grown_from = None;
         // Only a dropout once the stream is running is worth extra latency for.
         // While it is starting the decoder has not produced enough to fill the
         // buffer, and paying 15 ms for the rest of the session fixes nothing.
         if self.played >= WARMUP_FRAMES {
+            self.grown_from = Some(self.target);
             self.set_target(self.target + GROW_FRAMES);
         }
         self.steady = 0;
+        self.late = true;
+        self.lowest = usize::MAX;
+        self.watched = 0;
+    }
+
+    /// `frames` more of silence in a dry run. Once the gap is longer than the
+    /// longest buffer, no target prevents a dropout like it: the latency
+    /// [`Self::underrun`] added goes back.
+    fn stay_dry(&mut self, frames: usize) {
+        self.stats
+            .underrun_silence_frames
+            .fetch_add(frames as u64, std::sync::atomic::Ordering::Relaxed);
+        self.dry += frames;
+        if let Some(before) = self.grown_from
+            && before + self.dry > MAX_TARGET_FRAMES
+        {
+            self.grown_from = None;
+            self.set_target(before.max(self.callback_frames * 2));
+        }
+    }
+
+    /// A dry run is over. If the surplus skipped before it would have covered
+    /// it, gaps like it come further apart than the time watched: watch for
+    /// longer, so the next surplus stays if it is needed now and then.
+    fn resume(&mut self) {
+        self.grown_from = None;
+        if self.dry > 0 {
+            if self.dry <= self.skipped {
+                self.surplus_wait = (self.surplus_wait * 2).min(MAX_SURPLUS_WAIT);
+            }
+            self.dry = 0;
+            self.skipped = 0;
+        }
     }
 
     /// An output that asks for big blocks (Bluetooth) needs at least two of
@@ -246,10 +314,39 @@ impl Fifo {
         self.played += played as u64;
         if self.steady >= QUIET_FRAMES {
             self.steady = 0;
-            if self.target > TARGET_FRAMES {
-                self.set_target(self.target.saturating_sub(SHRINK_FRAMES).max(TARGET_FRAMES));
+            let least = self.least_target();
+            if self.target > least {
+                self.set_target(self.target.saturating_sub(SHRINK_FRAMES).max(least));
             }
         }
+        if self.late {
+            self.watched += played as u64;
+            if self.watched >= self.surplus_wait {
+                self.skip_surplus();
+            }
+        }
+    }
+
+    /// What the target never goes below: two blocks of the output.
+    fn least_target(&self) -> usize {
+        TARGET_FRAMES.max(self.callback_frames * 2)
+    }
+
+    /// Skips what a dry run left queued above the target, as far as no
+    /// callback came near needing it. Only after a dry run: any other stream
+    /// plays on untouched.
+    fn skip_surplus(&mut self) {
+        let least = self.least_target();
+        let surplus = self.lowest.saturating_sub(self.target.max(least));
+        if surplus >= MIN_SURPLUS_FRAMES {
+            // The first look can have seen the burst still coming in, and a
+            // target that is on its way down leaves some more: look again.
+            self.late = self.skipped == 0 || self.target > least;
+            self.skip(surplus);
+            self.skipped += surplus;
+        }
+        self.lowest = usize::MAX;
+        self.watched = 0;
     }
 
     fn set_target(&mut self, frames: usize) {
@@ -305,13 +402,15 @@ pub fn fill<T: Copy>(
     let floor = fifo.prime_floor();
     if fifo.priming && !fifo.ending && fifo.samples.len() < floor * source {
         if fifo.started {
-            fifo.stats.underrun_silence_frames.fetch_add(wanted as u64, Relaxed);
+            fifo.stay_dry(wanted);
         }
         out.fill(silence);
         return;
     }
     fifo.priming = false;
     fifo.started = true;
+    fifo.resume();
+    fifo.lowest = fifo.lowest.min(fifo.queued_frames());
     // The common case: the device wants the layout the decoder produced, so
     // the callback copies one contiguous run instead of popping a sample at a
     // time. A 10 ms stereo callback is 960 pops otherwise, and a pop is a
@@ -320,15 +419,15 @@ pub fn fill<T: Copy>(
         let whole = fifo.drain_into(out, channels, &convert);
         let played = whole / channels;
         if played < wanted {
-            let dry = (wanted - played) as u64;
+            let dry = wanted - played;
             if fifo.ending {
-                fifo.stats.ending_silence_frames.fetch_add(dry, Relaxed);
+                fifo.stats.ending_silence_frames.fetch_add(dry as u64, Relaxed);
             } else {
                 if !fifo.priming {
                     fifo.priming = true;
                     fifo.underrun();
                 }
-                fifo.stats.underrun_silence_frames.fetch_add(dry, Relaxed);
+                fifo.stay_dry(dry);
             }
             out[played * channels..].fill(silence);
         }
@@ -346,7 +445,7 @@ pub fn fill<T: Copy>(
                     fifo.priming = true;
                     fifo.underrun();
                 }
-                fifo.stats.underrun_silence_frames.fetch_add(1, Relaxed);
+                fifo.stay_dry(1);
             }
             frame.fill(silence);
             continue;
@@ -530,6 +629,177 @@ mod tests {
             (TARGET_FRAMES + GROW_FRAMES) as u64
         );
         assert_eq!(stats.underruns.load(Relaxed), 1);
+    }
+
+    /// Plays past the warm-up, then lets the packets stop for `gap_ms` and
+    /// arrive in one burst, as after a Wi-Fi stall. Returns the target.
+    fn target_after_a_gap(fifo: &Mutex<Fifo>, stats: &AudioStats, gap_ms: usize) -> usize {
+        let packet = 5 * FRAMES_PER_MS;
+        lock(fifo).push(&vec![0.5; TARGET_FRAMES * 2], 2);
+        for _ in 0..WARMUP_FRAMES as usize / packet {
+            lock(fifo).push(&vec![0.5; packet * 2], 2);
+            read(fifo, stats, packet, 2);
+        }
+        for _ in 0..gap_ms / 5 {
+            read(fifo, stats, packet, 2);
+        }
+        for _ in 0..gap_ms / 5 {
+            lock(fifo).push(&vec![0.5; packet * 2], 2);
+        }
+        assert!(read(fifo, stats, packet, 2).iter().all(|&s| s == 0.5));
+        assert_eq!(stats.underruns.load(Relaxed), 1);
+        lock(fifo).target
+    }
+
+    #[test]
+    fn only_a_gap_that_a_buffer_can_cover_costs_latency() {
+        for (gap_ms, target_ms) in [(40, 45), (100, 45), (MAX_TARGET_LATENCY_MS, 45), (125, 30), (240, 30)] {
+            let (fifo, stats) = fifo(2);
+            assert_eq!(
+                target_after_a_gap(&fifo, &stats, gap_ms),
+                target_ms * FRAMES_PER_MS,
+                "{gap_ms} ms without packets"
+            );
+        }
+    }
+
+    /// Plays on for `secs` with packets of `frames` arriving in time, and
+    /// returns the least that was left after a callback in the last second.
+    fn play_on(fifo: &Mutex<Fifo>, stats: &AudioStats, secs: usize, frames: usize) -> usize {
+        let callback = 5 * FRAMES_PER_MS;
+        let mut least = usize::MAX;
+        for second in 0..secs {
+            for _ in 0..SAMPLE_RATE as usize / frames {
+                lock(fifo).push(&vec![0.5; frames * 2], 2);
+                for _ in 0..frames / callback {
+                    read(fifo, stats, callback, 2);
+                    if second + 1 == secs {
+                        least = least.min(lock(fifo).queued_frames());
+                    }
+                }
+            }
+        }
+        least
+    }
+
+    #[test]
+    fn the_sound_catches_up_after_a_gap() {
+        for gap_ms in [60, 70, 120, 180, 240] {
+            let (fifo, stats) = fifo(2);
+            target_after_a_gap(&fifo, &stats, gap_ms);
+            let left = play_on(&fifo, &stats, 45, 5 * FRAMES_PER_MS);
+            assert_eq!(lock(&fifo).target, TARGET_FRAMES);
+            assert!(
+                left < TARGET_FRAMES + MIN_SURPLUS_FRAMES,
+                "{gap_ms} ms without packets left {} ms queued",
+                left / FRAMES_PER_MS
+            );
+            assert_eq!(stats.underruns.load(Relaxed), 1, "catching up costs no dropout");
+        }
+    }
+
+    #[test]
+    fn a_burst_that_comes_in_two_parts_is_skipped_too() {
+        let (fifo, stats) = fifo(2);
+        let packet = 5 * FRAMES_PER_MS;
+        lock(&fifo).push(&vec![0.5; TARGET_FRAMES * 2], 2);
+        play_on(&fifo, &stats, 5, packet);
+        for _ in 0..125 / 5 {
+            read(&fifo, &stats, packet, 2);
+        }
+        // The callback between the two parts finds less than what stays.
+        for part in [9, 16] {
+            for _ in 0..part {
+                lock(&fifo).push(&vec![0.5; packet * 2], 2);
+            }
+            read(&fifo, &stats, packet, 2);
+        }
+        let left = play_on(&fifo, &stats, 45, packet);
+        assert!(
+            left < TARGET_FRAMES + MIN_SURPLUS_FRAMES,
+            "{} ms queued",
+            left / FRAMES_PER_MS
+        );
+        assert_eq!(stats.underruns.load(Relaxed), 1);
+    }
+
+    #[test]
+    fn catching_up_keeps_what_an_uneven_link_uses() {
+        let (fifo, stats) = fifo(2);
+        target_after_a_gap(&fifo, &stats, 40);
+        read(&fifo, &stats, 5 * FRAMES_PER_MS, 2);
+        let before = lock(&fifo).queued_frames();
+        // Packets in bunches of 40 ms: up to 70 ms are queued after each, and
+        // no more than the target is left before the next.
+        play_on(&fifo, &stats, 60, 40 * FRAMES_PER_MS);
+        assert_eq!(stats.trims.load(Relaxed), 0);
+        assert_eq!(stats.underruns.load(Relaxed), 1);
+        assert_eq!(lock(&fifo).queued_frames(), before);
+    }
+
+    #[test]
+    fn a_stream_that_never_ran_dry_is_left_alone() {
+        let (fifo, stats) = fifo(2);
+        lock(&fifo).push(&vec![0.5; 2 * TARGET_FRAMES * 2], 2);
+        play_on(&fifo, &stats, 60, 5 * FRAMES_PER_MS);
+        assert_eq!(lock(&fifo).queued_frames(), 2 * TARGET_FRAMES);
+        assert_eq!(stats.trims.load(Relaxed), 0);
+    }
+
+    #[test]
+    fn a_surplus_that_was_missed_is_kept_for_longer_next_time() {
+        let (fifo, stats) = fifo(2);
+        // The same gap once a minute: a buffer that catches up in between
+        // would run dry every time.
+        let packet = 5 * FRAMES_PER_MS;
+        target_after_a_gap(&fifo, &stats, 60);
+        for _ in 0..30 {
+            play_on(&fifo, &stats, 60, packet);
+            for _ in 0..60 / 5 {
+                read(&fifo, &stats, packet, 2);
+            }
+            lock(&fifo).push(&vec![0.5; 60 * FRAMES_PER_MS * 2], 2);
+        }
+        let underruns = stats.underruns.load(Relaxed);
+        assert!(underruns <= 5, "{underruns} dropouts in 30 gaps");
+    }
+
+    #[test]
+    fn the_target_stays_put_with_large_callbacks() {
+        let (fifo, stats) = fifo(2);
+        lock(&fifo).push(&vec![0.5; 1_920 * 2], 2);
+        for _ in 0..60 * SAMPLE_RATE as usize / 960 {
+            lock(&fifo).push(&vec![0.5; 960 * 2], 2);
+            read(&fifo, &stats, 960, 2);
+            assert_eq!(stats.target_frames.load(Relaxed), 1_920);
+        }
+        assert_eq!(stats.underruns.load(Relaxed), 0);
+    }
+
+    #[test]
+    fn a_long_gap_keeps_what_short_ones_and_the_output_asked_for() {
+        let (fifo, stats) = fifo(2);
+        // 20 ms callbacks need 40 ms, whatever the gaps are like.
+        read(&fifo, &stats, 960, 2);
+        for frames in [WARMUP_FRAMES as usize, 960] {
+            for _ in 0..frames / 960 {
+                lock(&fifo).push(&vec![0.5; 1_920 * 2], 2);
+                while lock(&fifo).queued_frames() >= 960 {
+                    read(&fifo, &stats, 960, 2);
+                }
+            }
+        }
+        read(&fifo, &stats, 960, 2);
+        let short = lock(&fifo).target;
+        assert!(short >= 1_920 + GROW_FRAMES, "a short gap still buys latency");
+        // Playing again ends the dry run, so a later long gap can't take
+        // back what the short one bought.
+        lock(&fifo).push(&vec![0.5; 960 * 2], 2);
+        read(&fifo, &stats, 960, 2);
+        for _ in 0..20 {
+            read(&fifo, &stats, 960, 2);
+        }
+        assert_eq!(lock(&fifo).target, short);
     }
 
     #[test]

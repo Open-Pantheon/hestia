@@ -419,6 +419,7 @@ impl Mirror {
                                 idr_requested_at: None,
                                 loss_detected_at: None,
                                 host_latency: None,
+                                host_time: None,
                             };
                             let result = if let Some(playback) = &self.playback {
                                 playback.video(Route::WebTransport, frame)
@@ -536,7 +537,7 @@ async fn observe_mirror(
     let decoder_feedback = stats.decoder_keyframe_pending.clone();
     let mut decoder_needs_keyframe = false;
     loop {
-        keyframes.set_needed(decoder_needs_keyframe || assembler.needs_keyframe());
+        keyframes.follow(&assembler, decoder_needs_keyframe);
         tokio::select! {
             biased;
             _ = &mut stop => break,
@@ -995,6 +996,7 @@ mod tests {
             media: WebTransportMediaOffer {
                 endpoint: "[2001:db8::1]:47990".parse().unwrap(),
                 ticket: [0xab; 16],
+                pause: None,
             },
             certificate_sha256: [0x34; 32],
             websocket_url: None,

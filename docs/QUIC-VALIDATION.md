@@ -224,8 +224,9 @@ in this comparison.
 
 The native paired probe's `--failover` mode uses one H.264 decoder and one
 stereo Opus decoder. It prefers WebTransport after the first complete
-keyframe. After 250 ms without mirror video, it requests a GameStream
-keyframe if the current GameStream picture is predictive. The next
+keyframe. After 250 ms without mirror video, while GameStream has a newer
+picture for at least 125 ms, it requests a GameStream keyframe if the
+current GameStream picture is predictive. The next
 complete GameStream keyframe switched both tracks in the initial replays.
 WebTransport can recover in the background after GameStream takes over.
 
@@ -311,10 +312,10 @@ decoder input. Audible gap and A/V sync still need device playback tests.
 
 #### Opt-in video in the native CLI
 
-The regular `hestia stream` command can request a paired H.264 SDR
-WebTransport video offer with `--webtransport-video`. It routes one configured
-video sink across WebTransport and GameStream. Audio and control stay on
-GameStream.
+The regular `hestia stream` command can request a paired WebTransport
+video offer for 8-bit H.264 or HEVC with `--webtransport-video`. It routes
+one configured video sink across WebTransport and GameStream. Audio and
+control stay on GameStream.
 
 In the isolated paired replay, the feature submitted and decoded all 120
 pictures through WebTransport on the intact link. In a second launch at
@@ -338,10 +339,11 @@ counted 39 GameStream video frames.
 
 #### Opt-in stereo audio in the native CLI
 
-The `--webtransport-media` option requests H.264 SDR video and 5 ms stereo
-Opus. The existing audio output receives packets from one route at a time.
-When audio switches to the active GameStream session, the decoder resets
-Opus history with the same PCM output and queued samples.
+The `--webtransport-media` option routes 8-bit H.264 or HEVC video and 5 ms
+stereo Opus. Other formats stay on GameStream. The existing audio output
+receives packets from one route at a time. When audio switches to the active
+GameStream session, the decoder resets Opus history with the same PCM output
+and queued samples.
 
 In the software replay through a paced PulseAudio sink, a 700 ms QUIC cut
 at 101.1 ms mean RTT yielded 30 WebTransport and 60 GameStream picture
@@ -363,7 +365,9 @@ Opus packets decoded through the direct GameStream audio path.
 #### Native keyframe feedback after a short outage
 
 The CLI and native probe schedule keyframe feedback when the frame
-assembler detects a gap or the decoder asks for a keyframe. Attachment
+assembler detects a gap or the decoder asks for a keyframe. A picture that
+is still incomplete 6 ms after a later one begins to arrive also counts.
+That wait doubles each time the picture was only reordered. Attachment
 still gives the initial request 500 ms, and subsequent requests respect
 the host's 250 ms floor and the receiver's 500 ms retry interval.
 
@@ -400,8 +404,10 @@ to be tested.
 #### Video fragment repair
 
 The native probe, the opt-in CLI routes and the browser WebTransport receiver
-ask the host for one repair packet after each group of two to eight video
-fragments. The receiver can rebuild one missing fragment per group. A host
+ask the host for one repair packet for each group of two to eight video
+fragments. The receiver can rebuild one missing fragment per group. The host
+takes one fragment from each group in turn and sends the repair packets last,
+so packets lost in a row belong to different groups. A host
 that doesn't know the request answers that it is unsupported, and the
 receiver claims the same ticket without repair. The probe and the CLI stream
 report count repaired fragments.
@@ -411,6 +417,8 @@ A packaged Hermes captured moving 720p60 content with software H.264 at an
 host. Runs lasted ten seconds and alternated between requests with and
 without repair. The probe rows count complete WebTransport pictures out of
 about 600, as medians, with loss applied to the WebTransport route only.
+In all runs in this section, each repair packet still directly followed its
+group.
 
 | Link | Runs each | Without repair | With repair |
 | --- | ---: | ---: | ---: |

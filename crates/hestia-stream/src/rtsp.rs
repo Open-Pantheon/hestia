@@ -35,7 +35,8 @@ const RTSP_CLIENT_VERSION: u32 = 14;
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum RtspError {
     Malformed(&'static str),
-    /// The stream stopped being wanted between two requests.
+    /// The stream stopped being wanted between two requests, or while the
+    /// host refused the connection.
     Cancelled,
     Crypto,
     NoCommonVideoFormat,
@@ -542,6 +543,9 @@ impl RtspClient<'_> {
             match TcpStream::connect_timeout(&self.remote, remaining) {
                 Ok(stream) => break stream,
                 Err(error) if error.kind() == std::io::ErrorKind::ConnectionRefused => {
+                    if !(self.wanted)() {
+                        return Err(RtspError::Cancelled);
+                    }
                     let remaining_before_retry = CONNECT_TIMEOUT.saturating_sub(started.elapsed());
                     std::thread::sleep(retry_delay.min(remaining_before_retry));
                     remaining = CONNECT_TIMEOUT.saturating_sub(started.elapsed());
@@ -585,6 +589,12 @@ impl RtspClient<'_> {
                     }
                 }
                 Err(e) if e.kind() == std::io::ErrorKind::ConnectionReset && !buf.is_empty() => break,
+                // Linux says "Resource temporarily unavailable".
+                Err(e) if e.kind() == std::io::ErrorKind::WouldBlock => {
+                    return Err(
+                        std::io::Error::new(std::io::ErrorKind::TimedOut, "timed out waiting for an answer").into(),
+                    );
+                }
                 Err(e) => return Err(e.into()),
             }
         }
@@ -674,11 +684,12 @@ fn select_video(
 }
 
 fn accelerated_video_encryption() -> bool {
-    // RustCrypto's bundled AES and GHASH versions enable hardware detection by
-    // default on x86. The current ARM builds use the portable backend.
+    // ring looks for the same CPU instructions before it uses them.
     #[cfg(any(target_arch = "x86", target_arch = "x86_64"))]
     return std::arch::is_x86_feature_detected!("aes") && std::arch::is_x86_feature_detected!("pclmulqdq");
-    #[cfg(not(any(target_arch = "x86", target_arch = "x86_64")))]
+    #[cfg(target_arch = "aarch64")]
+    return std::arch::is_aarch64_feature_detected!("aes") && std::arch::is_aarch64_feature_detected!("pmull");
+    #[cfg(not(any(target_arch = "x86", target_arch = "x86_64", target_arch = "aarch64")))]
     false
 }
 
@@ -1235,6 +1246,20 @@ mod tests {
         assert_eq!(result.err(), Some(RtspError::Cancelled));
         assert_eq!(host.host_headers.lock().unwrap().len(), 2, "OPTIONS and DESCRIBE");
         assert!(host.announce.lock().unwrap().is_none());
+    }
+
+    #[test]
+    fn an_unwanted_handshake_stops_dialling_a_host_that_refuses() {
+        let closed = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let mut cfg = fallback_offer();
+        let url = format!("rtsp://{}", closed.local_addr().unwrap());
+        cfg.session_url = SessionUrl::parse(&url, "localhost").unwrap();
+        drop(closed);
+        let started = Instant::now();
+        let wanted = || started.elapsed() < Duration::from_millis(200);
+        let result = handshake_with_decoder(&cfg, |_, _| Ok(()), &wanted);
+        assert_eq!(result.err(), Some(RtspError::Cancelled));
+        assert!(started.elapsed() < CONNECT_TIMEOUT / 2, "{:?}", started.elapsed());
     }
 
     #[test]

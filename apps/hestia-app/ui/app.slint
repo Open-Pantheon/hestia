@@ -370,6 +370,7 @@ export component AppWindow inherits Window {
     in-out property <bool> cfg-host-audio;
     in-out property <bool> cfg-microphone;
     in-out property <int> cfg-media-encryption;
+    in-out property <int> cfg-streaming-protocol;
     in-out property <bool> cfg-gamescope;
     in-out property <bool> cfg-optimize: true;
     in-out property <bool> cfg-clipboard;
@@ -382,8 +383,10 @@ export component AppWindow inherits Window {
     in-out property <bool> cfg-gpu-video: true;
     in-out property <bool> cfg-direct-video: true;
     in-out property <bool> cfg-allow-tearing: false;
+    in-out property <bool> cfg-follow-host-rhythm: false;
     in-out property <bool> cfg-system-keys: true;
     in-out property <int> cfg-controller-model;
+    in-out property <bool> cfg-controller-rumble: true;
     in-out property <bool> cfg-device-motion;
     in-out property <int> cfg-frame-pacing;
     in-out property <bool> cfg-show-video-through-loss: false;
@@ -507,11 +510,11 @@ export component AppWindow inherits Window {
             root.screen = root.settings-return;
             return true;
         }
-        if (root.screen == 5 || root.screen == 6) {
+        if (root.screen == 5) {
             root.screen = 1;
             return true;
         }
-        if (root.screen == 2 || root.screen == 7) {
+        if (root.screen == 2 || root.screen == 6 || root.screen == 7) {
             root.back-to-apps();
             return true;
         }
@@ -605,6 +608,9 @@ export component AppWindow inherits Window {
     changed pair-failed => {
         if (root.pair-failed && !root.pair-otp-mode && root.pair-visible && Nav.keyboard) {
             root.dlg = 2;
+        } else if (!root.pair-failed && !root.pair-otp-mode && root.dlg == 2) {
+            // "Try again" is gone.
+            root.dlg = 1;
         }
     }
 
@@ -804,6 +810,9 @@ export component AppWindow inherits Window {
             source-height: root.stream-source-height;
             stats: root.stream-stats;
             status: root.stream-status;
+            shortcut-disconnect: root.cfg-shortcut-disconnect;
+            shortcut-stats: root.cfg-shortcut-stats;
+            shortcut-capture: root.cfg-shortcut-capture;
             title: root.session-title;
             subtitle: root.host-name;
             show-stats: root.stream-show-stats;
@@ -1023,6 +1032,7 @@ export component AppWindow inherits Window {
             host-audio <=> root.cfg-host-audio;
             microphone <=> root.cfg-microphone;
             media-encryption <=> root.cfg-media-encryption;
+            streaming-protocol <=> root.cfg-streaming-protocol;
             gamescope <=> root.cfg-gamescope;
             optimize <=> root.cfg-optimize;
             clipboard <=> root.cfg-clipboard;
@@ -1038,8 +1048,10 @@ export component AppWindow inherits Window {
             gpu-video <=> root.cfg-gpu-video;
             direct-video <=> root.cfg-direct-video;
             allow-tearing <=> root.cfg-allow-tearing;
+            follow-host-rhythm <=> root.cfg-follow-host-rhythm;
             system-keys <=> root.cfg-system-keys;
             controller-model <=> root.cfg-controller-model;
+            controller-rumble <=> root.cfg-controller-rumble;
             device-motion <=> root.cfg-device-motion;
             frame-pacing <=> root.cfg-frame-pacing;
             theme <=> root.cfg-theme;

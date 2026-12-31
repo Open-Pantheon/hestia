@@ -2,8 +2,8 @@
 
 use std::future::{Future, poll_fn};
 use std::io;
-use std::sync::Arc;
-use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU32, AtomicU64, Ordering};
+use std::sync::{Arc, Mutex};
 use std::task::Poll;
 use std::time::{Duration, Instant};
 
@@ -20,15 +20,35 @@ use crate::media::{
 // cannot prevent the producer from handing off an audio packet.
 pub(crate) const ACTIVE_AUTH_INTERVAL: Duration = Duration::from_millis(250);
 pub(crate) const LIVE_VIDEO_MAX_AGE: Duration = Duration::from_millis(100);
+/// The same limit on the reliable route. TCP takes the data in bursts, so a
+/// picture can wait longer although the link is fast enough.
+const RELIABLE_VIDEO_MAX_AGE: Duration = Duration::from_millis(500);
 const RELIABLE_WRITE_TIMEOUT: Duration = Duration::from_secs(1);
 const EXPIRY_KEYFRAME_INTERVAL: Duration = Duration::from_millis(250);
-const VIDEO_QUEUE_CAPACITY: usize = 4;
-const AUDIO_QUEUE_CAPACITY: usize = 8;
+/// The same interval when nothing has arrived from the receiver since the last
+/// request. The new keyframe would expire like the last one.
+const SILENT_KEYFRAME_INTERVAL: Duration = Duration::from_secs(1);
+/// Extra time to hand off each byte of a picture, so a large keyframe can
+/// finish on any link that carries about 3 Mbps of video.
+const VIDEO_TIME_PER_BYTE: Duration = Duration::from_nanos(2_600);
+/// 800 Mbps, the pace of GameStream video. On a fast link Quinn's window allows
+/// bursts that overflow the queue in front of a gigabit port.
+const VIDEO_PACE_PER_BYTE: Duration = Duration::from_nanos(10);
+/// The resolution of Tokio's timers.
+const TIMER_STEP: Duration = Duration::from_millis(1);
+/// Holds the pictures encoded while a large keyframe is sent. They depend on
+/// it, so losing one would cost another keyframe.
+const VIDEO_QUEUE_CAPACITY: usize = 128;
+/// 160 ms of 5 ms packets. After a short hiccup the host's sound comes in one
+/// burst, which GameStream sends whole.
+const AUDIO_QUEUE_CAPACITY: usize = 32;
 
 struct Packet {
     sequence: u32,
     timestamp_us: u64,
     payload: Box<dyn AsRef<[u8]> + Send>,
+    /// `None` when the format is not recognised.
+    keyframe: Option<bool>,
     queued_at: Instant,
 }
 
@@ -114,6 +134,7 @@ pub enum EnqueueError {
 pub struct EncodedSource {
     video: mpsc::Sender<Packet>,
     opus: mpsc::Sender<Packet>,
+    newest_keyframe: Arc<AtomicU32>,
     keyframe_requested: Arc<AtomicBool>,
     gamepad: GamepadOffer,
     counters: Arc<MediaCounters>,
@@ -122,6 +143,8 @@ pub struct EncodedSource {
 pub struct EncodedSender {
     video: mpsc::Receiver<Packet>,
     opus: mpsc::Receiver<Packet>,
+    /// Sequence of the last keyframe put in the video queue.
+    newest_keyframe: Arc<AtomicU32>,
     keyframe_requested: Arc<AtomicBool>,
     gamepad: GamepadOffer,
     counters: Arc<MediaCounters>,
@@ -130,6 +153,7 @@ pub struct EncodedSender {
 pub fn encoded_channel() -> (EncodedSource, EncodedSender) {
     let (video, video_rx) = mpsc::channel(VIDEO_QUEUE_CAPACITY);
     let (opus, opus_rx) = mpsc::channel(AUDIO_QUEUE_CAPACITY);
+    let newest_keyframe = Arc::new(AtomicU32::new(0));
     let keyframe_requested = Arc::new(AtomicBool::new(false));
     let counters = Arc::new(MediaCounters::default());
     let gamepad = GamepadOffer::default();
@@ -137,6 +161,7 @@ pub fn encoded_channel() -> (EncodedSource, EncodedSender) {
         EncodedSource {
             video,
             opus,
+            newest_keyframe: newest_keyframe.clone(),
             keyframe_requested: keyframe_requested.clone(),
             gamepad: gamepad.clone(),
             counters: counters.clone(),
@@ -144,6 +169,7 @@ pub fn encoded_channel() -> (EncodedSource, EncodedSender) {
         EncodedSender {
             video: video_rx,
             opus: opus_rx,
+            newest_keyframe,
             keyframe_requested,
             gamepad,
             counters,
@@ -173,7 +199,8 @@ impl EncodedSource {
         }
     }
 
-    /// Count accepted video units abandoned at their queue deadline.
+    /// Count accepted video units abandoned at their deadline, or because the
+    /// client could not decode them after an earlier loss.
     pub fn expired_video_units(&self) -> u64 {
         self.counters.expired_video_units.load(Ordering::Relaxed)
     }
@@ -193,7 +220,8 @@ impl EncodedSource {
         timestamp_us: u64,
         payload: impl AsRef<[u8]> + Send + 'static,
     ) -> Result<(), EnqueueError> {
-        self.try_enqueue(Track::Video, sequence, timestamp_us, payload.as_ref().len(), || payload)
+        let size = payload.as_ref().len();
+        self.try_enqueue(Track::Video, None, sequence, timestamp_us, size, || payload)
     }
 
     /// Transfer ownership of an Opus packet under the same rules as video.
@@ -203,14 +231,17 @@ impl EncodedSource {
         timestamp_us: u64,
         payload: impl AsRef<[u8]> + Send + 'static,
     ) -> Result<(), EnqueueError> {
-        self.try_enqueue(Track::Opus, sequence, timestamp_us, payload.as_ref().len(), || payload)
+        let size = payload.as_ref().len();
+        self.try_enqueue(Track::Opus, None, sequence, timestamp_us, size, || payload)
     }
 
     /// Take ownership only after the queue reserves a slot. A foreign
-    /// producer retains ownership when admission fails.
+    /// producer retains ownership when admission fails. A video producer that
+    /// does not know whether the picture is a keyframe passes `None`.
     pub(crate) fn try_enqueue<P: AsRef<[u8]> + Send + 'static>(
         &self,
         track: Track,
+        keyframe: Option<bool>,
         sequence: u32,
         timestamp_us: u64,
         size: usize,
@@ -231,11 +262,19 @@ impl EncodedSource {
             mpsc::error::TrySendError::Closed(()) => EnqueueError::Closed,
         })?;
         let payload = Box::new(payload());
+        let keyframe = match track {
+            Track::Video => keyframe.or_else(|| h264_keyframe((*payload).as_ref())),
+            Track::Opus => None,
+        };
+        if keyframe == Some(true) {
+            self.newest_keyframe.store(sequence, Ordering::Relaxed);
+        }
         counters.queued.fetch_add(1, Ordering::Relaxed);
         permit.send(Packet {
             sequence,
             timestamp_us,
             payload,
+            keyframe,
             queued_at: Instant::now(),
         });
         Ok(())
@@ -321,7 +360,8 @@ impl EncodedSender {
     /// Drain both tracks on the established session. Closing the producer
     /// drains its accepted packets. A send failure drops both queues.
     pub async fn send(self, session: &Session) -> crate::Result<()> {
-        self.send_checked(session, false, None, || true).await
+        self.send_checked(session, false, None, &KeyframeInFlight::default(), || true)
+            .await
     }
 
     pub(crate) async fn send_checked(
@@ -329,6 +369,7 @@ impl EncodedSender {
         session: &Session,
         repair: bool,
         video_max_age: Option<Duration>,
+        keyframe_in_flight: &KeyframeInFlight,
         allowed: impl Fn() -> bool,
     ) -> crate::Result<()> {
         if session.max_datagram_size() < MAX_DATAGRAM_BYTES {
@@ -340,12 +381,33 @@ impl EncodedSender {
         }
         let video = async {
             let mut last_keyframe_request = None;
+            let mut next_sequence = None;
+            let mut lost = false;
+            let mut catch_up = Duration::ZERO;
+            let mut pace = VideoPace(Instant::now());
             while let Some(packet) = self.video.recv().await {
                 let start = Instant::now();
                 let queued_at = packet.queued_at;
-                let deadline = video_max_age.map(|age| queued_at + age);
+                let is_keyframe = packet.keyframe == Some(true);
+                let size = packet.payload.as_ref().as_ref().len();
+                // A picture the full queue refused also breaks the chain.
+                lost |= next_sequence.is_some_and(|expected| expected != packet.sequence);
+                next_sequence = Some(packet.sequence.wrapping_add(1));
+                let newest_keyframe = self.newest_keyframe.load(Ordering::Relaxed);
+                let keyframe_waiting = newest_keyframe.wrapping_sub(packet.sequence) as i32 > 0;
+
+                let allowance = catch_up.max(VIDEO_TIME_PER_BYTE * size as u32);
+                let late = video_max_age.is_some_and(|age| {
+                    let limit = if keyframe_waiting { age } else { age + allowance };
+                    start >= queued_at + limit
+                });
+                // A keyframe can wait behind a large picture. It still gets the
+                // time it needs, because its replacement would start over.
+                let from = if is_keyframe { start } else { queued_at };
+                let deadline = video_max_age.map(|age| from + age + allowance);
                 let allowed = &allowed;
                 let counters = &self.counters.video;
+                let pace = &mut pace;
                 let submit = async move {
                     let fragments = frame_packets(
                         packet.sequence,
@@ -354,39 +416,69 @@ impl EncodedSender {
                         repair,
                     )?;
                     for fragment in fragments {
-                        let best_effort = fragment[0] == VIDEO_REPAIR_DATAGRAM;
                         if deadline.is_some_and(|expire| Instant::now() >= expire) {
-                            if best_effort {
+                            if fragment[0] == VIDEO_REPAIR_DATAGRAM {
                                 continue;
                             }
                             return crate::Result::Ok(false);
                         }
-                        send_checked_datagram(session, fragment, best_effort, allowed, counters).await?;
+                        if let Some(at) = pace.wait_until(Instant::now()) {
+                            tokio::time::sleep_until(at.into()).await;
+                        }
+                        pace.sent(fragment.len(), Instant::now());
+                        send_checked_datagram(session, fragment, allowed, counters).await?;
                     }
                     Ok(true)
                 };
-                let submitted = if let Some(deadline) = deadline {
-                    start < deadline
-                        && tokio::select! {
-                            biased;
-                            _ = tokio::time::sleep_until(deadline.into()) => false,
-                            result = submit => result?,
-                        }
+                let submitted = if late || (lost && packet.keyframe == Some(false)) {
+                    false
+                } else if let Some(deadline) = deadline {
+                    if is_keyframe {
+                        keyframe_in_flight.set(Some(deadline));
+                    }
+                    tokio::select! {
+                        biased;
+                        _ = tokio::time::sleep_until(deadline.into()) => false,
+                        result = submit => result?,
+                    }
                 } else {
                     submit.await?
                 };
+                let now = Instant::now();
+                if is_keyframe {
+                    // Any request that arrives within a round trip was sent before the keyframe got there.
+                    keyframe_in_flight.set(submitted.then(|| now + session.rtt()));
+                }
                 if submitted {
-                    self.counters
-                        .video
-                        .record_submission(start - queued_at, start.elapsed());
+                    self.counters.video.record_submission(start - queued_at, now - start);
+                    lost &= !is_keyframe;
+                    // The pictures behind a large one start late. Allow them its
+                    // delay, but no more, until they have caught up.
+                    let age = now - queued_at;
+                    catch_up = match video_max_age {
+                        Some(max_age) if age > max_age => allowance.min(age),
+                        _ => Duration::ZERO,
+                    };
                     continue;
                 }
 
+                lost = true;
                 self.counters.expired_video_units.fetch_add(1, Ordering::Relaxed);
-                let now = Instant::now();
-                if last_keyframe_request.is_none_or(|last| now.duration_since(last) >= EXPIRY_KEYFRAME_INTERVAL) {
+                let received = quinn::Connection::stats(session).udp_rx.datagrams;
+                if !keyframe_waiting
+                    && last_keyframe_request.is_none_or(|(last, received_then)| {
+                        // On a longer path the answer can still be on its way.
+                        let silent = received == received_then && session.rtt() < EXPIRY_KEYFRAME_INTERVAL;
+                        let interval = if silent {
+                            SILENT_KEYFRAME_INTERVAL
+                        } else {
+                            EXPIRY_KEYFRAME_INTERVAL
+                        };
+                        now.duration_since(last) >= interval
+                    })
+                {
                     self.keyframe_requested.store(true, Ordering::Relaxed);
-                    last_keyframe_request = Some(now);
+                    last_keyframe_request = Some((now, received));
                 }
             }
             crate::Result::Ok(())
@@ -395,7 +487,7 @@ impl EncodedSender {
             while let Some(packet) = self.opus.recv().await {
                 let start = Instant::now();
                 let datagram = opus_datagram(packet.sequence, packet.timestamp_us, packet.payload.as_ref().as_ref())?;
-                send_checked_datagram(session, datagram, false, &allowed, &self.counters.opus).await?;
+                send_checked_datagram(session, datagram, &allowed, &self.counters.opus).await?;
                 self.counters
                     .opus
                     .record_submission(start - packet.queued_at, start.elapsed());
@@ -404,10 +496,60 @@ impl EncodedSender {
         };
         tokio::select! {
             biased;
-            result = async { tokio::try_join!(video, opus).map(|_| ()) } => result,
+            // Both wait for room in the same transport buffer. Audio goes first.
+            result = async { tokio::try_join!(biased; opus, video).map(|_| ()) } => result,
             error = session.closed() => Err(web_transport::Error::from(error).into()),
         }
     }
+}
+
+/// When the fragments sent so far have left at the video pace.
+struct VideoPace(Instant);
+
+impl VideoPace {
+    /// Let one timer step leave at once. More can overflow a small switch queue.
+    fn wait_until(&self, now: Instant) -> Option<Instant> {
+        (self.0 > now + TIMER_STEP).then(|| self.0 - TIMER_STEP)
+    }
+
+    fn sent(&mut self, bytes: usize, now: Instant) {
+        self.0 = self.0.max(now) + VIDEO_PACE_PER_BYTE * bytes as u32;
+    }
+}
+
+/// Until when the keyframe being sent answers the receiver's requests. A receiver
+/// on a slow link repeats its request while a large keyframe is still arriving.
+#[derive(Default)]
+pub(crate) struct KeyframeInFlight(Mutex<Option<Instant>>);
+
+impl KeyframeInFlight {
+    fn set(&self, until: Option<Instant>) {
+        *self.0.lock().unwrap_or_else(|poisoned| poisoned.into_inner()) = until;
+    }
+
+    pub(crate) fn answers_request_at(&self, now: Instant) -> bool {
+        self.0
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner())
+            .is_some_and(|until| now < until)
+    }
+}
+
+/// Whether an H.264 picture is a keyframe, by the same rule as the receivers.
+/// `None` for other formats. Their pictures are sent until they expire.
+fn h264_keyframe(picture: &[u8]) -> Option<bool> {
+    if !picture.starts_with(&[0, 0, 1]) && !picture.starts_with(&[0, 0, 0, 1]) {
+        return None;
+    }
+    // Parameter sets and the first slice are at the start.
+    picture[..picture.len().min(4096)]
+        .windows(4)
+        .filter(|bytes| bytes.starts_with(&[0, 0, 1]))
+        .find_map(|bytes| match bytes[3] & 0x1f {
+            5 | 7 => Some(true),
+            1 => Some(false),
+            _ => None,
+        })
 }
 
 async fn send_reliable_track(
@@ -425,13 +567,17 @@ async fn send_reliable_track(
     let mut last_keyframe_request = None;
     let mut next_video_sequence = None;
     let mut needs_keyframe = false;
+    let mut catch_up = Duration::ZERO;
     tokio::time::timeout(RELIABLE_WRITE_TIMEOUT, stream.write_all(&[tag])).await??;
 
     while let Some(packet) = queue.recv().await {
         let started = Instant::now();
         let age = started - packet.queued_at;
+        let payload = packet.payload.as_ref().as_ref();
+        // A large picture and those behind it get more time, as on the QUIC route.
+        let allowance = catch_up.max(VIDEO_TIME_PER_BYTE * payload.len() as u32);
         if matches!(track, Track::Video) {
-            let expired = age >= LIVE_VIDEO_MAX_AGE;
+            let expired = age >= RELIABLE_VIDEO_MAX_AGE + allowance;
             let gap = next_video_sequence.is_some_and(|expected| expected != packet.sequence);
             next_video_sequence = Some(packet.sequence.wrapping_add(1));
             needs_keyframe |= expired || gap;
@@ -457,7 +603,6 @@ async fn send_reliable_track(
         }
 
         // One complete access unit per record. All integers are big-endian.
-        let payload = packet.payload.as_ref().as_ref();
         let size = u32::try_from(payload.len()).map_err(io::Error::other)?;
         let mut header = [0u8; 16];
         header[..4].copy_from_slice(&size.to_be_bytes());
@@ -476,6 +621,12 @@ async fn send_reliable_track(
         })
         .await??;
         counters_track.record_submission(age, started.elapsed());
+        let age = packet.queued_at.elapsed();
+        catch_up = if age > RELIABLE_VIDEO_MAX_AGE {
+            allowance.min(age)
+        } else {
+            Duration::ZERO
+        };
     }
     Ok(())
 }
@@ -483,7 +634,6 @@ async fn send_reliable_track(
 async fn send_checked_datagram(
     session: &Session,
     data: Vec<u8>,
-    best_effort: bool,
     allowed: &impl Fn() -> bool,
     counters: &TrackCounters,
 ) -> crate::Result<()> {
@@ -496,9 +646,6 @@ async fn send_checked_datagram(
             return Poll::Ready(Err(io::Error::from(io::ErrorKind::PermissionDenied).into()));
         }
         let result = send.as_mut().poll(cx);
-        if result.is_pending() && best_effort {
-            return Poll::Ready(Ok(()));
-        }
         if result.is_pending() && !waited {
             counters.waited_datagrams.fetch_add(1, Ordering::Relaxed);
             waited = true;
@@ -537,12 +684,16 @@ mod tests {
         bytes: Vec<u8>,
         writes: Vec<usize>,
         stall_payload: bool,
+        time_per_byte: Duration,
     }
 
     impl ReliableMediaStream for TestStream {
         async fn write_all(&mut self, bytes: &[u8]) -> io::Result<()> {
             if self.stall_payload && self.bytes.len() == 17 {
                 std::future::pending::<()>().await;
+            }
+            if !self.time_per_byte.is_zero() {
+                tokio::time::sleep(self.time_per_byte * bytes.len() as u32).await;
             }
             self.bytes.extend_from_slice(bytes);
             self.writes.push(bytes.len());
@@ -593,7 +744,7 @@ mod tests {
         let (source, mut sender) = encoded_channel();
         source.try_video(0, 0, vec![1, 2, 3]).unwrap();
         let mut queued = sender.video.try_recv().unwrap();
-        queued.queued_at -= LIVE_VIDEO_MAX_AGE;
+        queued.queued_at -= RELIABLE_VIDEO_MAX_AGE + VIDEO_TIME_PER_BYTE * 3;
         source.video.try_send(queued).ok().unwrap();
         let counters = source.counters.clone();
         drop(source);
@@ -604,6 +755,44 @@ mod tests {
         assert_eq!(video.bytes, b"V");
         assert_eq!(sent.video.submitted, 0);
         assert_eq!(counters.expired_video_units.load(Ordering::Relaxed), 1);
+    }
+
+    #[tokio::test]
+    async fn reliable_video_keeps_a_packet_that_waited_for_the_tcp_buffer() {
+        let (source, mut sender) = encoded_channel();
+        source.try_video(0, 0, vec![1, 2, 3]).unwrap();
+        let mut queued = sender.video.try_recv().unwrap();
+        queued.queued_at -= Duration::from_millis(300);
+        source.video.try_send(queued).ok().unwrap();
+        drop(source);
+
+        let (mut video, mut opus) = (TestStream::default(), TestStream::default());
+        let sent = sender.send_reliable(&mut video, &mut opus, || true).await.unwrap();
+        assert_eq!(sent.video.submitted, 1);
+    }
+
+    #[tokio::test]
+    async fn pictures_behind_a_large_reliable_keyframe_are_sent() {
+        let (source, sender) = encoded_channel();
+        let producer = async move {
+            let mut keyframes = 0;
+            for sequence in 0..60 {
+                let keyframe = source.take_keyframe_request();
+                keyframes += usize::from(keyframe);
+                let picture = vec![1; if keyframe { 300_000 } else { 1_000 }];
+                source.try_video(sequence, 0, picture).unwrap();
+                tokio::time::sleep(Duration::from_millis(17)).await;
+            }
+            keyframes
+        };
+        // The keyframe takes 660 ms.
+        let mut video = TestStream {
+            time_per_byte: Duration::from_nanos(2_200),
+            ..TestStream::default()
+        };
+        let mut opus = TestStream::default();
+        let (keyframes, sent) = tokio::join!(producer, sender.send_reliable(&mut video, &mut opus, || true));
+        assert_eq!((keyframes, sent.unwrap().video.submitted), (1, 60));
     }
 
     #[tokio::test]
@@ -683,6 +872,53 @@ mod tests {
         drop(sender);
         assert_eq!(source.try_opus(1, 5_000, payload()), Err(EnqueueError::Closed));
         assert_eq!(drops.load(Ordering::Relaxed), VIDEO_QUEUE_CAPACITY + 3);
+    }
+
+    #[test]
+    fn a_burst_of_audio_after_a_hiccup_is_queued_whole() {
+        let (source, _sender) = encoded_channel();
+        for number in 0..20 {
+            assert_eq!(source.try_opus(number, 5_000 * u64::from(number), [1]), Ok(()));
+        }
+    }
+
+    #[test]
+    fn a_large_picture_leaves_at_the_video_pace() {
+        let start = Instant::now();
+        let mut pace = VideoPace(start);
+        let mut now = start;
+        for _ in 0..1_000 {
+            if let Some(at) = pace.wait_until(now) {
+                // Timers can be late by one step.
+                now = at + TIMER_STEP;
+            }
+            pace.sent(1_000, now);
+            // 100 KB take a millisecond.
+            assert!(pace.0 <= now + TIMER_STEP + Duration::from_micros(10));
+        }
+        assert_eq!(pace.0, start + Duration::from_millis(10));
+
+        // An idle sender does not save up a larger burst.
+        now += Duration::from_secs(1);
+        pace.sent(1_000, now);
+        assert_eq!(pace.0, now + Duration::from_micros(10));
+    }
+
+    #[test]
+    fn only_h264_pictures_are_told_apart() {
+        const SPS: [u8; 6] = [0, 0, 0, 1, 0x67, 0x64];
+        const SEI: [u8; 6] = [0, 0, 1, 0x06, 5, 1];
+        assert_eq!(h264_keyframe(&[&SPS[..], &[0, 0, 1, 0x65, 9]].concat()), Some(true));
+        assert_eq!(h264_keyframe(&[&SEI[..], &[0, 0, 1, 0x41, 9]].concat()), Some(false));
+        // An HEVC keyframe slice and dependent slice, an AV1 temporal unit and a short payload.
+        for other in [
+            &[0, 0, 0, 1, 0x26, 1][..],
+            &[0, 0, 0, 1, 0x02, 1],
+            &[0x12, 0, 0x0a, 1],
+            &[1],
+        ] {
+            assert_eq!(h264_keyframe(other), None);
+        }
     }
 
     #[test]

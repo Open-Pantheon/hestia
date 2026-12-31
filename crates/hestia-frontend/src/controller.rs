@@ -15,12 +15,12 @@ use std::path::PathBuf;
 use std::sync::atomic::{AtomicBool, AtomicU8, AtomicU64, Ordering};
 use std::sync::mpsc::RecvTimeoutError;
 use std::sync::{Arc, Mutex, MutexGuard, OnceLock};
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
-use hestia_core::nvhttp::{AppInfo, PairingOutcome, PairingPin};
+use hestia_core::nvhttp::{AppInfo, NvHttpError, PairingOutcome, PairingPin};
 use hestia_core::settings::ControllerDeadzones;
 use hestia_core::shortcuts::{GamepadAction, ShortcutAction, ShortcutBinding, Shortcuts};
-use hestia_core::{DeviceInfo, HestiaClient, HostSnapshot, Preset, presets};
+use hestia_core::{CoreError, DeviceInfo, HestiaClient, HostSnapshot, Preset, StreamingProtocol, VideoRange, presets};
 use log::{info, warn};
 
 use crate::presentation::GpuWindow;
@@ -38,12 +38,18 @@ mod profiles;
 mod report;
 #[cfg(test)]
 mod resume_tests;
+mod route;
 mod streaming;
 mod tools;
 
 #[derive(Default)]
 struct State {
     snapshots: HashMap<String, HostSnapshot>,
+    /// The app each host runs (0 = none), from the last answer that could
+    /// tell or from what we started there ourselves.
+    running: HashMap<String, u32>,
+    /// The latest check of the open host's running app; older ones give up.
+    running_check: u64,
     checking: HashSet<String>,
     current_host: Option<String>,
     apps_generation: u64,
@@ -61,6 +67,12 @@ struct State {
     /// it so the launch thread knows to back out.
     launching: Option<(u64, String)>,
     launch_seq: u64,
+    /// The launch that only waits for its host's answer: it has no stream
+    /// yet, and nothing else to do on this device.
+    asking: Option<u64>,
+    /// Cancelled launches that still wait for their host while another host
+    /// starts an app. Until they end, their own host starts nothing new.
+    overtaken: Vec<(u64, String)>,
     /// Settings → Debug as saved, and the taps on About that unlock it.
     debug: hestia_core::DebugOptions,
     debug_taps: debug::Taps,
@@ -74,11 +86,45 @@ impl State {
     fn shows_apps(&self, generation: u64, host: &str) -> bool {
         self.apps_generation == generation && self.current_host.as_deref() == Some(host)
     }
+
+    /// Keeps a host's latest answer. One that can't tell which app runs
+    /// ([`HostSnapshot::running_app`]) leaves the app known until now.
+    fn keep_snapshot(&mut self, mut snapshot: HostSnapshot) {
+        let id = snapshot.record.id.clone();
+        if let Some(app_id) = snapshot.running_app() {
+            self.running.insert(id.clone(), app_id);
+        } else if let Some(info) = &mut snapshot.info {
+            info.current_game = self.running.get(&id).copied().unwrap_or(0);
+        }
+        self.snapshots.insert(id, snapshot);
+    }
+
+    /// What we just started (or quit, 0) on a host, until it answers itself.
+    fn set_running(&mut self, host: &str, app_id: u32) {
+        self.running.insert(host.to_owned(), app_id);
+        if let Some(info) = self.snapshots.get_mut(host).and_then(|s| s.info.as_mut()) {
+            info.current_game = app_id;
+        }
+    }
+
+    /// Why a cancelled launch keeps `host` from starting an app, if one does.
+    fn cancel_notice(&self, host: &str) -> Option<&'static str> {
+        let last = self.launching.as_ref().map(|(seq, _)| *seq);
+        if last == Some(self.launch_seq) {
+            return None;
+        }
+        if self.overtaken.iter().any(|(_, h)| h == host) || (last.is_some() && last == self.asking) {
+            return Some("Still cancelling the last start: this host has not answered it yet. Try again later.");
+        }
+        last.map(|_| "Still cancelling the last start. Try again in a moment.")
+    }
 }
 
 #[cfg(test)]
 mod apps_view_tests {
     use super::State;
+    use hestia_core::nvhttp::ServerInfo;
+    use hestia_core::{HostRecord, HostSnapshot};
 
     #[test]
     fn reopening_a_host_invalidates_previous_artwork() {
@@ -98,6 +144,44 @@ mod apps_view_tests {
         assert!(state.shows_apps(2, "host"));
         assert!(!state.shows_apps(2, "other-host"));
     }
+
+    #[test]
+    fn only_an_answer_that_can_tell_changes_the_running_app() {
+        let answer = |app_id, secure_error: Option<&str>| HostSnapshot {
+            record: HostRecord {
+                id: "host".into(),
+                ..Default::default()
+            },
+            online: true,
+            paired: true,
+            info: Some(ServerInfo {
+                current_game: app_id,
+                secure_error: secure_error.map(Into::into),
+                ..Default::default()
+            }),
+            capabilities: None,
+            diagnostics: None,
+            error: None,
+            answered_by: None,
+        };
+        let mut state = State::default();
+        let running = |state: &State| state.snapshots["host"].info.as_ref().unwrap().current_game;
+
+        state.keep_snapshot(answer(0, None));
+        state.set_running("host", 7);
+        assert_eq!(running(&state), 7);
+        // Out of reach, then back with its HTTPS port still busy: over plain
+        // HTTP it says "none".
+        let mut offline = answer(0, None);
+        (offline.online, offline.info) = (false, None);
+        state.keep_snapshot(offline);
+        state.keep_snapshot(answer(0, Some("timed out")));
+        assert_eq!(running(&state), 7);
+        state.keep_snapshot(answer(0, None));
+        assert_eq!(running(&state), 0);
+        state.keep_snapshot(answer(9, None));
+        assert_eq!(running(&state), 9);
+    }
 }
 
 pub struct Controller {
@@ -107,7 +191,11 @@ pub struct Controller {
     state: Mutex<State>,
     artwork_workers: artwork::Workers,
     stream: Mutex<Option<streaming::ActiveStream>>,
+    /// The app is off the screen (Android). Changes under the stream's lock.
+    hidden: AtomicBool,
     stream_generation: AtomicU64,
+    /// Counts the changes of the display.
+    display_changes: AtomicU64,
     /// Each worker holds its sender until it has finished writing its report.
     #[cfg(not(target_os = "android"))]
     reports_pending: Mutex<Vec<std::sync::mpsc::Receiver<()>>>,
@@ -120,7 +208,7 @@ pub struct Controller {
     /// ([`Controller::stream_raw_pointer`]), below the toolkit.
     raw_touch: AtomicBool,
     /// The report screen's content.
-    last_report: Mutex<Option<report::LastReport>>,
+    reports: Mutex<report::Reports>,
     /// Toasts and the stream banner, shown one at a time.
     notes: Mutex<notes::NoteQueue>,
 }
@@ -128,10 +216,27 @@ pub struct Controller {
 /// The controller is shared by the shell's callbacks and its worker threads.
 pub type Shared = Arc<Controller>;
 
+/// How often, and for how long, the host is asked again which app runs when
+/// it didn't answer or couldn't tell.
+const RUNNING_CHECK_INTERVAL: Duration = Duration::from_secs(3);
+const RUNNING_CHECK_LIMIT: Duration = Duration::from_secs(60);
+
+/// Whether the grid can show which app runs. One added on the host since the
+/// list was read has no card here, so there is nothing to resume or quit.
+fn lists(apps: &[AppInfo], running_app: u32) -> bool {
+    running_app != 0 && apps.iter().any(|app| app.id == running_app)
+}
+
 fn spawn(name: &str, f: impl FnOnce() + Send + 'static) {
     if let Err(e) = std::thread::Builder::new().name(name.into()).spawn(f) {
         warn!("failed to spawn {name}: {e}");
     }
+}
+
+/// The PIN is used up, or was for another attempt.
+fn clear_otp(ui: &dyn View) {
+    ui.set_otp_pin(String::new());
+    ui.set_otp_passphrase(String::new());
 }
 
 /// The shortcut editor's labels, in [`ShortcutAction::ALL`] order.
@@ -149,13 +254,15 @@ impl Controller {
             state: Mutex::new(State::default()),
             artwork_workers: artwork::Workers::default(),
             stream: Mutex::new(None),
+            hidden: AtomicBool::new(false),
             stream_generation: AtomicU64::new(0),
+            display_changes: AtomicU64::new(0),
             #[cfg(not(target_os = "android"))]
             reports_pending: Mutex::default(),
             gpu_window,
             touch_mode: AtomicU8::new(0),
             raw_touch: AtomicBool::new(false),
-            last_report: Mutex::new(None),
+            reports: Mutex::default(),
             notes: Mutex::new(notes::NoteQueue::default()),
         })
     }
@@ -278,7 +385,54 @@ impl Controller {
             ui.set_gamepad_shortcut_labels(GamepadAction::ALL.map(|action| shortcuts.gamepad.label(action)));
             view::load_settings_into(ui, &settings, platform::native_display());
             self.push_profiles();
+            // The screen may have changed since the last look.
+            let c = self.clone();
+            spawn("hestia-display", move || {
+                if platform::refresh_native_display() {
+                    c.display_changed();
+                }
+            });
         }
+    }
+
+    /// What a stream from this host asks for now, the name of the host's
+    /// stream profile, if it has one, and whether the preset was fitted to
+    /// another screen than it was saved on. Looks at the screen: not for the
+    /// UI thread.
+    fn settings_to_ask_for(core: &HestiaClient, id: &str) -> (hestia_core::StreamSettings, Option<String>, bool) {
+        let (mut settings, profile) = core.settings_for_host(id);
+        // Apply this build's supported choices to imported profiles as well.
+        settings.codec = view::client_codec(settings.codec);
+        platform::refresh_native_display();
+        let fitted = platform::native_display()
+            .is_some_and(|native| presets::fit(&mut settings, native, platform::native_rate_known()));
+        (settings, profile, fitted)
+    }
+
+    /// Another screen, or another mode: Settings shows what its presets mean
+    /// there, and a running stream follows. The next one asks for itself.
+    fn display_changed(self: &Shared) {
+        self.fit_stream_to_screen();
+        let Some(core) = self.core() else { return };
+        let c = self.clone();
+        self.ui(move |ui| {
+            if ui.screen() == Screen::Settings {
+                // Keeps what was edited in the meantime.
+                let mut edited = view::read_settings_from(ui, &core.settings());
+                // A preset fits from the mode it was saved with, as a launch
+                // does. The form may show the one for the last screen.
+                let selected = c.state().current_host.clone();
+                let saved = match selected {
+                    Some(id) => core.settings_for_host(&id).0,
+                    None => core.settings(),
+                };
+                if edited.preset == saved.preset && edited.preset != Preset::Custom {
+                    (edited.width, edited.height, edited.fps) = (saved.width, saved.height, saved.fps);
+                    edited.bitrate_kbps = saved.bitrate_kbps;
+                }
+                view::load_settings_into(ui, &edited, platform::native_display());
+            }
+        });
     }
 
     // ------------------------------------------------------------------
@@ -337,6 +491,14 @@ impl Controller {
             // the compositor may take its time to answer.
             #[cfg(target_os = "linux")]
             platform::native_display();
+            // The settings page needs it too, and it opens a Vulkan device.
+            hestia_media::video_decoder::pyrowave_device_supported();
+            let changed = Arc::downgrade(&c);
+            platform::on_native_display_change(move || {
+                if let Some(c) = changed.upgrade() {
+                    c.display_changed();
+                }
+            });
             let _ = c.core.set(core.clone());
             // Keep the log on disk too, so a killed app leaves it behind.
             if let Err(e) = hestia_core::logcapture::persist(&platform::reports_dir(core.data_dir())) {
@@ -457,29 +619,43 @@ impl Controller {
     }
 
     fn refresh_host(self: &Shared, id: String) {
+        self.check_host(id, true);
+    }
+
+    /// With `follow`, another host that answers in its place is checked next.
+    fn check_host(self: &Shared, id: String, follow: bool) {
         self.state().checking.insert(id.clone());
         self.push_hosts();
         let c = self.clone();
         spawn("hestia-refresh", move || {
             let Some(core) = c.core() else { return };
             let result = core.refresh(&id);
+            let mut next = None;
             {
                 let mut st = c.state();
                 st.checking.remove(&id);
                 if let Ok(snapshot) = &result
                     && core.host(&snapshot.record.id).is_ok()
                 {
-                    st.snapshots.remove(&id);
+                    if snapshot.record.id != id {
+                        st.snapshots.remove(&id);
+                    }
                     if st.current_host.as_deref() == Some(id.as_str()) {
                         st.current_host = Some(snapshot.record.id.clone());
                     }
-                    st.snapshots.insert(snapshot.record.id.clone(), snapshot.clone());
+                    st.keep_snapshot(snapshot.clone());
+                    next = snapshot.answered_by.clone().filter(|other| {
+                        follow && !st.checking.contains(other) && st.snapshots.get(other).is_none_or(|s| !s.online)
+                    });
                 }
             }
             if let Err(e) = result {
                 warn!("refresh of {id} failed: {e}");
             }
-            c.push_hosts();
+            match next {
+                Some(other) => c.check_host(other, false),
+                None => c.push_hosts(),
+            }
         });
     }
 
@@ -499,7 +675,7 @@ impl Controller {
             match core.add_manual(&address) {
                 Ok(snapshot) => {
                     let name = snapshot.record.display_name().to_owned();
-                    c.state().snapshots.insert(snapshot.record.id.clone(), snapshot);
+                    c.state().keep_snapshot(snapshot);
                     c.ui(|ui| {
                         ui.set_add_busy(false);
                         ui.set_add_visible(false);
@@ -535,7 +711,12 @@ impl Controller {
                 ));
                 self.refresh_host(id);
             }
-            None => self.toast(format!("Still contacting {name}…")),
+            None => {
+                self.toast(format!("Still contacting {name}…"));
+                if !self.state().checking.contains(&id) {
+                    self.refresh_host(id);
+                }
+            }
         }
     }
 
@@ -552,7 +733,7 @@ impl Controller {
                 std::thread::sleep(Duration::from_secs(5));
                 if let Ok(snapshot) = core.refresh(&id) {
                     let online = snapshot.online;
-                    c.state().snapshots.insert(snapshot.record.id.clone(), snapshot);
+                    c.state().keep_snapshot(snapshot);
                     c.push_hosts();
                     if online {
                         c.toast(format!("{name} is awake"));
@@ -723,7 +904,10 @@ impl Controller {
             let failure = match result {
                 Ok((PairingOutcome::Paired { .. }, new_id)) => {
                     c.state().pairing_host = None;
-                    c.ui(|ui| ui.set_pair_visible(false));
+                    c.ui(|ui| {
+                        ui.set_pair_visible(false);
+                        clear_otp(ui);
+                    });
                     c.toast("Paired");
                     c.after_pairing(new_id);
                     return;
@@ -755,7 +939,7 @@ impl Controller {
             let Some(core) = c.core() else { return };
             match core.refresh(&id) {
                 Ok(snapshot) => {
-                    c.state().snapshots.insert(snapshot.record.id.clone(), snapshot.clone());
+                    c.state().keep_snapshot(snapshot.clone());
                     c.push_hosts();
                     if snapshot.paired {
                         c.show_apps(snapshot);
@@ -783,6 +967,7 @@ impl Controller {
         };
         self.state().pair_generation += 1;
         self.ui(|ui| {
+            clear_otp(ui);
             ui.set_pair_otp_mode(true);
             ui.set_pair_busy(false);
             ui.set_pair_failed(false);
@@ -828,8 +1013,7 @@ impl Controller {
         };
         self.ui(|ui| {
             ui.set_pair_visible(false);
-            ui.set_otp_pin(String::new());
-            ui.set_otp_passphrase(String::new());
+            clear_otp(ui);
         });
         if let Some(id) = id {
             let c = self.clone();
@@ -908,10 +1092,16 @@ impl Controller {
                 state.apps.clone_from(&apps);
             }
             let cards = apps.iter().map(|app| view::app_card(app, running_app)).collect();
+            let listed = lists(&apps, running_app);
             c.ui_for_apps(generation, &id, move |_, ui| {
+                ui.set_app_running(listed);
                 ui.set_apps(cards);
                 ui.set_apps_loading(false);
             });
+            // What we knew when the page opened may be old by now.
+            if c.state().shows_apps(generation, &id) {
+                c.refresh_current_running();
+            }
 
             let is_current = || c.state().shows_apps(generation, &id);
             c.artwork_workers.for_each(apps.len(), is_current, |index| {
@@ -933,22 +1123,60 @@ impl Controller {
         });
     }
 
-    /// Re-reads the host's running app and updates the app grid.
+    /// Re-reads the host's running app and updates the app grid. A stream
+    /// often ends because the host can't be reached, so an answer that can't
+    /// tell changes nothing there, and the host is asked again for a minute.
     fn refresh_current_running(self: &Shared) {
-        let Some(id) = self.state().current_host.clone() else {
-            return;
+        let (id, check) = {
+            let mut st = self.state();
+            let Some(id) = st.current_host.clone() else { return };
+            st.running_check += 1;
+            (id, st.running_check)
         };
         let c = self.clone();
         spawn("hestia-running", move || {
             let Some(core) = c.core() else { return };
-            let Ok(snapshot) = core.refresh(&id) else { return };
-            let running_app = snapshot.info.as_ref().map_or(0, |i| i.current_game);
-            c.state().snapshots.insert(snapshot.record.id.clone(), snapshot);
-            c.ui(move |ui| {
-                ui.set_app_running(running_app != 0);
-                ui.set_running_app(running_app);
-            });
-            c.push_hosts();
+            let wanted = || {
+                let st = c.state();
+                st.running_check == check && st.current_host.as_deref() == Some(id.as_str())
+            };
+            let started = Instant::now();
+            while started.elapsed() < RUNNING_CHECK_LIMIT {
+                let running_app = match core.refresh(&id) {
+                    Ok(snapshot) => {
+                        let running_app = snapshot.running_app();
+                        c.state().keep_snapshot(snapshot);
+                        c.push_hosts();
+                        running_app
+                    }
+                    Err(CoreError::UnknownHost(_)) => return,
+                    // Its addresses changed during the check, as when it
+                    // comes back with a new one: that answer didn't count.
+                    Err(_) => None,
+                };
+                if !wanted() {
+                    return;
+                }
+                if let Some(running_app) = running_app {
+                    let controller = c.clone();
+                    let id = id.clone();
+                    c.ui(move |ui| {
+                        let listed = {
+                            let st = controller.state();
+                            (st.current_host.as_deref() == Some(id.as_str())).then(|| lists(&st.apps, running_app))
+                        };
+                        if let Some(listed) = listed {
+                            ui.set_app_running(listed);
+                            ui.set_running_app(running_app);
+                        }
+                    });
+                    return;
+                }
+                std::thread::sleep(RUNNING_CHECK_INTERVAL);
+                if !wanted() {
+                    return;
+                }
+            }
         });
     }
 
@@ -980,9 +1208,20 @@ impl Controller {
         }
     }
 
-    /// Reserves the next launch, unless one is in progress.
+    /// Reserves the next launch, unless one is in progress. A cancelled one
+    /// holds the place until it has ended: what it releases on the host then
+    /// must not be the new session. While it only waits for its host's answer,
+    /// that is no reason to keep other hosts from starting.
     fn reserve_launch(&self, host_id: &str) -> Option<u64> {
         let mut st = self.state();
+        if st.overtaken.iter().any(|(_, host)| host == host_id) {
+            return None;
+        }
+        let (current, asking) = (st.launch_seq, st.asking);
+        let waits_elsewhere = st
+            .launching
+            .take_if(|(seq, host)| *seq != current && asking == Some(*seq) && host != host_id);
+        st.overtaken.extend(waits_elsewhere);
         if st.launching.is_some() {
             return None;
         }
@@ -992,7 +1231,7 @@ impl Controller {
     }
 
     /// `warned`: the user saw the shared-band warning for this launch.
-    /// `resume`: the app's stream dropped and starts again by itself.
+    /// `resume`: the app's stream ended and starts again by itself.
     fn launch_after_checks(self: &Shared, app_id: u32, warned: bool, resume: Option<launch::Resume>) {
         let id = match &resume {
             Some(resume) => resume.host_id.clone(),
@@ -1034,20 +1273,13 @@ impl Controller {
             None => self.reserve_launch(&id),
         };
         let Some(seq) = reserved else {
-            // A cancelled one holds the place until its request has ended:
-            // what it releases on the host then must not be the new session.
-            let cancelled = {
-                let st = self.state();
-                st.launching.as_ref().is_some_and(|(seq, _)| *seq != st.launch_seq)
-            };
-            if cancelled {
-                self.toast("Still cancelling the last start. Try again in a moment.");
+            let notice = self.state().cancel_notice(&id);
+            if let Some(notice) = notice {
+                self.toast(notice);
             }
             return;
         };
-        let first_line = resume
-            .as_ref()
-            .map_or("Starting on the host…", |_| launch::RESUME_STATUS);
+        let first_line = resume.as_ref().map_or("Starting on the host…", |r| r.why.status());
         let c = self.clone();
         self.ui(move |ui| {
             ui.set_session_title(title.clone());
@@ -1063,8 +1295,17 @@ impl Controller {
             let mut launch = launch::Launch {
                 seq,
                 shown_at: std::time::Instant::now(),
-                hdr_fallback: false,
-                resumed: resume.is_some(),
+                mouse_capture: resume.as_ref().is_some_and(|r| r.mouse_capture),
+                codec: Default::default(),
+                hdr_fallback: None,
+                no_webtransport: None,
+                hdr: false,
+                restarted: resume.as_ref().map(|r| r.why),
+                preset: Default::default(),
+                mode: Default::default(),
+                keeps_app: false,
+                microphone_off: resume.as_ref().is_some_and(|r| r.microphone_off),
+                asked_fps: None,
             };
 
             // This display, landscape (streams are), else the window.
@@ -1084,12 +1325,16 @@ impl Controller {
                 #[cfg(not(target_os = "android"))]
                 let _pending = pending;
                 let Some(core) = c.core() else { return };
+                let asked = Self::settings_to_ask_for(&core, &id);
+                if let Some((w, h, hz)) = platform::native_display() {
+                    (device.display_width, device.display_height, device.refresh_rate) = (w, h, hz);
+                }
                 let session_report = report::begin(&title, &host_name, &device);
                 if let Some(resume) = &resume {
                     let mut report = report::lock(&session_report);
                     report.field("Launch", "started again after", &resume.reason);
                     if let Some(path) = &resume.report {
-                        report.field("Launch", "report of the dropped stream", path.display());
+                        report.field("Launch", "report of the stream before", path.display());
                     }
                 }
                 if warned {
@@ -1100,10 +1345,25 @@ impl Controller {
                     );
                 }
                 let failure: String;
-                // The host's stream profile, if it has one, over the settings.
-                let (mut settings, profile) = core.settings_for_host(&id);
-                // Apply this build's supported choices to imported profiles as well.
-                settings.codec = view::client_codec(settings.codec);
+                #[cfg_attr(not(target_os = "android"), allow(unused_mut))]
+                let (mut settings, profile, fitted) = asked;
+                launch.codec = settings.codec;
+                launch.preset = settings.preset;
+                launch.mode = (settings.width, settings.height, settings.fps);
+                if fitted {
+                    info!(
+                        "{} for this screen: {}x{}@{}",
+                        settings.preset.label(),
+                        settings.width,
+                        settings.height,
+                        settings.fps
+                    );
+                    report::lock(&session_report).field(
+                        "Settings",
+                        "preset fitted to this screen",
+                        settings.preset.label(),
+                    );
+                }
                 #[cfg(target_os = "android")]
                 let configured = settings.clone();
                 #[cfg(target_os = "android")]
@@ -1115,6 +1375,9 @@ impl Controller {
                     }
                     platform::stream_network_metered()
                 };
+                // Unknown here, so nothing depends on it.
+                #[cfg(not(target_os = "android"))]
+                let network_metered = || None;
                 #[cfg(target_os = "android")]
                 if settings.metered_bitrate_kbps != 0 {
                     let metered = network_metered();
@@ -1174,7 +1437,7 @@ impl Controller {
                     device.hdr_luminance = platform::hdr_luminance();
                 }
                 // A resume keeps its one line on the page until the picture is back.
-                if settings.video_range.is_hdr() && !launch.resumed {
+                if settings.video_range.is_hdr() && launch.restarted.is_none() {
                     let controller = c.clone();
                     c.ui(move |ui| {
                         if controller.launch_current(seq) && ui.screen() == Screen::Launching {
@@ -1183,6 +1446,7 @@ impl Controller {
                     });
                 }
                 let mut attempt = 0;
+                let mut hdr_refused = false;
                 let mut last_error = None;
                 let answer_within = match &resume {
                     Some(_) => launch::RESUME_ANSWER,
@@ -1194,6 +1458,7 @@ impl Controller {
                     {
                         break Err(error);
                     }
+                    c.launch_asks(seq);
                     let launched = core.launch_with_video_within(
                         &id,
                         app_id,
@@ -1204,34 +1469,63 @@ impl Controller {
                             use crate::video_backend::StreamVideo;
                             use hestia_core::CoreError;
 
+                            if !c.launch_works_here(seq) {
+                                return Err(CoreError::Invalid("cancelled".into()));
+                            }
                             // Only pick the running app up again, never start it anew.
                             if resume.is_some() && info.current_game != app_id {
                                 return Err(CoreError::Invalid("the app is no longer running on the host".into()));
                             }
 
                             let mut effective = settings.clone();
+                            let without_hdr = hdr_refused && effective.video_range.is_hdr();
+                            if without_hdr {
+                                effective.video_range = VideoRange::Sdr;
+                            }
                             let decoder = StreamVideo::for_launch(&mut effective, &c.gpu_window, info)
                                 .map_err(CoreError::Invalid)?;
-                            launch.apply_hdr_limit(&mut effective, &decoder.decoder.1, info);
-                            if launch.hdr_fallback {
-                                report::lock(&session_report).field(
-                                    "Launch",
-                                    "HDR fallback",
-                                    launch::HDR_FALLBACK_NOTICE,
-                                );
+                            launch.asked_fps = (effective.fps != settings.fps).then_some(settings.fps);
+                            if let Some(notice) = launch.rate_notice(&effective) {
+                                report::lock(&session_report).field("Launch", "frame rate", notice);
+                            }
+                            launch.apply_hdr_limit(&mut effective, &decoder.decoder.1, info, &c.gpu_window.status);
+                            if without_hdr {
+                                launch.hdr_fallback = Some(launch::HDR_REFUSED);
+                            }
+                            launch.hdr = effective.video_range.is_hdr();
+                            if let Some(why) = launch.hdr_fallback {
+                                report::lock(&session_report).field("Launch", "HDR fallback", why);
                             }
                             if !c.launch_current(seq) {
                                 return Err(CoreError::Invalid("cancelled".into()));
                             }
-                            let benchmark = decoder.benchmark(
+                            let codec_order = decoder.codec_order(
                                 &effective,
                                 c.gpu_window.clone(),
                                 Some(info.codec_mode_support).filter(|&m| m != 0),
                                 launch.shown_at + hestia_media::benchmark::BUDGET,
+                                resume.as_ref().and_then(|r| r.codec),
+                                |key| core.codec_check(key),
                             );
-                            Ok((effective, (decoder, benchmark)))
+                            // Asked each time: a resume may come in on another network.
+                            let metered = (effective.streaming_protocol == StreamingProtocol::WebTransport)
+                                .then(&network_metered)
+                                .flatten();
+                            let (media_mirror, why_not) = route::request(&effective, metered);
+                            launch.no_webtransport = why_not;
+                            c.launch_asks(seq);
+                            Ok((effective, media_mirror, (decoder, codec_order)))
                         },
                     );
+                    if let Err(CoreError::Host(NvHttpError::HdrRefused(why))) = &launched
+                        && launch.hdr
+                        && c.launch_current(seq)
+                    {
+                        warn!("asking again in SDR: {why}");
+                        report::lock(&session_report).event(format!("the host refused HDR: {why}"));
+                        hdr_refused = true;
+                        continue;
+                    }
                     if let (Err(e), Some(resume)) = (&launched, &resume)
                         && let Some(delay) = resume.retry_after(e, attempt, std::time::Instant::now())
                         && c.launch_current(seq)
@@ -1239,8 +1533,18 @@ impl Controller {
                         warn!("could not resume the stream yet: {e}");
                         report::lock(&session_report).event(format!("could not resume the stream yet: {e}"));
                         attempt += 1;
+                        hdr_refused |= resume.hdr_refused(e, launch.hdr);
                         if c.launch_waits(seq, delay) {
                             // The network may be another one now, or only now be back.
+                            // Then the host may answer at another of its addresses.
+                            if matches!(e, CoreError::Host(NvHttpError::Io(_))) {
+                                if let Err(e) = core.find_address(&id) {
+                                    warn!("could not look for the host's address: {e}");
+                                }
+                                if !c.launch_current(seq) {
+                                    break launched;
+                                }
+                            }
                             #[cfg(target_os = "android")]
                             if configured.metered_bitrate_kbps != 0 {
                                 let metered = network_metered() == Some(true);
@@ -1253,32 +1557,50 @@ impl Controller {
                     }
                     break launched;
                 }
-                .map(|(session, (decoder, benchmark))| (core.stream_host(&session), session, decoder, benchmark))
+                .map(|(session, (decoder, codec_order))| (core.stream_host(&session), session, decoder, codec_order))
                 .map_err(|error| error.to_string());
                 if !c.launch_current(seq) {
                     // Release the preparation before another attempt can start.
                     drop(launched);
-                    c.launch_cancelled(seq, session_report, "cancelled while starting", &id, launch.resumed);
+                    c.launch_cancelled(
+                        seq,
+                        session_report,
+                        "cancelled while starting",
+                        &id,
+                        launch.restarted.is_some(),
+                    );
                     return;
                 }
                 let text: Vec<String> = match launched {
-                    Ok((host, session, mut decoder, benchmark)) => {
-                        if let Some(benchmark) = benchmark {
-                            let result = benchmark.finish(&mut decoder.decoder.1);
+                    Ok((host, session, mut decoder, codec_order)) => {
+                        if let Some(codec_order) = codec_order {
+                            let result = codec_order.apply(&mut decoder.decoder.1, |key, order, summary| {
+                                // Written before the stream starts, so that a failed
+                                // start always finds it to remove.
+                                core.keep_codec_check(key, order, summary);
+                            });
                             report::lock(&session_report).field("Stream", "Auto codec benchmark", result);
                         }
-                        if !c.launch_current(seq) {
+                        if !c.launch_works_here(seq) {
                             drop(host);
-                            c.launch_cancelled(seq, session_report, "cancelled while starting", &id, launch.resumed);
+                            c.launch_cancelled(
+                                seq,
+                                session_report,
+                                "cancelled while starting",
+                                &id,
+                                launch.restarted.is_some(),
+                            );
                             return;
                         }
+                        launch.keeps_app = session.prepared.as_ref().is_some_and(|p| p.keeps_app());
                         report::launched(&session_report, &session);
+                        c.state().set_running(&id, app_id);
                         if let Some(why) = &session.prepare_error {
                             c.toast(format!(
                                 "Hermes declined to prepare this session ({why}); streaming in standard mode"
                             ));
                         }
-                        if !launch.resumed {
+                        if launch.restarted.is_none() {
                             c.ui(|ui| ui.set_session_lines(lines(&["Connecting to the stream…"])));
                         }
                         match c.start_stream(id.clone(), &session, host, decoder, session_report.clone(), launch) {
@@ -1292,11 +1614,13 @@ impl Controller {
                                     session_report,
                                     "cancelled while connecting",
                                     &id,
-                                    launch.resumed,
+                                    launch.restarted.is_some(),
                                 );
                                 return;
                             }
                             Err(e) => {
+                                // Maybe no decoder opened: measure again next time.
+                                core.forget_codec_checks();
                                 failure = format!("the stream could not start: {e}");
                                 let mut out = vec![format!(
                                     "{} on {}, but the stream could not start: {e}",
@@ -1316,6 +1640,7 @@ impl Controller {
                                     ));
                                     out.extend(p.warnings.iter().map(|w| format!("Warning: {w}")));
                                 }
+                                out.extend(crate::hostinfo::stream_hint(&e.to_string()).map(str::to_owned));
                                 out.push("The app keeps running on the host until you quit it.".into());
                                 out
                             }
@@ -1330,11 +1655,10 @@ impl Controller {
                         // What went wrong, then what to do about it.
                         let hint = crate::hostinfo::network_hint(&e).map(|hint| format!(". {hint}"));
                         let why = format!("{e}{}", hint.unwrap_or_default());
-                        if launch.resumed {
-                            failure = format!("the connection was lost, and the stream could not start again: {why}");
-                            vec![format!(
-                                "The connection was lost, and the stream could not start again: {why}"
-                            )]
+                        if let Some(restart) = launch.restarted {
+                            let text = format!("{}, and the stream could not start again: {why}", restart.failure());
+                            failure = text.clone();
+                            vec![text]
                         } else {
                             failure = format!("could not start the app: {why}");
                             vec![format!("Could not start the app: {why}")]
@@ -1364,6 +1688,25 @@ impl Controller {
         state.launch_seq == seq && state.launching.as_ref().is_some_and(|(s, _)| *s == seq)
     }
 
+    /// Launch `seq` only waits for its host from here on.
+    fn launch_asks(&self, seq: u64) {
+        let mut st = self.state();
+        if st.launching.as_ref().is_some_and(|(s, _)| *s == seq) {
+            st.asking = Some(seq);
+        }
+    }
+
+    /// Launch `seq` opens decoders or its stream on this device now, which
+    /// only one launch may do at a time. False if it was cancelled.
+    fn launch_works_here(&self, seq: u64) -> bool {
+        let mut st = self.state();
+        let current = st.launch_seq == seq && st.launching.as_ref().is_some_and(|(s, _)| *s == seq);
+        if current {
+            st.asking = None;
+        }
+        current
+    }
+
     /// Waits for `delay`; false as soon as launch `seq` is cancelled.
     fn launch_waits(&self, seq: u64, delay: Duration) -> bool {
         let until = std::time::Instant::now() + delay;
@@ -1377,17 +1720,23 @@ impl Controller {
         false
     }
 
-    fn finish_launch(&self, seq: u64) {
+    /// Gives up the place of launch `seq`. Returns whether another host's
+    /// launch had overtaken it.
+    fn finish_launch(&self, seq: u64) -> bool {
         let mut st = self.state();
         if st.launching.as_ref().is_some_and(|(s, _)| *s == seq) {
             st.launching = None;
         }
+        let before = st.overtaken.len();
+        st.overtaken.retain(|(s, _)| *s != seq);
+        st.overtaken.len() != before
     }
 
     /// The end of a cancelled launch, once it let go of the host. The app may
     /// have started there before the cancel: the library shows it if so.
     /// A cancelled resume saves no report: the last one stays that of the
-    /// stream that dropped.
+    /// stream that dropped. Nor does an overtaken launch: the last one stays
+    /// that of the newer launch.
     fn launch_cancelled(
         self: &Shared,
         seq: u64,
@@ -1396,9 +1745,11 @@ impl Controller {
         host_id: &str,
         resumed: bool,
     ) {
-        self.finish_launch(seq);
+        let overtaken = self.finish_launch(seq);
         if resumed {
             info!("the stream was not resumed: {outcome}");
+        } else if overtaken {
+            info!("the start before this one has ended: {outcome}");
         } else {
             self.finish_report(report, outcome, Some(host_id.to_owned()));
         }
@@ -1449,7 +1800,10 @@ impl Controller {
                 result.as_ref().err()
             );
             match result {
-                Ok(()) => c.toast("App closed"),
+                Ok(()) => {
+                    c.state().set_running(&id, 0);
+                    c.toast("App closed");
+                }
                 Err(e) => c.toast(format!("Could not quit: {e}")),
             }
             c.ui(|ui| {
@@ -1622,9 +1976,7 @@ impl Controller {
             let native = platform::native_display();
             let mut settings = view::read_settings_from(ui, &core.settings());
             settings.preset = preset;
-            if let Some((w, h, fps, kbps)) = presets::preset_mode(preset, native.unwrap_or((1920, 1080, 60))) {
-                (settings.width, settings.height, settings.fps, settings.bitrate_kbps) = (w, h, fps, kbps);
-            }
+            presets::fit(&mut settings, native.unwrap_or((1920, 1080, 60)), true);
             view::load_settings_into(ui, &settings, native);
         });
     }

@@ -1,5 +1,6 @@
 //! Android activity, JNI, and the shared Java helper.
 
+use std::sync::atomic::{AtomicU32, Ordering};
 use std::sync::{OnceLock, RwLock};
 
 use hestia_media::VideoCodec;
@@ -17,6 +18,18 @@ pub fn set_android_app(app: android_activity::AndroidApp) {
 
 pub(super) fn android_app() -> Option<android_activity::AndroidApp> {
     ANDROID_APP.read().unwrap().clone()
+}
+
+/// Held-picture diagnostics can be enabled on Android without relying on
+/// environment variables, which launcher-started processes do not inherit.
+/// The marker lives beside the app's reports, where adb can reach it.
+pub(crate) fn held_debug_active() -> bool {
+    if std::env::var_os("HESTIA_HELD_DEBUG").is_some() {
+        return true;
+    }
+    android_app()
+        .and_then(|app| app.external_data_path())
+        .is_some_and(|dir| dir.join("held_debug").exists())
 }
 
 /// Runs `f` with a JNI environment and the Activity, clearing any Java
@@ -180,6 +193,23 @@ pub(crate) fn hdr_display_luminance() -> String {
     luminance
 }
 
+/// Whether the display shows HDR10 in its current mode; true when unknown.
+pub(crate) fn display_supports_hdr10() -> bool {
+    let mut supported = true;
+    let _ = with_helper(|env, activity, helper| {
+        supported = env
+            .call_static_method(
+                helper,
+                "displaySupportsHdr10",
+                "(Landroid/app/Activity;)Z",
+                &[jni::objects::JValue::Object(activity)],
+            )?
+            .z()?;
+        Ok(())
+    });
+    supported
+}
+
 /// SDR candidates in Auto order, checked for the requested size and frame rate.
 pub fn video_decoders(width: u32, height: u32, fps: u32) -> Result<VideoDecoders, String> {
     stream_video_decoders(width, height, fps, false).map(|(decoders, _, _)| decoders)
@@ -341,6 +371,11 @@ fn load_helper(
             sig: "(Landroid/view/Surface;)V".into(),
             fn_ptr: native_video_surface as *mut std::ffi::c_void,
         },
+        jni::NativeMethod {
+            name: "nativeDisplayRates".into(),
+            sig: "(I[F)V".into(),
+            fn_ptr: super::display_rate::native_display_rates as *mut std::ffi::c_void,
+        },
     ];
     env.register_native_methods(&class, &methods)?;
     log::info!("Android helper loaded");
@@ -387,6 +422,50 @@ extern "system" fn native_delete_before(
 ) {
     if count > 0 {
         ime_event(ImeEvent::DeleteBefore(count as usize));
+    }
+}
+
+/// The rate the app's window asks for while a stream runs, 0 for none.
+static WINDOW_RATE: AtomicU32 = AtomicU32::new(0);
+
+/// Also with Direct video on, which can fall back to the window while a
+/// stream runs. Its surface asks for itself.
+pub(super) fn set_stream_fps(fps: u32) {
+    let rate = super::display_rate::window_rate(fps);
+    WINDOW_RATE.store(rate, Ordering::Relaxed);
+    ask_window_rate(rate);
+}
+
+/// The app has a new window (it came back from the background), which has not
+/// asked for a rate yet.
+pub fn android_window_created() {
+    let rate = WINDOW_RATE.load(Ordering::Relaxed);
+    if rate > 0 {
+        ask_window_rate(rate);
+    }
+}
+
+fn ask_window_rate(rate: u32) {
+    use jni::objects::{JObject, JValue};
+
+    let Some(window) = android_app().and_then(|app| app.native_window()) else {
+        return;
+    };
+    let result = with_helper(|env, _, helper| {
+        // SAFETY: the environment is this thread's, and the call returns a new
+        // local reference to a Surface.
+        let surface = unsafe { JObject::from_raw(window.to_surface(env.get_raw().cast()).cast()) };
+        env.call_static_method(
+            helper,
+            "askFrameRate",
+            "(Landroid/view/Surface;I)V",
+            &[JValue::Object(&surface), JValue::Int(rate as i32)],
+        )?;
+        env.call_method(&surface, "release", "()V", &[])?;
+        Ok(())
+    });
+    if let Err(e) = result {
+        log::warn!("asking for a display rate failed: {e}");
     }
 }
 

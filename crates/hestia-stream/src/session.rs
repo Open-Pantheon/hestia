@@ -12,14 +12,13 @@ use log::{info, warn};
 use crate::audio::{AudioConfig, AudioCounters, AudioReceiver};
 use crate::bitrate;
 use crate::control::{ControlEvent, ControlStream, TERMINATION_GRACEFUL};
-use crate::enet::Delivery;
 use crate::input::{self, InputEvent};
 use crate::microphone::MicrophoneSender;
 use crate::rtsp::{self, HandshakeConfig, Negotiated};
 use crate::sdp;
-use crate::sink::{AudioSink, HdrMetadataSource, VideoSink};
+use crate::sink::{AudioSink, HdrMetadataSource, MediaOfferAnswer, MediaOfferRequester, MediaPause, VideoSink};
 use crate::video::{RoundTrip, VideoConfig, VideoCounters, VideoFeedback, VideoReceiver};
-use crate::{SessionListener, StreamConfig, StreamError, StreamEvent, StreamStage, StreamStats};
+use crate::{APP_CLOSED, SessionListener, StreamConfig, StreamError, StreamEvent, StreamStage, StreamStats};
 
 enum SessionFeedback {
     Control(ControlEvent),
@@ -98,8 +97,13 @@ impl StreamSession {
         if let Some(source) = &hdr_metadata {
             video_sink.attach_hdr_metadata(source.clone());
         }
+        let media_offer = MediaOfferAnswer::default();
+        let answer = Arc::clone(&media_offer);
         control
             .run_with_events(move |event| {
+                if let ControlEvent::MediaOffer(offer) = &event {
+                    *answer.lock().unwrap_or_else(|p| p.into_inner()) = Some(*offer);
+                }
                 if let (Some(source), ControlEvent::HdrMode { enabled, metadata }) = (&hdr_metadata, &event) {
                     *source.lock().unwrap_or_else(|p| p.into_inner()) = crate::sink::HostHdr {
                         enabled: Some(*enabled),
@@ -114,6 +118,29 @@ impl StreamSession {
             .map_err(|e| StreamError::Io(fail(StreamStage::Control, format!("START: {e}"))))?;
         let control = Arc::new(control);
 
+        let audio_paused = Arc::new(AtomicBool::new(false));
+        if encrypted_control {
+            // Not kept alive by the sink: the connection ends with its last handle.
+            let control = Arc::downgrade(&control);
+            let asking = control.clone();
+            video_sink.attach_media_offers(MediaOfferRequester::new(media_offer, move || {
+                if let Some(control) = asking.upgrade()
+                    && let Err(e) = control.request_media_offer()
+                {
+                    warn!("could not ask for a new media offer: {e}");
+                }
+            }));
+            let audio_paused = audio_paused.clone();
+            video_sink.attach_media_pause(MediaPause::new(move |tracks| {
+                audio_paused.store(tracks.audio, Ordering::Relaxed);
+                if let Some(control) = control.upgrade()
+                    && let Err(e) = control.pause_media(tracks)
+                {
+                    warn!("could not pause or resume the GameStream copy: {e}");
+                }
+            }));
+        }
+
         stage(StreamStage::Video);
         let announced_packet_size = if negotiated.encryption_enabled & sdp::SS_ENC_VIDEO != 0 {
             negotiated.packet_size - sdp::ENC_VIDEO_HEADER_LEN
@@ -124,6 +151,7 @@ impl StreamSession {
         let queued_fec_reports = Arc::new(std::sync::atomic::AtomicUsize::new(0));
         let queued_fec = queued_fec_reports.clone();
         let round_trip = Arc::new(RoundTrip::default());
+        let other_route = video_sink.other_route();
         let video = VideoReceiver::start_with_events(
             VideoConfig {
                 report_fec: negotiated.supports_fec_status,
@@ -167,6 +195,7 @@ impl StreamSession {
                 decrypt: negotiated
                     .audio_encrypted
                     .then_some((config.remote_input_key, config.remote_input_key_id)),
+                paused: audio_paused,
             },
             audio_sink,
         ) {
@@ -193,14 +222,9 @@ impl StreamSession {
 
         stage(StreamStage::Input);
         // Wiggle the mouse to wake the host display, like Moonlight does.
-        // Deliberate one-shot events: send them reliable even though the
-        // encoder classifies moves as latest-wins, so the wake can't be lost.
         for (dx, dy) in [(1, 1), (-1, -1)] {
             for p in input::encode(&InputEvent::MouseMove { dx, dy }) {
-                let _ = control.send_input(&input::EncodedInput {
-                    delivery: Delivery::Reliable,
-                    ..p
-                });
+                let _ = control.send_input(&p);
             }
         }
 
@@ -231,6 +255,11 @@ impl StreamSession {
         } else {
             None
         };
+        // The connection has just measured it, so a keyframe lost in the first
+        // second is asked for again at this link's pace too.
+        if let Some((rtt, variance)) = control.measured_round_trip() {
+            round_trip.set(rtt, variance);
+        }
         let supervisor = {
             let control = control.clone();
             let stop = stop.clone();
@@ -242,9 +271,11 @@ impl StreamSession {
                     let mut last_loss_sent = None;
                     let mut last_lost_reported = 0u64;
                     let mut last_recovered_reported = 0u64;
-                    // Frames seen at the last stats tick — the stall gate's
-                    // comparison point (see the adaptive-bitrate block).
+                    // Frames and packets seen at the last stats tick — the
+                    // stall gate's comparison point (see the adaptive-bitrate
+                    // block).
                     let mut last_frames_seen = counters.frames.load(Ordering::Relaxed);
+                    let mut last_packets_seen = counters.packets.load(Ordering::Relaxed);
                     let mut bitrate_controller = adaptive_bitrate;
                     let mut last_stats = Instant::now();
                     // Latest input-echo round trip (chain-audit P8), microseconds.
@@ -311,7 +342,7 @@ impl StreamSession {
                                 let graceful = code == TERMINATION_GRACEFUL || code == 0;
                                 info!("host ended the stream (code {code:#x})");
                                 let reason = if graceful {
-                                    "the app was closed on the host".into()
+                                    APP_CLOSED.into()
                                 } else {
                                     format!("the host ended the stream (error {code:#010x})")
                                 };
@@ -365,7 +396,9 @@ impl StreamSession {
                                 });
                                 (None, false)
                             }
-                            Ok(SessionFeedback::Control(ControlEvent::TriggerRumble { .. }))
+                            Ok(SessionFeedback::Control(
+                                ControlEvent::TriggerRumble { .. } | ControlEvent::MediaOffer(_),
+                            ))
                             | Err(RecvTimeoutError::Timeout) => (None, false),
                             Ok(SessionFeedback::Stop) | Err(RecvTimeoutError::Disconnected) => return,
                         };
@@ -378,20 +411,26 @@ impl StreamSession {
                             return;
                         }
                         if last_stats.elapsed() >= STATS_INTERVAL {
+                            // While the other route plays, losses here do not touch the picture.
+                            let other_route_played = other_route
+                                .as_ref()
+                                .and_then(|other| other.last_picture())
+                                .is_some_and(|at| at > last_stats);
                             let interval_ms = last_stats.elapsed().as_millis() as u32;
                             last_stats = Instant::now();
                             // FEC status reports say nothing about frames that
                             // never reached us at all, which is what a socket
-                            // overflow looks like. The host needs this to size
-                            // its parity; report what we counted lost, scaled
-                            // to packets by what a frame costs us on average.
+                            // overflow looks like. Report what we counted lost,
+                            // scaled to packets by what a frame costs us on
+                            // average. Hermes only logs it; its parity follows
+                            // the FEC status reports.
                             let frames = counters.frames.load(Ordering::Relaxed);
                             let lost = counters.lost_frames.load(Ordering::Relaxed);
                             let lost_delta = lost.wrapping_sub(last_lost_reported);
                             last_lost_reported = lost;
                             let packets = counters.packets.load(Ordering::Relaxed);
                             let per_frame = if frames > 0 { packets / frames.max(1) } else { 0 };
-                            if lost_delta > 0 {
+                            if lost_delta > 0 && !other_route_played {
                                 let count = lost_delta.saturating_mul(per_frame.max(1)) as u32;
                                 if let Err(e) = control.report_loss_stats(
                                     count,
@@ -414,46 +453,51 @@ impl StreamSession {
                             // encoder and resyncs with a keyframe) and into the
                             // report as a flight-recorder entry.
                             //
-                            // Stream-stall gate: a second in which no frames
-                            // advanced describes a pipeline that is not
+                            // Stream-stall gate: a second in which no packet
+                            // arrived describes a pipeline that is not
                             // producing — a network outage, a host pause, a
-                            // hidden app, an encoder-restart gap — rather than
-                            // the link. Hold the tick instead: stale or
+                            // still desktop, an encoder-restart gap — rather
+                            // than the link. Hold the tick instead: stale or
                             // artifact measurements must not drift the baseline
-                            // or steer the rate, and the deltas accumulate for
-                            // the next evaluated second.
+                            // or steer the rate. Packets without a single
+                            // frame to show are the opposite, a link that
+                            // cannot carry the rate, and count as loss.
                             let frames_now = counters.frames.load(Ordering::Relaxed);
-                            let frames_advanced = frames_now != last_frames_seen;
+                            let frames_delta = frames_now.wrapping_sub(last_frames_seen);
                             last_frames_seen = frames_now;
-                            if frames_advanced {
-                                if let Some(controller) = bitrate_controller.as_mut() {
-                                    let recovered = counters.recovered.load(Ordering::Relaxed);
-                                    let recovered_delta = recovered.wrapping_sub(last_recovered_reported);
-                                    last_recovered_reported = recovered;
-                                    let sample = bitrate::BitrateSample {
-                                        rtt_ms: rtt,
-                                        rtt_variance_ms: rtt_var,
-                                        lost_frames_delta: lost_delta,
-                                        recovered_packets_delta: recovered_delta,
-                                    };
-                                    if let Some(change) = controller.tick(&sample) {
-                                        info!(
-                                            "adaptive bitrate: {} -> {} kbps ({}, rtt {} ms)",
-                                            change.from_kbps,
-                                            change.to_kbps,
-                                            change.trigger.as_str(),
-                                            change.rtt_ms
-                                        );
-                                        if let Err(e) = control.report_bitrate(change.to_kbps) {
-                                            warn!("could not send the recommended bitrate: {e}");
-                                        }
-                                        listener.on_event(StreamEvent::BitrateAdaptation {
-                                            from_kbps: change.from_kbps,
-                                            to_kbps: change.to_kbps,
-                                            trigger: change.trigger.as_str(),
-                                            rtt_ms: change.rtt_ms,
-                                        });
+                            let packets_delta = packets.wrapping_sub(last_packets_seen);
+                            last_packets_seen = packets;
+                            if let Some(controller) = bitrate_controller.as_mut() {
+                                let recovered = counters.recovered.load(Ordering::Relaxed);
+                                let recovered_delta = recovered.wrapping_sub(last_recovered_reported);
+                                last_recovered_reported = recovered;
+                                let sample = bitrate::BitrateSample {
+                                    rtt_ms: rtt,
+                                    rtt_variance_ms: rtt_var,
+                                    lost_frames_delta: lost_delta,
+                                    recovered_packets_delta: recovered_delta,
+                                };
+                                if let Some(change) = sample
+                                    .for_second(frames_delta, packets_delta)
+                                    .filter(|_| !other_route_played)
+                                    .and_then(|sample| controller.tick(&sample))
+                                {
+                                    info!(
+                                        "adaptive bitrate: {} -> {} kbps ({}, rtt {} ms)",
+                                        change.from_kbps,
+                                        change.to_kbps,
+                                        change.trigger.as_str(),
+                                        change.rtt_ms
+                                    );
+                                    if let Err(e) = control.report_bitrate(change.to_kbps) {
+                                        warn!("could not send the recommended bitrate: {e}");
                                     }
+                                    listener.on_event(StreamEvent::BitrateAdaptation {
+                                        from_kbps: change.from_kbps,
+                                        to_kbps: change.to_kbps,
+                                        trigger: change.trigger.as_str(),
+                                        rtt_ms: change.rtt_ms,
+                                    });
                                 }
                             }
                             listener.on_event(StreamEvent::Stats(StreamStats {
@@ -553,6 +597,7 @@ impl Drop for StreamSession {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::media_route::OtherRoute;
     use crate::mock_host::MockHost;
     use crate::sink::{AudioFormat, EncodedFrame, SubmitResult, VideoCodec, VideoFormat};
     use std::sync::Mutex;
@@ -688,6 +733,24 @@ mod tests {
         if TcpListener::bind((Ipv6Addr::LOCALHOST, 0)).is_ok() {
             assert_mock_route(Ipv6Addr::LOCALHOST.into());
         }
+    }
+
+    #[test]
+    fn a_stream_ends_without_waiting_for_the_next_ping() {
+        let key = [0x42u8; 16];
+        let mut slowest = Duration::ZERO;
+        for i in 0..3 {
+            let host = MockHost::stall_video(key, vec![frame(0, 300)], 1392);
+            let events = Arc::new(Events(Mutex::new(Vec::new())));
+            let video = Box::new(Collect(Default::default()));
+            let session = StreamSession::start(test_config(&host, key), video, Box::new(NoAudio), events).unwrap();
+            // At different times between two pings.
+            std::thread::sleep(Duration::from_millis(20 + 130 * i));
+            let started = std::time::Instant::now();
+            session.stop();
+            slowest = slowest.max(started.elapsed());
+        }
+        assert!(slowest < Duration::from_millis(300), "{slowest:?}");
     }
 
     fn assert_mock_route(addr: std::net::IpAddr) {
@@ -888,6 +951,110 @@ mod tests {
     }
 
     #[test]
+    fn a_frozen_picture_lowers_the_adaptive_bitrate() {
+        /// Always asks for a key frame, and the host never sends another one,
+        /// so packets keep coming while no more frames can be shown.
+        struct Frozen;
+        impl VideoSink for Frozen {
+            fn setup(&mut self, _: VideoFormat, _: u32, _: u32, _: u32) -> Result<(), String> {
+                Ok(())
+            }
+            fn submit(&mut self, _: EncodedFrame) -> SubmitResult {
+                SubmitResult::NeedKeyframe(crate::sink::KeyframeCause::Error)
+            }
+        }
+
+        let key = [0x13; 16];
+        // The host sends one every 5 ms: more than the wait below.
+        let frames = (0..4000).map(|i| frame(i, 300)).collect();
+        let host = MockHost::stall_video(key, frames, 1392);
+        let mut config = test_config(&host, key);
+        config.bitrate_kbps = 0;
+        let start = bitrate::auto_start(&config.video_formats[0], config.width, config.height, config.fps);
+        let session = StreamSession::start(
+            config,
+            Box::new(Frozen),
+            Box::new(NoAudio),
+            Arc::new(Events(Mutex::default())),
+        )
+        .expect("session starts");
+        let deadline = Instant::now() + Duration::from_secs(15);
+        let asked = loop {
+            let asked = host
+                .control_messages
+                .lock()
+                .unwrap()
+                .iter()
+                .find(|(ty, _)| *ty == crate::control::PT_BITRATE)
+                .map(|(_, payload)| u32::from_le_bytes(payload[..4].try_into().unwrap()));
+            if let Some(asked) = asked {
+                break asked;
+            }
+            assert!(Instant::now() < deadline, "the rate should have been lowered");
+            std::thread::sleep(Duration::from_millis(20));
+        };
+        session.stop();
+        assert!(asked < start, "{asked} of {start} kbps");
+    }
+
+    #[test]
+    fn losses_on_an_unused_copy_keep_the_adaptive_bitrate() {
+        struct TwoRoutes(Option<Arc<OtherRoute>>);
+        impl VideoSink for TwoRoutes {
+            fn setup(&mut self, _: VideoFormat, _: u32, _: u32, _: u32) -> Result<(), String> {
+                Ok(())
+            }
+            fn other_route(&self) -> Option<Arc<OtherRoute>> {
+                self.0.clone()
+            }
+            fn submit(&mut self, _: EncodedFrame) -> SubmitResult {
+                SubmitResult::Ok
+            }
+        }
+
+        let key = [0x14; 16];
+        let start = |other_route| {
+            // A frame every 5 ms, and one lost every 100 ms.
+            let frames = (0..4000)
+                .map(|i| if i % 20 == 19 { Vec::new() } else { frame(i, 300) })
+                .collect();
+            let host = MockHost::stall_video(key, frames, 1392);
+            let mut config = test_config(&host, key);
+            config.bitrate_kbps = 0;
+            let session = StreamSession::start(
+                config,
+                Box::new(TwoRoutes(other_route)),
+                Box::new(NoAudio),
+                Arc::new(Events(Mutex::default())),
+            )
+            .expect("session starts");
+            (host, session)
+        };
+        let sent = |host: &MockHost, kind| {
+            let messages = host.control_messages.lock().unwrap();
+            messages.iter().filter(|(ty, _)| *ty == kind).count()
+        };
+
+        let other_route = Arc::new(OtherRoute::default());
+        other_route.played(true, Instant::now());
+        let (unused, on_other_route) = start(Some(other_route.clone()));
+        let (host, session) = start(None);
+        let deadline = Instant::now() + Duration::from_secs(15);
+        while sent(&host, crate::control::PT_BITRATE) == 0 {
+            assert!(Instant::now() < deadline, "the rate should have been lowered");
+            other_route.played(false, Instant::now());
+            std::thread::sleep(Duration::from_millis(10));
+        }
+        session.stop();
+        assert!(sent(&host, crate::control::PT_LOSS_STATS) > 5);
+        let lost = &on_other_route.video_counters().unwrap().lost_frames;
+        assert!(lost.load(Ordering::Relaxed) > 50);
+        on_other_route.stop();
+        assert_eq!(sent(&unused, crate::control::PT_BITRATE), 0);
+        assert_eq!(sent(&unused, crate::control::PT_LOSS_STATS), 0);
+    }
+
+    #[test]
     fn video_stall_ends_session_while_audio_and_control_continue() {
         struct CountAudio(Arc<AtomicUsize>);
         impl AudioSink for CountAudio {
@@ -960,5 +1127,73 @@ mod tests {
         let (probe, _) = requests.next().expect("IDR probe for stalled video");
         assert!(types[probe + 1..].contains(&crate::control::PT_PERIODIC_PING));
         session.stop();
+    }
+
+    #[test]
+    fn a_sink_with_another_route_can_pause_the_hosts_copy_and_get_a_new_ticket() {
+        type Handles = (Option<MediaPause>, Option<MediaOfferRequester>);
+        struct Pausing(Arc<Mutex<Handles>>);
+        impl VideoSink for Pausing {
+            fn attach_media_pause(&mut self, pause: MediaPause) {
+                self.0.lock().unwrap().0 = Some(pause);
+            }
+            fn attach_media_offers(&mut self, requester: MediaOfferRequester) {
+                self.0.lock().unwrap().1 = Some(requester);
+            }
+            fn setup(&mut self, _: VideoFormat, _: u32, _: u32, _: u32) -> Result<(), String> {
+                assert!(self.0.lock().unwrap().0.is_some());
+                Ok(())
+            }
+            fn submit(&mut self, _: EncodedFrame) -> SubmitResult {
+                SubmitResult::Ok
+            }
+        }
+
+        let key = [0x17; 16];
+        let host = MockHost::start_on(std::net::Ipv4Addr::LOCALHOST.into(), key, vec![frame(0, 300)], 1392);
+        let handles: Arc<Mutex<Handles>> = Arc::default();
+        let session = StreamSession::start(
+            test_config(&host, key),
+            Box::new(Pausing(handles.clone())),
+            Box::new(NoAudio),
+            Arc::new(Events(Mutex::default())),
+        )
+        .expect("session starts");
+        let (pause, offers) = std::mem::take(&mut *handles.lock().unwrap());
+        let (pause, offers) = (pause.unwrap(), offers.unwrap());
+        let tracks = |video, audio| crate::sink::PausedTracks { video, audio };
+        pause.set(tracks(true, false));
+        pause.set(tracks(true, true));
+        pause.set(tracks(false, false));
+        let sent = || -> Vec<Vec<u8>> {
+            let messages = host.control_messages.lock().unwrap();
+            let messages = messages.iter().filter(|(kind, _)| *kind == 0x5508);
+            messages.map(|(_, payload)| payload.clone()).collect()
+        };
+        let deadline = Instant::now() + Duration::from_secs(10);
+        while sent().len() < 3 && Instant::now() < deadline {
+            std::thread::sleep(Duration::from_millis(5));
+        }
+        assert_eq!(sent(), [[1], [3], [0]]);
+
+        // Each request gets its own answer.
+        for _ in 0..2 {
+            assert_eq!(offers.answer(), None);
+            offers.request();
+            let answer = loop {
+                assert!(Instant::now() < deadline, "no answer");
+                std::thread::sleep(Duration::from_millis(5));
+                if let Some(answer) = offers.answer() {
+                    break answer;
+                }
+            };
+            assert_eq!((answer.port, answer.ticket), (0x0707, [7; 16]));
+        }
+
+        // The session ends although the sink still holds this.
+        let control = Arc::downgrade(&session.control);
+        session.stop();
+        assert!(control.upgrade().is_none());
+        pause.set(tracks(true, true));
     }
 }

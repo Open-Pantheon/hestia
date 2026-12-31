@@ -78,8 +78,9 @@ listener off.
 The CLI uses the device settings in the data directory's `settings.json`
 and ignores per-host profiles. With Hestia closed, create the file with the
 object below, or set these four keys in the existing object. Requiring
-encryption is part of the release comparison in #33. Confirm that both
-samples report AES-GCM video protection.
+encryption is part of the release comparison in #33. The tool rejects a
+pair unless both samples report AES-GCM for video and control and AES-CBC
+for audio.
 
 ~~~json
 {
@@ -112,7 +113,21 @@ samples. To collect fresh launches, begin with the app stopped and pass
 `--quit-after`. Add `--audio` to play audio on the client and include
 decoder and buffer counters.
 
-The report retains every attempt, including early exits and mixed routes.
+The report retains every attempt, including early exits and mixed routes,
+and gives a rejected pair's reason in `error`. The size, frame rate and
+bitrate at the top come from the CLI's reports, or are null where those
+differ. `requested` holds the command's values. A pair is also rejected when
+
+- a report's size, frame rate or bitrate isn't the requested one, or it
+  doesn't say whether hardware decoding was on,
+- a sample decoded less than 80% of the pictures that `--fps` and
+  `--seconds` call for, or WebTransport delivered less than that without
+  `--expect-fallback`,
+- decoder errors or dropped pictures exceed 1% of the decoded pictures.
+
+Hermes sends far fewer pictures while the screen is still, so a still app or
+one that starts slowly can fail the 80% check.
+
 It calculates paired deltas only when the baseline and candidate use the
 same settings and launch mode and the candidate delivers video and audio
 over WebTransport. Use `--expect-fallback` for a blocked UDP run and block
@@ -127,6 +142,8 @@ audio's lead over the
 GameStream video handoff when the CLI measures those timings. The command
 exits with status 1 when any pair fails its checks.
 
+Every stream starts on GameStream, so `first_frame_ready_ms` is the first
+picture from either route and says nothing about WebTransport's start.
 These measurements cover CLI first-frame readiness, frame decode, and
 optional audio playback buffers. Physical presentation and input-to-display
 measurements require a separate playback run. The JSON contains selected

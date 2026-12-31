@@ -27,7 +27,7 @@ mod receiver;
 
 pub use keyframe::KeyframeRequests;
 
-use crate::encoded::{ACTIVE_AUTH_INTERVAL, EncodedSender, LIVE_VIDEO_MAX_AGE};
+use crate::encoded::{ACTIVE_AUTH_INTERVAL, EncodedSender, KeyframeInFlight, LIVE_VIDEO_MAX_AGE};
 use crate::offer::MediaOffers;
 use crate::{DENIED, MEDIA_KEYFRAME, MediaTicket, READY, STATUS, UNSUPPORTED, media_claim, read_message, send_message};
 
@@ -35,28 +35,116 @@ pub const CONTROL_PATH: &str = "/hestia/control";
 const DEADLINE: Duration = Duration::from_secs(10);
 const CLOSE_GRACE: Duration = Duration::from_secs(2);
 const MAX_SESSIONS: usize = 16;
+/// Datagrams leave this buffer in order, so audio waits behind the video in it.
+/// One paced burst is enough to keep a fast link busy, and lasts 26 ms at 5 Mbps.
+const DATAGRAM_SEND_BUFFER: usize = 16 * 1024;
+/// Asked for by the client, as for GameStream video. A large picture arrives in one burst.
+const CLIENT_RECEIVE_BUFFER: usize = 8 << 20;
+/// A handshake packet is sent again after three times this value. Quinn's
+/// default resends after one second, later than a client waits to attach.
+const INITIAL_RTT: Duration = Duration::from_millis(100);
 const KEYFRAME_REQUEST_INTERVAL: Duration = Duration::from_millis(250);
+/// What the host enforces. It is shorter because a request can travel faster
+/// than the one before it, and the client repeats an ignored one only later.
+const MIN_KEYFRAME_REQUEST_INTERVAL: Duration = Duration::from_millis(200);
 
 type Result<T> = std::result::Result<T, Box<dyn Error + Send + Sync>>;
 type PairingCheck = dyn Fn(&[u8], Option<SocketAddr>) -> bool + Send + Sync;
 
 pub fn paired_client(local: SocketAddr, identity: &ClientIdentity, host_pin: &[u8]) -> Result<Client> {
+    Ok(quinn_client(local, identity, host_pin)?.into())
+}
+
+fn quinn_client(local: SocketAddr, identity: &ClientIdentity, host_pin: &[u8]) -> Result<transport::Client> {
     let mut tls = (*hestia_nvhttp::tls::client_config(identity, host_pin)?).clone();
     tls.alpn_protocols = vec![transport::ALPN.as_bytes().to_vec()];
-    let config = quinn::ClientConfig::new(Arc::new(QuicClientConfig::try_from(tls)?));
-    Ok(transport::Client::new(Endpoint::client(local)?, config).into())
+    let mut config = quinn::ClientConfig::new(Arc::new(QuicClientConfig::try_from(tls)?));
+    let mut transport = quinn::TransportConfig::default();
+    transport.initial_rtt(INITIAL_RTT);
+    config.transport_config(Arc::new(transport));
+    let endpoint = Endpoint::new(
+        quinn::EndpointConfig::default(),
+        None,
+        client_socket(local)?,
+        quinn::default_runtime().ok_or("no async runtime found")?,
+    )?;
+    Ok(transport::Client::new(endpoint, config))
+}
+
+fn client_socket(local: SocketAddr) -> std::io::Result<std::net::UdpSocket> {
+    let socket = socket2::Socket::new(socket2::Domain::for_address(local), socket2::Type::DGRAM, None)?;
+    if local.is_ipv6() {
+        // Reach mapped IPv4 addresses where the system allows it.
+        let _ = socket.set_only_v6(false);
+    }
+    match socket
+        .set_recv_buffer_size(CLIENT_RECEIVE_BUFFER)
+        .and_then(|()| socket.recv_buffer_size())
+    {
+        // Linux grants up to net.core.rmem_max and reports twice the usable size.
+        Ok(granted) => log::info!(
+            "WebTransport receive buffer: {} KiB, asked for {} KiB",
+            granted / 1024,
+            CLIENT_RECEIVE_BUFFER / 1024
+        ),
+        Err(error) => log::warn!("could not enlarge the WebTransport receive buffer: {error}"),
+    }
+    socket.bind(&local.into())?;
+    Ok(socket.into())
 }
 
 /// Connect to the UDP endpoint authorized by the host's paired HTTPS response.
 pub async fn connect_paired(client: &hestia_nvhttp::NvHttpClient, endpoint: SocketAddr) -> Result<Session> {
+    Ok(connect_paired_with_path(client, endpoint).await?.0)
+}
+
+/// [`connect_paired`], with what QUIC measures on the way to the host.
+pub async fn connect_paired_with_path(
+    client: &hestia_nvhttp::NvHttpClient,
+    endpoint: SocketAddr,
+) -> Result<(Session, NetworkPath)> {
     let (transport, url) = paired_connection(client, endpoint)?;
-    Ok(transport.connect(url).await?)
+    let session = transport.connect(url).await?;
+    let path = NetworkPath((*session).clone());
+    Ok((session.into(), path))
+}
+
+/// The network path of a connection, as text for the log. A receiver sends
+/// little but acknowledgements, so what it lost and its congestion window say
+/// nothing about the media.
+pub struct NetworkPath(quinn::Connection);
+
+impl fmt::Display for NetworkPath {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        let stats = self.0.stats();
+        let (path, ms) = (stats.path, |time: Duration| time.as_secs_f64() * 1000.0);
+        write!(
+            f,
+            "RTT {:.1} ms (lowest {:.1}), {} UDP packets received; sending side: {} packets, {} lost, \
+             congestion window {} bytes, MTU {}; ",
+            ms(path.rtt),
+            ms(path.min_rtt),
+            stats.udp_rx.datagrams,
+            path.sent_packets,
+            path.lost_packets,
+            path.cwnd,
+            path.current_mtu
+        )?;
+        match self.0.close_reason() {
+            None | Some(quinn::ConnectionError::LocallyClosed) => f.write_str("closed by this side"),
+            // The peer repeats a reason that this side gave.
+            Some(quinn::ConnectionError::ApplicationClosed(close)) => {
+                write!(f, "closed: {}", String::from_utf8_lossy(&close.reason).escape_debug())
+            }
+            Some(reason) => write!(f, "{reason}"),
+        }
+    }
 }
 
 pub(crate) fn paired_connection(
     client: &hestia_nvhttp::NvHttpClient,
     endpoint: SocketAddr,
-) -> Result<(Client, url::Url)> {
+) -> Result<(transport::Client, url::Url)> {
     let pin = client.server_cert().ok_or("host has no paired certificate")?;
     if let SocketAddr::V6(address) = endpoint
         && address.scope_id() != 0
@@ -67,7 +155,7 @@ pub(crate) fn paired_connection(
         SocketAddr::V4(_) => SocketAddr::from((std::net::Ipv4Addr::UNSPECIFIED, 0)),
         SocketAddr::V6(_) => SocketAddr::from((std::net::Ipv6Addr::UNSPECIFIED, 0)),
     };
-    let transport = paired_client(local, client.identity(), pin)?;
+    let transport = quinn_client(local, client.identity(), pin)?;
     let url = format!("https://{endpoint}{CONTROL_PATH}").parse()?;
     Ok((transport, url))
 }
@@ -217,7 +305,11 @@ impl Listener {
     }
 }
 
-pub(crate) fn bind_endpoint(local: SocketAddr, config: quinn::ServerConfig) -> std::io::Result<Endpoint> {
+pub(crate) fn bind_endpoint(local: SocketAddr, mut config: quinn::ServerConfig) -> std::io::Result<Endpoint> {
+    let mut transport = quinn::TransportConfig::default();
+    transport.datagram_send_buffer_size(DATAGRAM_SEND_BUFFER);
+    transport.initial_rtt(INITIAL_RTT);
+    config.transport_config(Arc::new(transport));
     if local.is_ipv6() && local.ip().is_unspecified() {
         // Hermes uses the IPv6 wildcard for its dual-stack mode. Enable
         // mapped IPv4 explicitly so it also works with bindv6only set.
@@ -335,6 +427,7 @@ pub(crate) async fn send_authorized_media(
     // A claimed mirror can begin between keyframes.
     let keyframe_requested = sender.keyframe_request_flag();
     keyframe_requested.store(true, Ordering::Relaxed);
+    let keyframe_in_flight = KeyframeInFlight::default();
     let feedback_session = Session::from(native.clone());
     let input = crate::gamepad::serve(&feedback_session, sender.gamepad_offer(), || check(true));
     let feedback = async {
@@ -346,7 +439,9 @@ pub(crate) async fn send_authorized_media(
                 continue;
             }
             let now = Instant::now();
-            if now.duration_since(last_request) < KEYFRAME_REQUEST_INTERVAL {
+            if now.duration_since(last_request) < MIN_KEYFRAME_REQUEST_INTERVAL
+                || keyframe_in_flight.answers_request_at(now)
+            {
                 continue;
             }
             if !check(true) {
@@ -362,7 +457,7 @@ pub(crate) async fn send_authorized_media(
             native.close(1, b"media authorization ended");
             Ok(())
         }
-        result = sender.send_checked(native, repair, Some(LIVE_VIDEO_MAX_AGE), || check(false)) => {
+        result = sender.send_checked(native, repair, Some(LIVE_VIDEO_MAX_AGE), &keyframe_in_flight, || check(false)) => {
             match result {
                 Err(crate::Error::Message(error)) if error.kind() == std::io::ErrorKind::PermissionDenied => {
                     native.close(1, b"media authorization ended");
@@ -387,5 +482,87 @@ pub(crate) async fn send_authorized_media(
             native.close(1, b"media receiver stopped responding");
             Ok(())
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn the_client_enlarges_its_receive_buffer() {
+        let local = SocketAddr::from((std::net::Ipv4Addr::LOCALHOST, 0));
+        let receive_buffer = |socket: &std::net::UdpSocket| socket2::SockRef::from(socket).recv_buffer_size().unwrap();
+        let default = std::net::UdpSocket::bind(local).unwrap();
+        assert!(receive_buffer(&client_socket(local).unwrap()) > receive_buffer(&default));
+    }
+
+    #[tokio::test]
+    async fn the_path_says_how_the_connection_ended() {
+        let host = ClientIdentity::generate().unwrap();
+        let client = Arc::new(ClientIdentity::generate().unwrap());
+        let listener = Listener::bind(
+            (std::net::Ipv4Addr::LOCALHOST, 0).into(),
+            vec![CertificateDer::from(host.cert_der().to_vec())],
+            PrivateKeyDer::try_from(host.key_der().to_vec()).unwrap(),
+            |_, _| true,
+        )
+        .unwrap();
+        let endpoint = listener.local_addr().unwrap();
+        let (stop, stopping) = tokio::sync::oneshot::channel::<()>();
+        let running = tokio::spawn(listener.run(async {
+            let _ = stopping.await;
+        }));
+        let client =
+            hestia_nvhttp::NvHttpClient::new("127.0.0.1", 0, client).with_server_cert(Some(host.cert_der().to_vec()));
+
+        let (session, path) = connect_paired_with_path(&client, endpoint).await.unwrap();
+        drop(session);
+        let text = path.to_string();
+        assert!(
+            text.starts_with("RTT ") && text.ends_with("closed by this side"),
+            "{text}"
+        );
+
+        let (session, path) = connect_paired_with_path(&client, endpoint).await.unwrap();
+        stop.send(()).unwrap();
+        session.closed().await;
+        let text = path.to_string();
+        assert!(text.ends_with("closed: listener stopped"), "{text}");
+        running.await.unwrap();
+    }
+
+    #[tokio::test]
+    async fn a_keyframe_request_that_travels_faster_than_the_last_one_counts() {
+        let host = ClientIdentity::generate().unwrap();
+        let client = ClientIdentity::generate().unwrap();
+        let listener = Listener::bind(
+            (std::net::Ipv4Addr::LOCALHOST, 0).into(),
+            vec![CertificateDer::from(host.cert_der().to_vec())],
+            PrivateKeyDer::try_from(host.key_der().to_vec()).unwrap(),
+            |_, _| true,
+        )
+        .unwrap();
+        let url = format!("https://{}{CONTROL_PATH}", listener.local_addr().unwrap());
+        let (ticket, source) = listener.media_offers().prepare(client.cert_der()).unwrap();
+        let running = tokio::spawn(listener.run(std::future::pending()));
+        let local = (std::net::Ipv4Addr::LOCALHOST, 0).into();
+        let session = paired_client(local, &client, host.cert_der())
+            .unwrap()
+            .connect(url.parse().unwrap())
+            .await
+            .unwrap();
+        assert!(crate::attach_media_with_video_repair(&session, ticket).await.unwrap());
+        assert!(source.take_keyframe_request());
+
+        // The client waits 250 ms. The first request took 25 ms longer.
+        tokio::time::sleep(Duration::from_millis(300)).await;
+        for wait in [0, 225] {
+            tokio::time::sleep(Duration::from_millis(wait)).await;
+            crate::request_keyframe(&session).await.unwrap();
+            tokio::time::sleep(Duration::from_millis(5)).await;
+            assert!(source.take_keyframe_request(), "after {wait} ms");
+        }
+        running.abort();
     }
 }

@@ -1,4 +1,12 @@
-# Hestia RS
+# Hestia
+
+**Download the newest version:**
+
+[![Download for Android (APK)](https://img.shields.io/badge/Android-APK-3DDC84?style=for-the-badge&logo=android&logoColor=white)](https://github.com/Open-Pantheon/hestia/releases/download/nightly/hestia-android-universal.apk)
+[![Download for Linux PCs (x86_64 AppImage)](https://img.shields.io/badge/Linux%20PC-AppImage-1793D1?style=for-the-badge&logo=linux&logoColor=white)](https://github.com/Open-Pantheon/hestia/releases/download/nightly/Hestia-x86_64.AppImage)
+[![Download for Linux on ARM64 (aarch64 AppImage)](https://img.shields.io/badge/Linux%20ARM64-AppImage-1793D1?style=for-the-badge&logo=linux&logoColor=white)](https://github.com/Open-Pantheon/hestia/releases/download/nightly/Hestia-aarch64.AppImage)
+
+Other files, checksums and how to install: [Download](#download).
 
 A game-streaming client for [Hermes](https://github.com/Open-Pantheon/Hermes), written
 in Rust: a modular core with the whole protocol stack in pure Rust, a UI in
@@ -6,13 +14,13 @@ in Rust: a modular core with the whole protocol stack in pure Rust, a UI in
 replaced), and Linux on Wayland and Android (phones, tablets, Android TV) as
 the first targets.
 
-Hestia RS is made for Hermes. It speaks GameStream because that is what
+Hestia is made for Hermes. It speaks GameStream because that is what
 Hermes speaks today, and uses Hermes' **Hestia protocol v1** extensions on
 top of it: capabilities, session preparation, virtual displays, diagnostics,
 clipboard and server commands. A protocol of its own, sturdier and faster
 over WAN, is a goal for the distant future; until then, GameStream it is.
 
-Sunshine and Apollo speak GameStream too, so Hestia RS may connect to them,
+Sunshine and Apollo speak GameStream too, so Hestia may connect to them,
 but only as a side effect: they aren't a target, nothing is tested against
 them, and features are designed around what Hermes offers. Likewise on the
 desktop, the target is **Wayland**; X11 isn't one.
@@ -24,36 +32,42 @@ desktop, the target is **Wayland**; X11 isn't one.
 
 ## Download
 
-Every push to `main` that passes CI replaces the **`nightly`** pre-release
-(Releases page) with:
+Every push to `main` that passes CI replaces the **[`nightly`](https://github.com/Open-Pantheon/hestia/releases/tag/nightly)**
+pre-release. These links always give the newest files:
 
 | File | For |
 | --- | --- |
-| `hestia-rs-android-universal.apk` | any Android device: phones, tablets, Android TV, Chromebooks (all four ABIs) |
-| `hestia-rs-android-<abi>.apk` | a smaller APK for one ABI (most phones: `arm64-v8a`) |
-| `Hestia-RS-x86_64.AppImage`, `Hestia-RS-aarch64.AppImage` | Linux GUI with the PyroWave runtime in one executable (same system requirements as the tarball) |
-| `hestia-rs-linux-x86_64.tar.gz`, `hestia-rs-linux-aarch64.tar.gz` | Linux GUI and CLI on Wayland (needs glibc 2.36 or newer, as in Debian 12, plus ALSA and fontconfig) |
-| `ui-screenshots.zip` | the screens, rendered headless (phone and desktop) |
-| `SHA256SUMS` | checksums |
+| [`hestia-android-universal.apk`](https://github.com/Open-Pantheon/hestia/releases/download/nightly/hestia-android-universal.apk) | any Android device: phones, tablets, Android TV, Chromebooks (all four ABIs) |
+| Android only: [`arm64-v8a`](https://github.com/Open-Pantheon/hestia/releases/download/nightly/hestia-android-arm64-v8a.apk), [`armeabi-v7a`](https://github.com/Open-Pantheon/hestia/releases/download/nightly/hestia-android-armeabi-v7a.apk), [`x86_64`](https://github.com/Open-Pantheon/hestia/releases/download/nightly/hestia-android-x86_64.apk), [`x86`](https://github.com/Open-Pantheon/hestia/releases/download/nightly/hestia-android-x86.apk) | a smaller APK for one ABI (most phones: `arm64-v8a`) |
+| [`Hestia-x86_64.AppImage`](https://github.com/Open-Pantheon/hestia/releases/download/nightly/Hestia-x86_64.AppImage), [`Hestia-aarch64.AppImage`](https://github.com/Open-Pantheon/hestia/releases/download/nightly/Hestia-aarch64.AppImage) | Linux GUI with the PyroWave runtime in one executable (same system requirements as the tarball) |
+| [`hestia-linux-x86_64.tar.gz`](https://github.com/Open-Pantheon/hestia/releases/download/nightly/hestia-linux-x86_64.tar.gz), [`hestia-linux-aarch64.tar.gz`](https://github.com/Open-Pantheon/hestia/releases/download/nightly/hestia-linux-aarch64.tar.gz) | Linux GUI and CLI on Wayland (needs glibc 2.36 or newer, as in Debian 12, plus ALSA and fontconfig) |
+| [`ui-screenshots.zip`](https://github.com/Open-Pantheon/hestia/releases/download/nightly/ui-screenshots.zip) | the screens, rendered headless (phone and desktop) |
+| [`SHA256SUMS`](https://github.com/Open-Pantheon/hestia/releases/download/nightly/SHA256SUMS) | checksums |
 
 [Download theme packs](docs/THEME-DOWNLOADS.md)
 
 On Linux, choose the download matching `uname -m` (`x86_64` or `aarch64` for ARM64).
-To launch the AppImage:
+To install the AppImage:
 
-```sh
-chmod +x "Hestia-RS-$(uname -m).AppImage"
-./Hestia-RS-$(uname -m).AppImage
-```
+1. Put it where it can stay, such as `~/Applications`.
+2. Allow it to run: in the file manager, open its Properties and turn on
+   **Executable** (or run `chmod +x Hestia-*.AppImage`).
+3. Open it once. From then on **Hestia** is in the app menu.
 
-If FUSE is unavailable, add `--appimage-extract-and-run` to the launch command.
+After an update or a move, open the new file once and the menu entry follows
+it. To remove Hestia, delete the AppImage; its menu entry goes away with it
+(after the next login at the latest). To remove only the entry, delete
+`~/.local/share/applications/hestia-rs.desktop`; Hestia does not add it again.
+
+If FUSE is unavailable, start it once from a terminal with
+`--appimage-extract-and-run`; the menu entry then does the same.
 
 Everything else is optional and only enables a feature when present: VA-API
 (libva) and, on ARM boards, GStreamer for hardware decoding; EGL/OpenGL for
 GPU drawing. Without a working OpenGL driver the GUI restarts itself once
 with Slint's software renderer (setting `SLINT_BACKEND` picks one yourself).
 
-With the tarball, extract the entire directory and launch `./hestia-rs/hestia-app`.
+With the tarball, extract the entire directory and launch `./hestia/hestia-app`.
 Keep its sibling `lib/` directory with the binaries when moving them. The
 `hestia` executable is the CLI.
 
@@ -103,7 +117,9 @@ a76f6edbd5bfffbc6953f90673b8487c6029398db16f67ae9f6b2da84a2f6b0b
 - **Clipboard sync** (Settings → Clipboard sync): while streaming, what's
   copied on either side can be pasted on the other; the stream menu also
   sends or fetches it once. Android reads the clipboard only when it changed;
-  Linux uses wl-clipboard or xclip.
+  Linux uses wl-clipboard or xclip. GNOME gives it out to the window in front
+  only, so there Hestia reads it when you come back to the stream. It does the
+  same on KDE Plasma 6.5 and newer with a wl-clipboard older than 2.3.
 
 ### Streaming
 
@@ -144,11 +160,14 @@ a76f6edbd5bfffbc6953f90673b8487c6029398db16f67ae9f6b2da84a2f6b0b
   while you stream. It is mono Opus over Apollo's microphone protocol,
   always encrypted, and works with hosts that offer it: in Hermes, turn on
   "Stream the client's microphone" (up to 0.8.1 it reaches independent
-  sessions only). Hestia says so when the host does not take it. The
-  stream's menu mutes it, which closes the device. Android asks for the microphone permission when you save the
-  setting, needs Android 10 or later to encode it, and removes the device's own
-  sound from it. On Linux the system's default input is used; wear
-  headphones, or the host hears its own game through your speakers.
+  sessions only). Hestia says so when the host does not take it. It opens
+  when the picture appears, and a short notice tells you that it is on. The
+  stream's menu mutes it, which closes the device. On Android it is also closed
+  while Hestia is off the screen, but stays on in a picture-in-picture window.
+  Android asks for the microphone permission when you save the setting, needs
+  Android 10 or later to encode it, and removes the device's own sound from it.
+  On Linux the system's default input is used; wear headphones, or the host
+  hears its own game through your speakers.
 
 ### Input
 
@@ -184,15 +203,16 @@ a76f6edbd5bfffbc6953f90673b8487c6029398db16f67ae9f6b2da84a2f6b0b
   L3/R3), d-pad, A/B/X/Y, bumpers, analog triggers, Back/Home/Start, every
   finger independent; under the picture in portrait. It takes a controller
   slot like a physical one.
-- **Game controllers**: up to four, with rumble. On Android, rumble goes to
-  the controller's motor or the phone's. On desktop Linux, controllers are
-  read straight from evdev (no SDL or libudev), with force feedback and hot
-  plugging. Virtual keyboards that announce gamepad buttons (uinput tools)
-  don't take a slot. Outside a stream on Linux and Android, use the D-pad
-  to navigate menus, A to confirm and B to go back.
-  Linux also supports the left stick. Hold a direction to repeat, press
-  LB/RB to page through hosts or apps and jump between settings groups,
-  or press X on a host to open its options.
+- **Game controllers**: up to four, with rumble. To stop it on this device,
+  turn off **Settings → Controllers → Controller rumble** and select **Save**.
+  Do that if a TV restarts its apps when a controller rumbles. On desktop
+  Linux, controllers are read straight from evdev (no SDL or libudev), with
+  force feedback and hot plugging. Virtual keyboards that announce gamepad
+  buttons (uinput tools) don't take a slot. Outside a stream on Linux and
+  Android, use the D-pad to navigate menus, A to confirm and B to go back.
+  Linux also supports the left stick. Hold a direction to repeat, press LB/RB
+  to page through hosts or apps and jump between settings groups, or press X on
+  a host to open its options.
 - **Navigation sounds** play when you move, confirm or go back with a
   keyboard, controller or TV remote. To mute them on this device, turn off
   **Settings → Appearance → Navigation sounds** and select **Save**.
@@ -267,9 +287,10 @@ a76f6edbd5bfffbc6953f90673b8487c6029398db16f67ae9f6b2da84a2f6b0b
   the same stream. Closing it disconnects and leaves the game running on the host.
 - When the connection to the host is lost, Hestia resumes the same app by
   itself, once per launch, and says so. It starts new attempts for up to
-  30 seconds; Back cancels it. An app that is no longer running is not started
-  again. If it fails in picture-in-picture, the small window closes, as when
-  any stream ends there; the reason is in the saved stream report.
+  30 seconds, at the host's other saved addresses too when the network changed;
+  Back cancels it. An app that is no longer running is not started again. If it
+  fails in picture-in-picture, the small window closes, as when any stream ends
+  there; the reason is in the saved stream report.
 - The screen stays on while a stream runs, also when you only use a controller
   (Android, and Linux on Wayland).
 - Statistics overlay, "Fix picture" (asks for a fresh keyframe), disconnect
@@ -289,10 +310,13 @@ a76f6edbd5bfffbc6953f90673b8487c6029398db16f67ae9f6b2da84a2f6b0b
   resolution and refresh, more bitrate) and Battery saver (720p30), computed
   from this device's display (its DRM connector and the compositor's current
   refresh rate on Linux, `Display.Mode` on Android) with the bitrate table of
-  [Hestia](https://github.com/MrOz59/Hestia), the
-  Moonlight-Qt-based desktop client. Editing resolution, frame rate or bitrate
-  by hand switches to Custom; **custom resolution** takes any size (e.g.
-  2560x1080).
+  [Hestia](https://github.com/MrOz59/Hestia), the Moonlight-Qt-based desktop
+  client. A preset follows the screen: after plugging in another one, changing
+  its mode or moving Hestia to it, the next stream fits it (on X11 only after
+  plugging one in). On Wayland a running stream starts again to fit, if Hermes
+  says that the app goes on meanwhile.
+  Editing resolution, frame rate or bitrate by hand switches to Custom, which
+  stays as it is; **custom resolution** takes any size (e.g. 2560x1080).
 - Codec, bitrate, HDR, audio layout, virtual display, Gamescope session,
   audio on the host, microphone, game optimisation, clipboard sync, decoding
   options.
@@ -301,6 +325,16 @@ a76f6edbd5bfffbc6953f90673b8487c6029398db16f67ae9f6b2da84a2f6b0b
   create or edit its profiles. Use **Active profile** on the host page to
   switch between saved profiles and **Host defaults**. Hardware decoding,
   touch and orientation apply across hosts on this device.
+- **Network**: **Streaming protocol** is GameStream unless you choose
+  WebTransport, which is experimental and applies to all hosts. It needs a
+  Hermes with WebTransport turned on. GameStream stays ready and takes over when
+  WebTransport fails or loses too many pictures. A Hermes that can pause its
+  GameStream copy does so after two seconds. Others send both, about twice the
+  data. After a failure, Hestia tries WebTransport again after 5, 15 and 60
+  seconds if Hermes gives it a new ticket.
+  HDR, AV1, PyroWave, surround sound and, on Android, metered networks stay on
+  GameStream. The statistics overlay and the session report say which one plays
+  and why.
 
 ### Controller tester
 
@@ -332,7 +366,8 @@ a76f6edbd5bfffbc6953f90673b8487c6029398db16f67ae9f6b2da84a2f6b0b
 - **Live diagnosis**: every second the client works out whether the network,
   the decoder, the display or the host is the bottleneck (Hestia's
   classifier). The overlay says which and how often it happened in the last
-  five minutes; the report marks each bad second.
+  five minutes; the report marks each bad second. A host that sends fewer
+  frames than asked for is stated as a fact, since the game may be capped.
 - **Stream reports**: every session, including one that fails to start,
   writes a report with the client, host and launch details, what was
   negotiated, events, decoder and video latency figures, per-second
@@ -344,6 +379,12 @@ a76f6edbd5bfffbc6953f90673b8487c6029398db16f67ae9f6b2da84a2f6b0b
   `~/.local/share/hestia-rs/reports/` on Linux (the CLI writes there too).
 - **App log** (Settings → Diagnostics): everything logged since the app
   started, with the hosts' last known state, shared the same way.
+- **Addresses** are masked in reports and the app log: public and Tailscale
+  IPs, and your hosts' domain names, become placeholders such as
+  `[public IPv6 1]`, the same one for the same address. Local addresses stay.
+  The raw logs the app keeps next to them (`app-current.log`,
+  `app-previous.log`) aren't masked, nor are report files saved by older
+  versions, except the latest once you open it in the app.
 - **Debug options**: tap Settings → About seven times (as with Android's
   developer options) to show a Debug section at the end of Settings. It
   keeps every library's Debug lines in the app log and
@@ -389,9 +430,9 @@ a76f6edbd5bfffbc6953f90673b8487c6029398db16f67ae9f6b2da84a2f6b0b
 - **VA-API** decodes H.264, HEVC and AV1 on AMD (Mesa, measured on a Radeon
   RX 6700 XT) and NVIDIA (nvidia-vaapi-driver, whose pictures are copied
   out rather than drawn in place). Intel's driver hasn't been tried.
-- **ARM Linux** builds are tested in CI on ARM64 runners and the GUI has run
-  under emulation, but no physical board has streamed yet: GStreamer's
-  hardware decoders are checked only through its software decoder.
+- **ARM Linux** builds are tested in CI on ARM64 runners and have streamed on
+  a few devices, one of them through a V4L2 hardware decoder. Most boards are
+  untested.
 - **HDR on Linux** is a beta that hasn't been checked on an HDR screen yet. It
   shows HDR10; HDR10+ and Dolby Vision are Android only
   ([docs/VIDEO.md](docs/VIDEO.md#hdr-on-linux-beta)).
@@ -401,7 +442,7 @@ a76f6edbd5bfffbc6953f90673b8487c6029398db16f67ae9f6b2da84a2f6b0b
 
 ```
 crates/
-  hestia-crypto      identity (RSA-2048 + self-signed cert), pairing crypto — pure Rust
+  hestia-crypto      identity (RSA-2048 + self-signed cert), pairing crypto
   hestia-nvhttp      GameStream HTTP(S): serverinfo, pairing, applist, box art, launch/quit
   hestia-api         Hermes "Hestia protocol v1" client (/api/hestia/v1/*)
   hestia-discovery   mDNS discovery (legacy-unicast queries, no multicast lock needed)
@@ -482,7 +523,7 @@ rustup target add aarch64-linux-android
 cargo install cargo-ndk cargo-apk
 # native library and APK with picture-in-picture (set ANDROID_KEYSTORE and
 # ANDROID_KEYSTORE_PASSWORD to sign it for installation)
-cargo ndk -t arm64-v8a --platform 26 -o target/android-libs build --release -p hestia-app --lib
+cargo ndk -t arm64-v8a --platform 26 -o target/android-libs rustc --release -p hestia-app --lib --crate-type cdylib
 scripts/android-package.sh target/android-libs target/android-apks 1 0.1.0-dev
 # or a quick arm64 APK with the stock NativeActivity
 cargo apk build --release -p hestia-app --lib
@@ -537,13 +578,15 @@ cargo run -p hestia-cli --no-default-features --features openh264,webtransport-v
   stream mypc Desktop --webtransport-video --seconds 10
 ~~~
 
-The option requests H.264 SDR video for that launch. The video decoder uses
+The stream uses your usual settings. WebTransport carries 8-bit H.264 and
+HEVC video, and other formats stay on GameStream. The video decoder uses
 the paired WebTransport offer when it becomes ready, and switches to
 GameStream at a fresh keyframe if the mirror stalls. GameStream carries
 audio and control. The report records the first picture submitted to the
 video sink and the number submitted from each route. The transport time
 series describes GameStream. The experimental session receives both video
-paths until fallback.
+paths at first. A Hermes that can pause its GameStream copy does so while
+WebTransport plays, and sends it again when WebTransport goes silent.
 
 To route stereo Opus with the mirrored video, use `--webtransport-media`.
 Add `--audio` and the `audio` build feature for desktop playback.
@@ -553,7 +596,7 @@ cargo run -p hestia-cli --no-default-features --features openh264,audio,webtrans
   stream mypc Desktop --webtransport-media --audio --seconds 10
 ~~~
 
-This mode requests stereo audio. During video recovery, healthy mirror
+Surround audio stays on GameStream. During video recovery, healthy mirror
 Opus can continue while the decoder waits for a keyframe. Stale mirror
 audio can switch early to GameStream. The Opus decoder resets at the
 audio handoff and playback keeps the same PCM device. The video-only

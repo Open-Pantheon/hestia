@@ -1,7 +1,8 @@
-# Hestia WebTransport control
+# Hestia WebTransport
 
-This crate contains the shared, bounded read-only status exchange and native
-endpoints for [Hestia #33](https://github.com/Open-Pantheon/hestia/issues/33).
+This crate contains the status exchange, the native and browser endpoints, and
+the media and gamepad streams for
+[Hestia #33](https://github.com/Open-Pantheon/hestia/issues/33).
 The native client uses the existing GameStream host pin and client identity
 over Quinn and rustls. The status exchange also builds against the browser
 WebTransport backend.
@@ -14,14 +15,23 @@ checks the peer certificate and current socket address before dispatching each
 status request. The caller supplies the runtime and shutdown signal. The
 listener bounds concurrent sessions, negotiation time, and message size.
 
-The [control spike](../../tools/webtransport-control-spike/README.md) is the
-standalone native and browser build harness. The main Hestia Cargo workspace
-does not pull this crate into the application build yet. Keep the spike's
-compatible dependency versions when integrating the crate with a host or app.
+The Hestia command-line client uses this crate through its optional
+`webtransport-status`, `webtransport-video` and `webtransport-media` features,
+which are off by default. The media player is in `hestia-core`, behind its
+`webtransport-media` feature. The Hestia app always contains that player and
+uses it when **Streaming protocol** in its settings is WebTransport. The crate
+stays outside the main Cargo workspace and has its own lockfile. The
+[control spike](../../tools/webtransport-control-spike/README.md) is the
+standalone native and browser build harness and also has its own lockfile.
+When a dependency of this crate changes, update both lockfiles and the main
+workspace's.
 
-The staged Hermes adapter wires the optional listeners into the host
-lifecycle. Live paired client runs, browser launch authorization, and
-fallback on deployed hosts remain validation targets.
+Hermes links the crate through the C ABI in builds with its optional
+WebTransport feature. It runs the listeners for the life of the host and
+advertises a port only after the listener binds it. Each listener is off until
+its port is configured. A launch keeps its GameStream audio and video, so the
+client can use them when the mirror is missing or ends.
+[QUIC validation](../../docs/QUIC-VALIDATION.md) records what has been tested.
 
 ## Browser admission
 
@@ -39,8 +49,17 @@ at 16 in total, applies connection and request deadlines, and checks current
 approval before each status response. The caller supplies the short-lived
 TLS identity, approved origin, and live enrollment policy. Shutdown drains
 and releases the socket so a caller can rebind with a replacement identity.
+Hermes replaces its browser identity this way every 12 hours.
 The Chromium status fixture uses this listener. Its media fixture uses the
 shared admission function with a loopback TLS identity and one approved key.
+
+With the optional `browser-websocket` feature, `BrowserWebSocketListener`
+serves the same control path over WSS for networks that block UDP. It uses the
+same origin, key approval and single-use tickets as the QUIC endpoint, but its
+own browser-trusted certificate. Media is sent on reliable streams, and the
+gamepad stream is not available. If accepting a connection fails, for example
+because the host has no free file descriptors, the listener pauses and tries
+again.
 
 ## Hermes C ABI
 
@@ -57,9 +76,15 @@ Run the ABI integration test from the repository root.
 cargo test --locked --manifest-path tools/webtransport-control-spike/Cargo.toml --test abi
 ~~~
 
-The test covers an occupied port, the authenticated status request and live
-origin policy, shutdown, and rebinding the UDP port. Hermes still needs to
-call the ABI from its host lifecycle and advertise only the bound endpoint.
+The test covers an occupied port, the authenticated status request, a media
+offer and live origin policy, shutdown, and rebinding the UDP port. It needs
+IPv6 on the test machine.
+
+A host that knows which pictures are keyframes submits each picture as
+`HESTIA_WEBTRANSPORT_VIDEO_KEYFRAME` or `HESTIA_WEBTRANSPORT_VIDEO_DELTA`. After
+a loss, the QUIC sender then drops the pictures that need the lost one until
+the next keyframe. `HESTIA_WEBTRANSPORT_VIDEO` still works, but the sender can
+recognise only H.264 keyframes by itself.
 
 ### Browser status C ABI
 
@@ -70,6 +95,11 @@ the UDP port and SHA-256 certificate hash after startup. `browser_stop`
 consumes the handle and waits for callback completion. A host can start a
 replacement listener with a new identity and publish the new port and pin
 through its trusted enrollment flow.
+
+`hestia_webtransport_browser_start_with_websocket` also starts the WSS
+endpoint and reports its startup status separately. The QUIC endpoint starts
+even if WSS cannot. Without the `browser-websocket` feature the status is
+`HESTIA_WEBTRANSPORT_WEBSOCKET_UNAVAILABLE`.
 
 ### Browser media offers
 

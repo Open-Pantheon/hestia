@@ -117,6 +117,15 @@ pub(crate) fn menu_hears_pad(ui: &crate::AppWindow, button: u32, repeat: bool) -
     ui.window().with_winit_window(Window::has_focus).unwrap_or(false) && (repeat || !menu_keys::duplicate_pad(button))
 }
 
+/// Whether the stream view may take the input. A resumed stream can start with
+/// mouse capture on, behind another window: Slint gives its view the focus all
+/// the same, and again when the window gets it. The pointer must wait for that.
+pub(crate) fn may_take_input(ui: &crate::AppWindow) -> bool {
+    use slint::ComponentHandle;
+
+    !ui.get_stream_mouse_capture() || ui.window().with_winit_window(Window::has_focus).unwrap_or(true)
+}
+
 /// Locks the pointer where it is (Wayland pointer constraints; confines it
 /// to the window where locking isn't supported) or frees it. The stream
 /// view hides the cursor itself.
@@ -227,6 +236,12 @@ impl CustomApplicationHandler for Handler {
         _slint_window: Option<&slint::Window>,
         event: &WindowEvent,
     ) -> EventResult {
+        // Wayland tells of no move to another screen; what follows it does.
+        #[cfg(target_os = "linux")]
+        if let Some(window) = _winit_window {
+            let screen = window.current_monitor().and_then(|screen| screen.name());
+            hestia_frontend::platform::set_window_screen(screen);
+        }
         #[cfg(target_os = "linux")]
         if game_mode::scales()
             && let Some(window) = _slint_window
@@ -305,6 +320,9 @@ impl CustomApplicationHandler for Handler {
             #[cfg(target_os = "linux")]
             WindowEvent::Focused(focused) => {
                 hestia_frontend::desktop_pads::set_window_focused(*focused);
+                if *focused {
+                    hestia_frontend::platform::window_in_front();
+                }
                 menu_keys::reset();
                 if !focused && let Some(window) = _slint_window {
                     self.menu.cancel(window);
@@ -533,6 +551,11 @@ mod tests {
         assert_eq!(cancelled.get(), 0);
         super::navigate(&ui, true, buttons::B, false);
         assert_eq!(cancelled.get(), 1);
+        // The report's B is its Done: the library then asks what is running.
+        ui.set_screen(Screen::Report.index());
+        settle();
+        super::navigate(&ui, true, buttons::B, false);
+        assert_eq!(cancelled.get(), 2);
         sounds.borrow_mut().truncate(heard);
         assert_eq!(
             *sounds.borrow(),

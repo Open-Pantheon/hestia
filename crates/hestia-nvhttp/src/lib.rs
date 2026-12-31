@@ -23,7 +23,6 @@ pub use client::{DEFAULT_HTTP_PORT, DEFAULT_HTTPS_PORT, LAUNCH_TIMEOUT, NvHttpCl
 pub use launch::{AudioConfig, HdrLuminance, LaunchRequest, LaunchResponse};
 pub use pairing::{PairingOutcome, PairingPin};
 pub use serverinfo::{DisplayMode, ServerInfo};
-pub use tls::TlsSessions;
 
 use std::io;
 
@@ -43,6 +42,9 @@ pub enum NvHttpError {
     Xml(#[from] xml::XmlError),
     #[error("host returned {code}: {message}")]
     Host { code: i64, message: String },
+    /// The host can start this app, but not in HDR as it is set up now.
+    #[error("the host can't stream it in HDR: {0}")]
+    HdrRefused(String),
     #[error("unexpected HTTP status {0}")]
     HttpStatus(u16),
     #[error("invalid response: {0}")]

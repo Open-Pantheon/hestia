@@ -90,6 +90,24 @@ pub(crate) fn deserialize_video_range<'de, D: serde::Deserializer<'de>>(d: D) ->
     })
 }
 
+/// For what is saved with the hosts: a choice that this version doesn't know,
+/// from a newer one, is its default. Without the host list, the pairings in it
+/// would be lost too.
+pub(crate) fn known_or_default<'de, D, T>(d: D) -> Result<T, D::Error>
+where
+    D: serde::Deserializer<'de>,
+    T: serde::de::DeserializeOwned + Default,
+{
+    let saved = serde_json::Value::deserialize(d)?;
+    Ok(serde_json::from_value(saved).unwrap_or_default())
+}
+
+/// [`known_or_default`] for [`deserialize_video_range`].
+pub(crate) fn known_video_range<'de, D: serde::Deserializer<'de>>(d: D) -> Result<VideoRange, D::Error> {
+    let saved = serde_json::Value::deserialize(d)?;
+    Ok(deserialize_video_range(saved).unwrap_or_default())
+}
+
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, Default)]
 #[serde(rename_all = "lowercase")]
 pub enum AudioLayout {
@@ -138,16 +156,20 @@ impl VideoScale {
     }
 }
 
-/// When Android Direct video releases a decoded picture.
+/// When a decoded picture is shown: by Android Direct video, or by the
+/// window's GPU renderer (Linux, and Android without Direct video).
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, Default)]
 #[serde(rename_all = "snake_case")]
 pub enum FramePacing {
     #[default]
     #[serde(alias = "max_smoothness")]
     MinLatency,
+    /// Direct video: at most one picture per refresh. Window: like Smoothest,
+    /// but one picture is dropped to catch up once the stream has been steady.
     Balanced,
-    /// Balanced with a longer queue (about 50 ms), so a burst of pictures
-    /// is shown one per refresh instead of being dropped.
+    /// Pictures that arrive together are shown one per refresh instead of
+    /// being dropped: up to about 50 ms of them with Direct video, two in the
+    /// window.
     Smoothest,
 }
 
@@ -268,6 +290,28 @@ impl StatsPosition {
     ];
 }
 
+/// What brings video and sound from the host.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, Default)]
+#[serde(rename_all = "lowercase")]
+pub enum StreamingProtocol {
+    #[default]
+    GameStream,
+    /// Experimental: WebTransport where the host offers it and the stream
+    /// allows it. GameStream runs next to it and takes over when it fails.
+    WebTransport,
+}
+
+impl StreamingProtocol {
+    pub const ALL: [Self; 2] = [Self::GameStream, Self::WebTransport];
+
+    pub fn label(self) -> &'static str {
+        match self {
+            Self::GameStream => "GameStream",
+            Self::WebTransport => "WebTransport (experimental)",
+        }
+    }
+}
+
 /// Which Linux gamepads this device uses, independent of host profiles.
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "lowercase")]
@@ -360,6 +404,10 @@ pub struct StreamSettings {
     pub microphone: bool,
     /// Device policy that holds across hosts and quality profiles.
     pub media_encryption: MediaEncryptionPolicy,
+    /// Device choice like the encryption. One this version doesn't know, from
+    /// a newer one, is the default and leaves the other settings alone.
+    #[serde(deserialize_with = "known_or_default")]
+    pub streaming_protocol: StreamingProtocol,
     /// Apollo/Hermes: stream from a virtual display matching this client.
     pub virtual_display: bool,
     /// Prefer the Vulkan Video encoder when Hermes uses automatic selection.
@@ -403,6 +451,10 @@ pub struct StreamSettings {
     /// where the compositor allows it (KWin's "Allow tearing in full
     /// screen"). Pictures can tear; each one shows up to a refresh sooner.
     pub allow_tearing: bool,
+    /// Desktop on Wayland, beta: while the screen uses variable refresh, each
+    /// picture is shown the same time after the host captured it, up to 4 ms
+    /// later than it could be.
+    pub follow_host_rhythm: bool,
     /// Desktop on Wayland: in full screen, the desktop's own key combinations
     /// (Alt+Tab, Super) go to the host.
     pub system_keys: bool,
@@ -436,6 +488,8 @@ pub struct StreamSettings {
     pub onscreen_controller: bool,
     /// None reports each physical controller as detected.
     pub controller_model: Option<hestia_stream::input::ControllerModel>,
+    /// Pass the host's rumble on to controllers.
+    pub controller_rumble: bool,
     /// Controllers without motion sensors use this device's (Android).
     pub device_motion: bool,
     pub orientation: StreamOrientation,
@@ -473,6 +527,7 @@ impl Default for StreamSettings {
             play_audio_on_host: false,
             microphone: false,
             media_encryption: MediaEncryptionPolicy::default(),
+            streaming_protocol: StreamingProtocol::default(),
             virtual_display: true,
             prefer_vulkan_video: false,
             scale_factor: 100,
@@ -491,6 +546,7 @@ impl Default for StreamSettings {
             gpu_video: true,
             direct_video: true,
             allow_tearing: false,
+            follow_host_rhythm: false,
             system_keys: true,
             frame_pacing: FramePacing::default(),
             show_video_through_loss: false,
@@ -500,6 +556,7 @@ impl Default for StreamSettings {
             touch_mode: None,
             onscreen_controller: false,
             controller_model: None,
+            controller_rumble: true,
             device_motion: false,
             orientation: StreamOrientation::Landscape,
             shortcuts: crate::shortcuts::Shortcuts::default(),
@@ -546,12 +603,18 @@ impl StreamSettings {
         r.field("Settings", "virtual display", self.virtual_display);
         r.field("Settings", "prefer Vulkan Video", self.prefer_vulkan_video);
         r.field("Settings", "launch mode", format!("{:?}", self.launch_mode));
+        r.field("Settings", "streaming protocol", self.streaming_protocol.label());
         r.field("Settings", "touch", self.touch().label());
         r.field("Settings", "orientation", self.orientation.label());
         r.field(
             "Settings",
             "on-screen controller",
             if self.onscreen_controller { "on" } else { "off" },
+        );
+        r.field(
+            "Settings",
+            "controller rumble",
+            if self.controller_rumble { "on" } else { "off" },
         );
         r.field("Settings", "preset", self.preset.label());
         r.field("Settings", "video scale", self.video_scale.label());
@@ -586,15 +649,23 @@ impl StreamSettings {
         if cfg!(target_os = "android") {
             r.field("Settings", "zero-copy video", on);
             r.field("Settings", "direct video", if self.direct_video { "on" } else { "off" });
-            if self.direct_video && self.hardware_decoding && self.codec != CodecPreference::PyroWave {
+            // Without either, pictures are converted on the CPU, unpaced.
+            let direct = self.direct_video && self.codec != CodecPreference::PyroWave;
+            if self.hardware_decoding && (direct || self.gpu_video) {
                 r.field("Settings", "frame pacing", self.frame_pacing.label());
             }
         } else {
             r.field("Settings", "GPU colour conversion", on);
+            r.field("Settings", "frame pacing", self.frame_pacing.label());
             r.field(
                 "Settings",
                 "tearing",
                 if self.allow_tearing { "allowed" } else { "off" },
+            );
+            r.field(
+                "Settings",
+                "follow the game's rhythm",
+                if self.follow_host_rhythm { "on" } else { "off" },
             );
             r.field(
                 "Settings",
@@ -675,6 +746,20 @@ mod tests {
     }
 
     #[test]
+    #[cfg(not(target_os = "android"))]
+    fn the_report_names_the_frame_pacing() {
+        let settings = StreamSettings {
+            frame_pacing: FramePacing::Balanced,
+            ..StreamSettings::default()
+        };
+        let mut report = crate::report::StreamReport::new("Pacing", 0);
+        settings.add_to_report(&mut report);
+        let text = report.render_with_logs(&[]);
+        let line = text.lines().find(|line| line.contains("frame pacing")).unwrap();
+        assert!(line.ends_with("Balanced"));
+    }
+
+    #[test]
     fn defaults_roundtrip() {
         let s = StreamSettings::default();
         let json = serde_json::to_string(&s).unwrap();
@@ -687,6 +772,7 @@ mod tests {
         assert_eq!(partial.width, 1920);
         assert_eq!(partial.frame_pacing, FramePacing::MinLatency);
         assert_eq!(partial.controller_model, None);
+        assert!(partial.controller_rumble);
         assert_eq!(partial.bitrate_for_network(true), partial.bitrate_kbps);
         assert!(partial.show_stats_overlay);
         assert_eq!(partial.stats_layout, StatsLayout::Horizontal);
@@ -756,6 +842,36 @@ mod tests {
                 serde_json::from_str::<StreamSettings>(&saved).unwrap().media_encryption,
                 expected
             );
+        }
+    }
+
+    #[test]
+    fn the_streaming_protocol_round_trips_and_an_unknown_one_costs_nothing() {
+        let load = |saved: &str| serde_json::from_str::<StreamSettings>(saved).unwrap();
+        for (saved, expected) in [
+            (r#"{"fps":120}"#, StreamingProtocol::GameStream),
+            (
+                r#"{"fps":120,"streaming_protocol":"gamestream"}"#,
+                StreamingProtocol::GameStream,
+            ),
+            (
+                r#"{"fps":120,"streaming_protocol":"webtransport"}"#,
+                StreamingProtocol::WebTransport,
+            ),
+            // A later version's, and damaged ones.
+            (
+                r#"{"fps":120,"streaming_protocol":"automatic"}"#,
+                StreamingProtocol::GameStream,
+            ),
+            (
+                r#"{"fps":120,"streaming_protocol":null}"#,
+                StreamingProtocol::GameStream,
+            ),
+            (r#"{"fps":120,"streaming_protocol":7}"#, StreamingProtocol::GameStream),
+        ] {
+            let loaded = load(saved);
+            assert_eq!((loaded.streaming_protocol, loaded.fps), (expected, 120), "{saved}");
+            assert_eq!(load(&serde_json::to_string(&loaded).unwrap()), loaded);
         }
     }
 

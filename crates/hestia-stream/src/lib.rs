@@ -89,8 +89,8 @@ pub struct StreamConfig {
     pub fps: u32,
     pub bitrate_kbps: u32,
     /// The metered-network cap for an adaptive session, in kbps; zero means
-    /// no cap. The announce start and the controller's ceiling clamp to it
-    /// (the format floor always wins). Set from the runtime metered decision;
+    /// no cap. The announce start and the controller's range stay within it,
+    /// also below the format's floor. Set from the runtime metered decision;
     /// fixed mode bakes its cap into `bitrate_kbps` instead.
     pub metered_cap_kbps: u32,
     /// Max UDP payload for video packets (rounded down to a multiple of 16).
@@ -157,6 +157,9 @@ pub struct StreamStats {
     /// mode), which the client never learns.
     pub target_kbps: Option<u32>,
 }
+
+/// The reason in [`StreamEvent::Terminated`] when the host ends a stream normally.
+pub const APP_CLOSED: &str = "the app was closed on the host";
 
 #[derive(Debug, Clone, PartialEq)]
 pub enum StreamEvent {
@@ -238,6 +241,17 @@ impl fmt::Display for StreamError {
 }
 
 impl std::error::Error for StreamError {}
+
+/// Waits for threads told to stop. A ping thread waits for its next ping with
+/// `park_timeout`: it is woken, so that the end of a stream doesn't wait for it.
+fn join_all(threads: &mut Vec<std::thread::JoinHandle<()>>) {
+    for thread in threads.iter() {
+        thread.thread().unpark();
+    }
+    for thread in threads.drain(..) {
+        let _ = thread.join();
+    }
+}
 
 /// True for RFC 1918 / ULA / link-local addresses (stream "locally").
 pub fn is_private_address(ip: std::net::IpAddr) -> bool {

@@ -1,6 +1,6 @@
 <?xml version="1.0" encoding="utf-8"?>
 <!--
-  Hestia RS's manifest, packaged by scripts/android-package.sh (aapt2): a
+  Hestia's manifest, packaged by scripts/android-package.sh (aapt2): a
   NativeActivity running libhestia_app.so, on phones, tablets, Chromebooks
   and Android TV (leanback launcher, banner, no touchscreen required).
   Version code/name and SDK levels come from the packaging script.
@@ -31,14 +31,15 @@
     <uses-feature android:glEsVersion="0x00030000" android:required="false" />
 
     <application
-        android:label="Hestia RS"
+        android:label="Hestia"
         android:icon="@mipmap/ic_launcher"
         android:banner="@drawable/banner"
         android:extractNativeLibs="true"
         android:appCategory="game">
 
-        <!-- Rotation, keyboards and display changes must not recreate the
-             activity (that would restart the native app mid-stream).
+        <!-- Rotation, keyboards, display changes and the system's font and
+             language settings must not recreate the activity (that would
+             restart the native app mid-stream).
              The default theme has an action bar. It is never drawn, but on
              Android 11 and later it pushes Direct video down the screen. -->
         <activity
@@ -48,7 +49,7 @@
             android:launchMode="singleTask"
             android:supportsPictureInPicture="true"
             android:windowSoftInputMode="adjustResize"
-            android:configChanges="orientation|screenSize|screenLayout|smallestScreenSize|keyboard|keyboardHidden|navigation|uiMode|density|touchscreen">
+            android:configChanges="orientation|screenSize|screenLayout|smallestScreenSize|keyboard|keyboardHidden|navigation|uiMode|density|touchscreen|fontScale|fontWeightAdjustment|locale|layoutDirection|colorMode|grammaticalGender">
             <meta-data android:name="android.app.lib_name" android:value="hestia_app" />
         </activity>
         <!-- Keep the launcher component from earlier APKs. NativeActivity

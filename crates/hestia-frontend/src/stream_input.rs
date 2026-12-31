@@ -11,8 +11,13 @@ use crate::touch::{self, Trackpad};
 use crate::typing;
 use crate::virtual_pad::{PadState, VirtualPad};
 
-/// Shortest gap between two captured-pointer motion packets.
-const MOTION_INTERVAL: Duration = Duration::from_millis(8);
+/// Shortest gap between two mouse motion packets. Short enough that
+/// every frame of a fast game gets motion, long enough that a 1000 Hz mouse
+/// costs half as many packets: each is acknowledged and injected on its own.
+const MOTION_INTERVAL: Duration = Duration::from_millis(2);
+/// A press this soon after the stream got the input back is the click that
+/// gave it back: which of the two is reported first depends on the desktop.
+const FOCUS_CLICK: Duration = Duration::from_millis(150);
 
 const TOUCH_SCROLL_SPEED: f32 = 2.0;
 const TRACKPAD_SPEED: f32 = 1.4;
@@ -180,6 +185,8 @@ pub(crate) struct StreamInput {
     trackpad: Trackpad,
     touch_id: u64,
     fingers: touch::FingerTaps,
+    /// A finger holds the left button in [`TouchMode::Mouse`](hestia_core::TouchMode::Mouse).
+    touch_pressed: bool,
     pad: VirtualPad,
     pad_visible: bool,
     view: (f32, f32),
@@ -193,12 +200,21 @@ pub(crate) struct StreamInput {
     pub(crate) router: TouchRouter,
     /// The stream view has the keyboard (window focused, menu closed).
     pub(crate) focused: bool,
+    /// When the stream last got the keyboard.
+    focused_at: Option<Instant>,
+    /// Mouse buttons whose press stayed here (a bit each): so does their
+    /// release.
+    kept_buttons: u8,
     /// Pointer capture asked for: the host gets relative motion.
     pub(crate) capture: bool,
     motion_remainder: (f64, f64),
     /// Captured-pointer deltas waiting for the next motion packet.
     pending_motion: (i32, i32),
+    /// Where the free mouse is, waiting for the next motion packet.
+    pending_position: Option<InputEvent>,
     last_motion: Option<Instant>,
+    /// A [`flush_motion`](Self::flush_motion) is on its way.
+    flush_scheduled: bool,
     /// The host takes pen and touch events.
     pub(crate) pen_and_touch: bool,
 }
@@ -212,6 +228,7 @@ impl StreamInput {
             trackpad: Trackpad::new(),
             touch_id: 0,
             fingers: touch::FingerTaps::default(),
+            touch_pressed: false,
             pad,
             pad_visible,
             view,
@@ -224,10 +241,14 @@ impl StreamInput {
             raw_touch: false,
             router: TouchRouter::default(),
             focused: true,
+            focused_at: None,
+            kept_buttons: 0,
             capture: false,
             motion_remainder: (0.0, 0.0),
+            pending_position: None,
             pending_motion: (0, 0),
             last_motion: None,
+            flush_scheduled: false,
             pen_and_touch: false,
         }
     }
@@ -271,13 +292,63 @@ impl StreamInput {
         self.capture && self.focused
     }
 
+    /// The stream got (`true`) or lost the keyboard and mouse.
+    pub(crate) fn set_focused(&mut self, focused: bool, now: Instant) {
+        self.focused = focused;
+        self.focused_at = focused.then_some(now);
+    }
+
+    /// Mouse capture is on but another window or the menu has the input: the
+    /// mouse is only passing over the picture, and the host must not notice.
+    pub(crate) fn capture_waits(&self) -> bool {
+        self.capture && !self.focused
+    }
+
+    /// Whether a mouse event stays here because of [`Self::capture_waits`].
+    /// So does the click that brings a captured stream back: it chose a
+    /// window here, and in the game it would be a shot. `kind` and `button`
+    /// as in `Controller::stream_pointer`.
+    pub(crate) fn keeps_mouse(&mut self, kind: i32, button: i32, now: Instant) -> bool {
+        let bit = u32::try_from(button).ok().and_then(|b| 1u8.checked_shl(b)).unwrap_or(0);
+        match kind {
+            0 => {
+                let just_focused = self.focused_at.is_some_and(|at| now.duration_since(at) < FOCUS_CLICK);
+                let keep = self.capture_waits() || (self.captured() && just_focused);
+                if keep {
+                    self.kept_buttons |= bit;
+                } else {
+                    self.kept_buttons &= !bit;
+                }
+                keep
+            }
+            1 if self.kept_buttons & bit != 0 => {
+                self.kept_buttons &= !bit;
+                true
+            }
+            _ => self.capture_waits(),
+        }
+    }
+
     /// Relative mouse motion while captured, one packet per `MOTION_INTERVAL`.
-    /// A high-rate mouse reports a sample every 1–2 ms and each one would
+    /// A high-rate mouse reports a sample every 1 ms or less and each one would
     /// otherwise be its own control packet, so the deltas add up and go out
-    /// together. The last few pixels of a glide ride along with the next
-    /// sample: at most one interval of lag, never a lost delta.
+    /// together. What a glide leaves behind goes out by itself after
+    /// [`Self::flush_delay`].
     pub(crate) fn relative_motion(&mut self, dx: f64, dy: f64, now: Instant) -> Option<InputEvent> {
         self.collect_motion(dx, dy);
+        if self
+            .last_motion
+            .is_some_and(|sent| now.duration_since(sent) < MOTION_INTERVAL)
+        {
+            return None;
+        }
+        self.take_motion(now)
+    }
+
+    /// The free mouse's position, one packet per `MOTION_INTERVAL` as well: a
+    /// newer position replaces the one that waits.
+    pub(crate) fn absolute_motion(&mut self, position: InputEvent, now: Instant) -> Option<InputEvent> {
+        self.pending_position = Some(position);
         if self
             .last_motion
             .is_some_and(|sent| now.duration_since(sent) < MOTION_INTERVAL)
@@ -296,13 +367,45 @@ impl StreamInput {
         self.pending_motion.1 += iy as i32;
     }
 
-    /// Sends what has collected since the last packet.
-    fn take_motion(&mut self, now: Instant) -> Option<InputEvent> {
-        self.last_motion = Some(now);
-        let (dx, dy) = std::mem::take(&mut self.pending_motion);
-        let clamp = |v: i32| v.clamp(i16::MIN as i32, i16::MAX as i32) as i16;
-        let (dx, dy) = (clamp(dx), clamp(dy));
-        (dx != 0 || dy != 0).then_some(InputEvent::MouseMove { dx, dy })
+    /// How long until the motion [`Self::relative_motion`] or
+    /// [`Self::absolute_motion`] kept back is due,
+    /// when nothing is set to send it yet: the caller then calls
+    /// [`Self::flush_motion`] after that long.
+    pub(crate) fn flush_delay(&mut self, now: Instant) -> Option<Duration> {
+        if self.flush_scheduled || (self.pending_motion == (0, 0) && self.pending_position.is_none()) {
+            return None;
+        }
+        self.flush_scheduled = true;
+        let sent = self
+            .last_motion
+            .map_or(MOTION_INTERVAL, |sent| now.duration_since(sent));
+        Some(MOTION_INTERVAL.saturating_sub(sent))
+    }
+
+    /// The motion still waiting, once it is due. A packet may have left since
+    /// the flush was set, with more waiting now: ask
+    /// [`Self::flush_delay`] again after this.
+    pub(crate) fn flush_motion(&mut self, now: Instant) -> Option<InputEvent> {
+        self.flush_scheduled = false;
+        let due = self
+            .last_motion
+            .is_none_or(|sent| now.duration_since(sent) >= MOTION_INTERVAL);
+        due.then(|| self.take_motion(now)).flatten()
+    }
+
+    /// What has collected since the last packet, now: before a click, or
+    /// before the mouse goes elsewhere.
+    pub(crate) fn take_motion(&mut self, now: Instant) -> Option<InputEvent> {
+        let motion = self.pending_position.take().or_else(|| {
+            let (dx, dy) = std::mem::take(&mut self.pending_motion);
+            let clamp = |v: i32| v.clamp(i16::MIN as i32, i16::MAX as i32) as i16;
+            let (dx, dy) = (clamp(dx), clamp(dy));
+            (dx != 0 || dy != 0).then_some(InputEvent::MouseMove { dx, dy })
+        });
+        if motion.is_some() {
+            self.last_motion = Some(now);
+        }
+        motion
     }
 
     pub(crate) fn toggle_pad(&mut self) -> bool {
@@ -371,6 +474,7 @@ impl StreamInput {
                 if self.fingers.multi() && !was_multi {
                     self.touch_id += 1;
                     trackpad_events(self.trackpad.cancel()).for_each(&mut emit);
+                    self.release_touch(&mut emit);
                 }
                 self.fingers.multi()
             }
@@ -489,9 +593,38 @@ impl StreamInput {
         }
     }
 
-    pub(crate) fn reset_touch(&mut self, emit: impl FnMut(InputEvent)) {
-        trackpad_events(self.trackpad.cancel()).for_each(emit);
+    pub(crate) fn reset_touch(&mut self, mut emit: impl FnMut(InputEvent)) {
+        trackpad_events(self.trackpad.cancel()).for_each(&mut emit);
+        self.release_touch(emit);
         self.fingers.reset();
+    }
+
+    /// A finger as the mouse: the pointer goes where it is, and the left
+    /// button is down while it is.
+    pub(crate) fn direct_touch(
+        &mut self,
+        kind: i32,
+        at: (f32, f32),
+        size: (f32, f32),
+        mut emit: impl FnMut(InputEvent),
+    ) {
+        for event in absolute_pointer(if kind == 0 { 0 } else { 2 }, 0, at, size, true) {
+            self.touch_pressed |= matches!(event, InputEvent::MouseButton { .. });
+            emit(event);
+        }
+        // Lifted, or taken away by the system.
+        if matches!(kind, 1 | 3) {
+            self.release_touch(emit);
+        }
+    }
+
+    fn release_touch(&mut self, mut emit: impl FnMut(InputEvent)) {
+        if std::mem::take(&mut self.touch_pressed) {
+            emit(InputEvent::MouseButton {
+                button: MouseButton::Left,
+                pressed: false,
+            });
+        }
     }
 }
 
@@ -946,6 +1079,190 @@ mod tests {
             input.relative_motion(0.5, 0.0, now + MOTION_INTERVAL),
             Some(InputEvent::MouseMove { dx: 2, dy: 3 })
         );
+    }
+
+    #[test]
+    fn the_end_of_a_glide_does_not_wait_for_the_next_move() {
+        let mut input = StreamInput::new(1920, (200.0, 100.0), false);
+        let now = Instant::now();
+        // Eight steps are one interval.
+        let step = |n: u32| MOTION_INTERVAL * n / 8;
+        let moved = |dx, dy| Some(InputEvent::MouseMove { dx, dy });
+        assert_eq!(input.relative_motion(2.0, 0.0, now), moved(2, 0));
+        assert_eq!(input.flush_delay(now), None, "nothing waits");
+        assert_eq!(input.relative_motion(3.0, 0.0, now + step(3)), None);
+        assert_eq!(input.flush_delay(now + step(3)), Some(MOTION_INTERVAL - step(3)));
+        assert_eq!(input.relative_motion(3.0, 1.0, now + step(5)), None);
+        assert_eq!(input.flush_delay(now + step(5)), None, "one flush at a time");
+        assert_eq!(input.flush_motion(now + MOTION_INTERVAL), moved(6, 1));
+        assert_eq!(input.flush_delay(now + MOTION_INTERVAL), None);
+
+        // A sample sent a packet meanwhile: what came after it waits its turn.
+        let now = now + step(100);
+        assert_eq!(input.relative_motion(1.0, 0.0, now), moved(1, 0));
+        assert_eq!(input.relative_motion(1.0, 0.0, now + step(7)), None);
+        assert!(input.flush_delay(now + step(7)).is_some());
+        assert_eq!(input.relative_motion(1.0, 0.0, now + step(8)), moved(2, 0));
+        assert_eq!(input.relative_motion(4.0, 0.0, now + step(9)), None);
+        assert_eq!(input.flush_motion(now + step(9)), None);
+        assert_eq!(input.flush_delay(now + step(9)), Some(step(7)));
+        assert_eq!(input.flush_motion(now + step(16)), moved(4, 0));
+    }
+
+    #[test]
+    fn a_fast_free_mouse_sends_its_newest_position() {
+        let mut input = StreamInput::new(1920, (200.0, 100.0), false);
+        let now = Instant::now();
+        let step = |n: u32| MOTION_INTERVAL * n / 8;
+        let at = |x| InputEvent::MousePosition {
+            x,
+            y: 5,
+            width: 200,
+            height: 100,
+        };
+        assert_eq!(input.absolute_motion(at(1), now), Some(at(1)));
+        assert_eq!(input.flush_delay(now), None, "nothing waits");
+        assert_eq!(input.absolute_motion(at(2), now + step(2)), None);
+        assert_eq!(input.flush_delay(now + step(2)), Some(step(6)));
+        assert_eq!(input.absolute_motion(at(3), now + step(4)), None);
+        assert_eq!(input.flush_delay(now + step(4)), None, "one flush at a time");
+        assert_eq!(input.flush_motion(now + step(8)), Some(at(3)));
+        assert_eq!(input.flush_delay(now + step(8)), None);
+
+        // A click carries its own position, so the one that waits goes first.
+        assert_eq!(input.absolute_motion(at(4), now + step(9)), None);
+        assert_eq!(input.take_motion(now + step(10)), Some(at(4)));
+        assert_eq!(input.flush_motion(now + step(20)), None, "nothing old comes after it");
+
+        // Nothing waited, so the next move does not wait either.
+        assert_eq!(input.take_motion(now + step(40)), None);
+        assert_eq!(input.absolute_motion(at(5), now + step(41)), Some(at(5)));
+    }
+
+    #[test]
+    fn a_fast_mouse_waits_little_and_shares_packets() {
+        let mut input = StreamInput::new(1920, (200.0, 100.0), false);
+        let start = Instant::now();
+        let mut flush_at = None;
+        let mut waiting: Vec<Instant> = Vec::new();
+        let (mut longest, mut packets, mut travelled) = (Duration::ZERO, 0, 0);
+        // A 1000 Hz mouse for 0.2 s, then only the flush is left to run.
+        for tick in 0..2200 {
+            let now = start + Duration::from_micros(100) * tick;
+            let mut sent = Vec::new();
+            if tick < 2000 && tick % 10 == 0 {
+                waiting.push(now);
+                sent.extend(input.relative_motion(3.0, 0.0, now));
+            }
+            if flush_at.is_some_and(|at| at <= now) {
+                flush_at = None;
+                sent.extend(input.flush_motion(now));
+            }
+            for event in sent {
+                let InputEvent::MouseMove { dx, .. } = event else {
+                    panic!("{event:?}");
+                };
+                packets += 1;
+                travelled += i32::from(dx);
+                for sample in waiting.drain(..) {
+                    longest = longest.max(now - sample);
+                }
+            }
+            if let Some(delay) = input.flush_delay(now) {
+                flush_at = Some(now + delay);
+            }
+        }
+        assert!(waiting.is_empty());
+        assert!(longest <= Duration::from_millis(2), "a sample waited {longest:?}");
+        assert!(packets <= 101, "{packets} packets for 200 samples");
+        assert_eq!(travelled, 600, "no motion is lost");
+    }
+
+    #[test]
+    fn a_captured_stream_keeps_the_click_that_brings_it_back() {
+        const LEFT: i32 = 1;
+        const RIGHT: i32 = 3;
+        let (down, up, moved) = (0, 1, 2);
+        let now = Instant::now();
+        let ms = Duration::from_millis;
+        let mut input = StreamInput::new(1920, (200.0, 100.0), false);
+
+        // Without capture the host follows the pointer wherever the focus is.
+        input.set_focused(false, now);
+        assert!(!input.keeps_mouse(moved, 0, now));
+        assert!(!input.keeps_mouse(down, LEFT, now));
+        input.set_focused(true, now);
+        assert!(!input.keeps_mouse(up, LEFT, now));
+        assert!(!input.keeps_mouse(down, LEFT, now));
+        assert!(!input.keeps_mouse(up, LEFT, now));
+
+        // With it, nothing reaches the host from under another window. The
+        // press can come before the focus…
+        input.capture = true;
+        input.set_focused(false, now);
+        assert!(input.keeps_mouse(moved, 0, now));
+        assert!(input.keeps_mouse(down, LEFT, now));
+        input.set_focused(true, now);
+        assert!(!input.keeps_mouse(down, RIGHT, now + ms(400)), "another button plays");
+        assert!(input.keeps_mouse(up, LEFT, now + ms(500)), "however long it was held");
+        assert!(!input.keeps_mouse(up, RIGHT, now + ms(500)));
+        assert!(!input.keeps_mouse(down, LEFT, now + ms(600)));
+        assert!(!input.keeps_mouse(up, LEFT, now + ms(650)));
+
+        // …or right after it.
+        input.set_focused(false, now);
+        input.set_focused(true, now + ms(1000));
+        assert!(input.keeps_mouse(down, LEFT, now + ms(1005)));
+        assert!(input.keeps_mouse(up, LEFT, now + ms(1060)));
+        assert!(!input.keeps_mouse(down, LEFT, now + ms(1200)));
+    }
+
+    #[test]
+    fn a_finger_as_the_mouse_never_leaves_the_button_down() {
+        const DOWN: i32 = 0;
+        const UP: i32 = 1;
+        const MOVE: i32 = 2;
+        const CANCEL: i32 = 3;
+        let press = |button, pressed| InputEvent::MouseButton { button, pressed };
+        let click = [press(MouseButton::Left, true), press(MouseButton::Left, false)];
+        let right = [press(MouseButton::Right, true), press(MouseButton::Right, false)];
+        let picture = || Picture {
+            centre: (50.0, 50.0),
+            size: (100.0, 100.0),
+        };
+        // (what a finger does, which one); the buttons the host gets.
+        let run = |touches: &[(i32, i32)]| {
+            let mut input = StreamInput::new(1920, (100.0, 100.0), false);
+            let (mut events, now) = (Vec::new(), Instant::now());
+            for &(kind, finger) in touches {
+                let at = (10.0 * finger as f32, 20.0);
+                let action = input.multi_finger(kind, finger, at, picture(), now, |event| events.push(event));
+                if matches!(action, GestureAction::Pointer) {
+                    input.direct_touch(kind, at, (100.0, 100.0), |event| events.push(event));
+                }
+            }
+            events.retain(|event| matches!(event, InputEvent::MouseButton { .. }));
+            events
+        };
+        assert_eq!(run(&[(DOWN, 1), (MOVE, 1), (UP, 1)]), click);
+        assert_eq!(run(&[(DOWN, 1), (MOVE, 1), (CANCEL, 1)]), click);
+        let two = run(&[(DOWN, 1), (DOWN, 2), (UP, 2), (UP, 1)]);
+        assert_eq!(two, [click.clone(), right.clone()].concat());
+        let two = run(&[(DOWN, 1), (DOWN, 2), (UP, 1), (UP, 2)]);
+        assert_eq!(two, [click.clone(), right].concat());
+        let three = run(&[(DOWN, 1), (DOWN, 2), (DOWN, 3), (UP, 3), (UP, 2), (UP, 1)]);
+        assert_eq!(three, click);
+        let cancelled = run(&[(DOWN, 1), (DOWN, 2), (CANCEL, 2), (CANCEL, 1)]);
+        assert_eq!(cancelled, click);
+
+        // Another touch mode, or the stream losing the keyboard.
+        let mut input = StreamInput::new(1920, (100.0, 100.0), false);
+        input.direct_touch(DOWN, (1.0, 1.0), (100.0, 100.0), |_| {});
+        let mut events = Vec::new();
+        input.reset_touch(|event| events.push(event));
+        assert_eq!(events, click[1..]);
+        input.reset_touch(|event| events.push(event));
+        assert_eq!(events.len(), 1, "nothing twice");
     }
 
     #[test]

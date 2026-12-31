@@ -289,13 +289,28 @@ pub fn onscreen_gamepad_off() {
     gamepad_gone(crate::gamepad::ON_SCREEN);
 }
 
-/// Rumble for controller `index` from the host.
+static RUMBLE: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(true);
+
+/// Whether controllers rumble in the next stream.
+pub(crate) fn set_controller_rumble(on: bool) {
+    RUMBLE.store(on, std::sync::atomic::Ordering::Relaxed);
+}
+
+/// Rumble for controller `index` from the host. It can still arrive just
+/// after that controller went away; then it is for nobody.
 pub fn rumble(index: u8, low: u16, high: u16) {
-    let device = controllers::state().device_of(index).unwrap_or(-1);
+    let Some(device) = controllers::state().device_of(index) else {
+        return;
+    };
     rumble_device(device, low, high);
 }
 
 fn rumble_device(device: i32, low: u16, high: u16) {
+    // Not even a stop: nothing rumbles, and some TVs crash on any call into
+    // Android's vibrator.
+    if !RUMBLE.load(std::sync::atomic::Ordering::Relaxed) {
+        return;
+    }
     #[cfg(target_os = "android")]
     {
         if device < 0 {

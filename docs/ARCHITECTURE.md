@@ -1,6 +1,6 @@
 # Architecture
 
-Hestia RS is split into small crates with one direction of dependencies:
+Hestia is split into small crates with one direction of dependencies:
 
 ```
       hestia-app (Slint shell)
@@ -20,8 +20,8 @@ and video presentation.)
 ## Principles
 
 - **Pure Rust protocol stack.** No OpenSSL, no `moonlight-common-c`: the same
-  code cross-compiles to Android without native dependencies. TLS is rustls
-  (ring), RSA/AES/SHA come from RustCrypto.
+  code cross-compiles to Android without native dependencies. TLS (rustls)
+  and AES-GCM use ring; RSA, SHA and the other AES modes come from RustCrypto.
 - **UI-agnostic core, toolkit behind a port.** `hestia-core` exposes blocking,
   thread-safe calls; front ends run them on worker threads and never see wire
   formats. The graphical client's logic lives in `hestia-frontend`, which knows
@@ -44,7 +44,10 @@ Apollo/Hermes OTP proof).
 
 ### hestia-nvhttp
 GameStream HTTP control plane. A small HTTP/1.1 client over `std::net` +
-rustls (one request per connection, as hosts expect), a forgiving XML reader,
+rustls (one request per connection, as hosts expect, except that HTTPS reads
+reuse one for Hestia API capabilities and diagnostics, and for GameStream when
+the host sends `X-Hestia-Read-Keep-Alive`; not on Android, where each request
+may take another network), a forgiving XML reader,
 Happy Eyeballs connections (RFC 8305: IPv6 first, unique-local first, families
 alternating, a new attempt every 250 ms),
 and typed calls: `serverinfo` (HTTPS when paired, HTTP fallback), the five-stage
@@ -95,8 +98,11 @@ ends.
 Alongside: stream settings and named profiles (`settings`, `profiles`),
 presets from the display's native mode (`presets`, with an EDID parser), the
 per-second bottleneck classifier (`diagnosis`), stream reports (`report`), the
-log capture that puts every log line into them (`logcapture`), and
-Wake-on-LAN (`wol`).
+log capture that puts every log line into them (`logcapture`), the masking of
+addresses in anything meant to be shared (`redact`), and
+Wake-on-LAN (`wol`). The optional `webtransport-media` feature adds the player
+for a host's WebTransport media, which falls back to GameStream
+(`webtransport_media`).
 
 ### hestia-stream
 Pure-Rust data plane, following moonlight-common-c's Sunshine path:
@@ -161,6 +167,8 @@ to a `PcmOutput`. Libopus and MediaCodec decode multistream packets into
 GameStream speaker order. On Linux, ALSA playback maps PCM to the speaker
 positions on the default device, with cpal as the stereo fallback. AAudio
 opens a positional 5.1 or 7.1 stream when the Android API and route allow it.
+Its low-latency stereo stream keeps two device bursts waiting, and one more
+after each device underrun.
 The FIFO preserves the decoded channels and measures latency in frames.
 Its target starts at 30 ms and grows 15 ms at each underrun, up to 120 ms
 (shrinking back after 10 s without one), so a link that goes quiet now and
@@ -208,7 +216,9 @@ errors and the host's codes 409 and 503 are tried again after 0.5, 1 and then
 every 2 s, with no new attempt later than 30 s after the drop. The host has
 15 s to answer a resume, not the 120 s of a launch by the user. Back,
 Disconnect, Quit and closing picture-in-picture cancel it; the app can be
-started again once the request in progress has ended. A failure while the
+started again once the request in progress has ended. That holds for every
+cancelled start, but only on the same host: another one can start an app
+while the first request still waits for its answer. A failure while the
 stream itself connects, after the host accepted the resume, is final.
 
 In picture-in-picture the small window stays open meanwhile and shows only the
@@ -247,9 +257,7 @@ Hermes tools, and the same stream reports and data directory as the app.
 
 - `third_party/i-slint-backend-android-activity`: Slint's Android backend
   (pinned to the Slint version in the root `Cargo.toml`, used through
-  `[patch.crates-io]`) with three changes listed in its `PATCHES.md`: an
-  input hook for game controllers, a mouse-wheel fix, and remote/controller
-  keys for the UI.
+  `[patch.crates-io]`) with the changes listed in its `PATCHES.md`.
 - `third_party/cros-codecs`: ChromeOS's codec crate (path dependency of
   `hestia-media`), its H.264 and H.265 decoders given a low-delay mode, and
   cros-libva taken from git for libva 2.23; its `PATCHES.md` lists the

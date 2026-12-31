@@ -7,7 +7,9 @@
 
 use serde::{Deserialize, Serialize};
 
-use crate::settings::{AudioLayout, CodecPreference, LaunchMode, StreamSettings, VideoRange, deserialize_video_range};
+use crate::settings::{
+    AudioLayout, CodecPreference, LaunchMode, StreamSettings, VideoRange, known_or_default, known_video_range,
+};
 
 /// Longest profile name kept.
 pub const MAX_NAME_CHARS: usize = 40;
@@ -26,14 +28,18 @@ pub struct StreamProfile {
     pub height: u32,
     pub fps: u32,
     pub bitrate_kbps: u32,
+    #[serde(deserialize_with = "known_or_default")]
     pub preset: crate::Preset,
+    #[serde(deserialize_with = "known_or_default")]
     pub codec: CodecPreference,
+    #[serde(deserialize_with = "known_or_default")]
     pub audio: AudioLayout,
-    #[serde(alias = "hdr", deserialize_with = "deserialize_video_range")]
+    #[serde(alias = "hdr", deserialize_with = "known_video_range")]
     pub video_range: VideoRange,
     pub virtual_display: bool,
     pub scale_factor: u32,
     pub play_audio_on_host: bool,
+    #[serde(deserialize_with = "known_or_default")]
     pub launch_mode: LaunchMode,
     pub optimize_game_settings: bool,
 }
@@ -134,6 +140,7 @@ mod tests {
             onscreen_controller: true,
             hardware_decoding: false,
             media_encryption: crate::MediaEncryptionPolicy::Require,
+            streaming_protocol: crate::StreamingProtocol::WebTransport,
             ..StreamSettings::default()
         };
         let applied = profile.apply(&phone);
@@ -143,6 +150,7 @@ mod tests {
         );
         assert_eq!(applied.video_range, VideoRange::Hdr10Plus);
         assert_eq!(applied.media_encryption, phone.media_encryption);
+        assert_eq!(applied.streaming_protocol, phone.streaming_protocol);
         assert!(
             applied.onscreen_controller && !applied.hardware_decoding,
             "device side untouched"

@@ -16,13 +16,15 @@ pub mod hostaddr;
 pub mod logcapture;
 pub mod presets;
 pub mod profiles;
+pub mod redact;
 pub mod report;
 pub mod settings;
 pub mod shortcuts;
 pub mod store;
+#[cfg(feature = "webtransport-media")]
+pub mod webtransport_media;
 pub mod wol;
 
-use std::collections::HashMap;
 use std::path::PathBuf;
 use std::sync::{Arc, Mutex, mpsc};
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
@@ -35,7 +37,7 @@ use hestia_crypto::{ClientIdentity, pem};
 use hestia_discovery::{DiscoveredHost, netif};
 use hestia_nvhttp::{
     AppInfo, AudioConfig, DEFAULT_HTTP_PORT, DEFAULT_HTTPS_PORT, HdrLuminance, LAUNCH_TIMEOUT, LaunchRequest,
-    LaunchResponse, NvHttpClient, PairingOutcome, PairingPin, ServerInfo, TlsSessions, launch::MediaMirrorRequest,
+    LaunchResponse, NvHttpClient, PairingOutcome, PairingPin, ServerInfo, launch::MediaMirrorRequest,
 };
 use log::{info, warn};
 use serde::{Deserialize, Serialize};
@@ -49,9 +51,9 @@ pub use hostaddr::HostAddress;
 pub use presets::Preset;
 pub use settings::{
     AudioLayout, CodecPreference, FramePacing, LaunchMode, StatsLayout, StatsPosition, StreamOrientation,
-    StreamSettings, TouchMode, VideoRange, VideoScale,
+    StreamSettings, StreamingProtocol, TouchMode, VideoRange, VideoScale,
 };
-pub use store::{DebugOptions, Store};
+pub use store::{CodecCheck, DebugOptions, Store};
 
 #[derive(Debug, thiserror::Error)]
 pub enum CoreError {
@@ -69,6 +71,9 @@ pub enum CoreError {
     InvalidAddress(String),
     #[error("{0}")]
     Invalid(String),
+    /// Its addresses were edited, or a new one was found, while it was asked.
+    #[error("host connections changed during the check")]
+    HostChanged,
 }
 
 pub type Result<T, E = CoreError> = std::result::Result<T, E>;
@@ -136,6 +141,19 @@ impl Default for HostRecord {
 /// Id of a record whose host hasn't answered yet.
 const PENDING_PREFIX: &str = "pending:";
 
+/// The id for a new record at `address`. A record keeps its id when its port
+/// is corrected, so the plain one can belong to a host that is now at another.
+fn pending_id(hosts: &[HostRecord], address: &HostAddress) -> String {
+    let plain = format!("{PENDING_PREFIX}{}:{}", address.address, address.http_port);
+    let mut id = plain.clone();
+    let mut number = 1;
+    while hosts.iter().any(|h| h.id == id) {
+        number += 1;
+        id = format!("{plain}#{number}");
+    }
+    id
+}
+
 impl HostRecord {
     /// The name to show: the one given on this device, else the host's
     /// own, else its address.
@@ -157,8 +175,27 @@ impl HostRecord {
             .and_then(|p| pem::decode("CERTIFICATE", p))
     }
 
+    /// A new record for the host that gave this answer at `address`.
+    fn at(address: &HostAddress, https_port: u16, info: &ServerInfo) -> Self {
+        let address = HostAddress {
+            label: None,
+            ..address.clone()
+        };
+        Self {
+            id: info.unique_id.clone(),
+            name: info.hostname.clone(),
+            address: address.address.clone(),
+            http_port: address.http_port,
+            addresses: vec![address],
+            https_port,
+            mac: info.mac.clone(),
+            last_seen: Some(now_secs()),
+            ..Default::default()
+        }
+    }
+
     /// Whether the host's unique id is known yet.
-    fn has_unique_id(&self) -> bool {
+    pub fn has_unique_id(&self) -> bool {
         !self.id.starts_with(PENDING_PREFIX)
     }
 
@@ -178,6 +215,11 @@ impl HostRecord {
     /// Whether `address` (IP or name, port aside) is one of this host's.
     pub fn knows(&self, address: &str) -> bool {
         self.known_addresses().iter().any(|a| a.is(address))
+    }
+
+    /// Whether this host is known at exactly this address and port.
+    fn knows_exactly(&self, address: &HostAddress) -> bool {
+        self.known_addresses().iter().any(|a| a.is_exactly(address))
     }
 
     fn sync_addresses(&mut self) {
@@ -329,12 +371,20 @@ const PROBE_GRACE: Duration = Duration::from_millis(250);
 /// head start.
 const OFF_LAN_DELAY: Duration = Duration::from_millis(150);
 
+/// How long [`HestiaClient::find_address`] looks: enough for a phone that just
+/// changed networks, less than the timeout of an address that is gone.
+const FIND_ADDRESS_LIMIT: Duration = Duration::from_secs(3);
+
 /// The result of asking every address of a host for `/serverinfo`.
+#[derive(Default)]
 struct Probe {
     /// The answer to use: the address, its client and what it said.
     answer: Option<(HostAddress, NvHttpClient, ServerInfo)>,
-    /// Addresses now answering as another host we know.
-    taken: Vec<String>,
+    /// Addresses now answering as another host we know, and its id.
+    taken: Vec<(HostAddress, String)>,
+    /// The address in use answers as a host we don't know, which can't show
+    /// our certificate: another system on the same PC, or another PC.
+    stranger: Option<(HostAddress, u16, ServerInfo)>,
     /// Why nothing usable answered.
     error: Option<String>,
 }
@@ -353,6 +403,18 @@ pub struct HostSnapshot {
     /// host offers them to this client.
     pub diagnostics: Option<hestia_api::HostDiagnostics>,
     pub error: Option<String>,
+    /// The host that answered in its place, when this one didn't.
+    pub answered_by: Option<String>,
+}
+
+impl HostSnapshot {
+    /// The app running on the host (0 = none), when this answer can tell.
+    /// Over plain HTTP, all there is while the HTTPS port doesn't answer,
+    /// hosts always say none.
+    pub fn running_app(&self) -> Option<u32> {
+        let info = self.info.as_ref().filter(|info| info.secure_error.is_none())?;
+        Some(info.current_game)
+    }
 }
 
 /// Everything the streaming layer needs once `/launch` succeeded.
@@ -614,9 +676,15 @@ impl LaunchedSession {
         });
     }
 
+    /// Hermes said while preparing the session that this stream is SDR, even
+    /// if HDR was asked for. Other and older hosts never say so.
+    pub fn host_streams_sdr(&self) -> bool {
+        self.prepared.as_ref().is_some_and(|p| !p.virtual_display.hdr)
+    }
+
     /// Parameters for [`hestia_stream::StreamSession`] matching this launch.
     /// `decoder_formats` are the formats the chosen decoder handles; they are
-    /// ordered by requested dynamic range, then by the user's codec preference.
+    /// ordered by the dynamic range to expect, then by the user's codec preference.
     pub fn stream_config(&self, decoder_formats: &[hestia_stream::VideoFormat]) -> Result<hestia_stream::StreamConfig> {
         use hestia_stream::{SessionUrl, StreamConfig, VideoCodec, is_private_address};
 
@@ -627,9 +695,14 @@ impl LaunchedSession {
         }
         let remote_ip = session_ip(&session_url);
         // On a network we're attached to (an IPv6 global address of the home
-        // network included), the stream stays local.
-        let streaming_remotely =
-            remote_ip.is_some_and(|ip| !is_private_address(ip) && !netif::on_link(ip, &netif::local_addresses()));
+        // network included), the stream stays local. A VPN also leads to
+        // private addresses, but its packets are smaller and cross the internet.
+        let locals = netif::local_addresses();
+        let streaming_remotely = remote_ip.is_some_and(|ip| {
+            hostaddr::in_vpn_range(ip)
+                || (!is_private_address(ip) && !netif::on_link(ip, &locals))
+                || netif::through_tunnel(ip, &locals)
+        });
 
         let preferred = match self.settings.codec {
             CodecPreference::Auto => None,
@@ -649,7 +722,14 @@ impl LaunchedSession {
                 _ => self.request.hdr || !f.ten_bit,
             })
             .collect();
-        video_formats.sort_by_key(|f| (!f.ten_bit, preferred.is_some_and(|codec| f.codec != codec)));
+        // Ten bits cost more to copy and decode, and an SDR stream gains little.
+        let ten_bit_first = !self.host_streams_sdr();
+        video_formats.sort_by_key(|f| {
+            (
+                f.ten_bit != ten_bit_first,
+                preferred.is_some_and(|codec| f.codec != codec),
+            )
+        });
         if video_formats.is_empty() {
             return Err(CoreError::Invalid("the decoder supports no usable video format".into()));
         }
@@ -719,6 +799,9 @@ fn check_prepare_limits(limits: &hestia_api::Limits, s: &StreamSettings) -> std:
             s.width, s.height, limits.max_width, limits.max_height
         ));
     }
+    if limits.max_fps > 0 && s.fps > limits.max_fps {
+        return Err(format!("{} fps is above the host's limit of {}", s.fps, limits.max_fps));
+    }
     if !limits.supported_fps.is_empty() && !limits.supported_fps.contains(&s.fps) {
         let list: Vec<String> = limits.supported_fps.iter().map(u32::to_string).collect();
         return Err(format!(
@@ -742,6 +825,20 @@ fn prepare_bitrate_kbps(s: &StreamSettings) -> u32 {
         0 => StreamSettings::suggested_bitrate_kbps(s.width, s.height, s.fps),
         kbps => kbps,
     }
+}
+
+/// The rate a bandwidth test measures up to. Zero is the adaptive bitrate; it
+/// stands for the usual rate of the configured mode. `cap_kbps` is the ceiling
+/// for metered networks, zero for none.
+fn probe_rate_kbps(s: &StreamSettings, bitrate_kbps: u32, cap_kbps: u32) -> u32 {
+    use hestia_stream::media_probe::{MAX_RATE_KBPS, MIN_RATE_KBPS};
+
+    let wanted = match bitrate_kbps {
+        0 => StreamSettings::suggested_bitrate_kbps(s.width, s.height, s.fps),
+        kbps => kbps,
+    };
+    let allowed = if cap_kbps == 0 { wanted } else { wanted.min(cap_kbps) };
+    allowed.clamp(MIN_RATE_KBPS, MAX_RATE_KBPS)
 }
 
 /// Facts about this device that go into Hermes' session preparation.
@@ -782,10 +879,6 @@ pub struct HestiaClient {
     identity: Arc<ClientIdentity>,
     hosts: Mutex<Vec<HostRecord>>,
     settings: Mutex<StreamSettings>,
-    /// TLS tickets per host, kept for the life of the pin: hosts are polled
-    /// repeatedly (serverinfo, clipboard) through fresh clients, and without a
-    /// shared cache every one of those requests runs a full mTLS handshake.
-    tls_sessions: Mutex<HashMap<String, (Vec<u8>, TlsSessions)>>,
 }
 
 fn now_secs() -> u64 {
@@ -824,7 +917,6 @@ impl HestiaClient {
             identity: Arc::new(identity),
             hosts: Mutex::new(hosts),
             settings: Mutex::new(settings),
-            tls_sessions: Mutex::new(HashMap::new()),
         })
     }
 
@@ -861,6 +953,32 @@ impl HestiaClient {
             warn!("ignoring unreadable debug options: {e}");
             DebugOptions::default()
         })
+    }
+
+    /// The codec benchmark kept for `key`, unless it is too old or unreadable.
+    pub fn codec_check(&self, key: &str) -> Option<CodecCheck> {
+        self.store.load_codec_check(key, now_secs()).unwrap_or_else(|e| {
+            warn!("ignoring unreadable codec benchmarks: {e}");
+            None
+        })
+    }
+
+    pub fn keep_codec_check(&self, key: String, order: Vec<String>, summary: String) {
+        let check = CodecCheck {
+            key,
+            order,
+            summary,
+            measured_at: now_secs(),
+        };
+        if let Err(e) = self.store.save_codec_check(check) {
+            warn!("could not keep the codec benchmark: {e}");
+        }
+    }
+
+    pub fn forget_codec_checks(&self) {
+        if let Err(e) = self.store.clear_codec_checks() {
+            warn!("could not remove the kept codec benchmarks: {e}");
+        }
     }
 
     pub fn set_debug_options(&self, options: DebugOptions) -> Result<()> {
@@ -1010,26 +1128,39 @@ impl HestiaClient {
     }
 
     fn update_hosts<R>(&self, f: impl FnOnce(&mut Vec<HostRecord>) -> R) -> Result<R> {
+        self.change_hosts(|hosts| Ok(f(hosts)))
+    }
+
+    /// Changes the list only once it is saved. The app and the command-line
+    /// tool share it, so what the other one saved meanwhile stays.
+    fn change_hosts<R>(&self, f: impl FnOnce(&mut Vec<HostRecord>) -> Result<R>) -> Result<R> {
         let mut hosts = self.lock_hosts();
+        // Android has no such lock, nor another Hestia with these files.
+        let _turn = self.store.lock_hosts();
+        match self.store.saved_hosts() {
+            // Taken over even if `f` fails, or it would fail the same way again.
+            Ok(Some(saved)) => *hosts = saved,
+            Ok(None) => {}
+            Err(e) => warn!("replacing an unreadable host list: {e}"),
+        }
         let mut updated = hosts.clone();
-        let result = f(&mut updated);
-        self.store.save_hosts(&updated)?;
-        *hosts = updated;
+        let result = f(&mut updated)?;
+        if updated != *hosts {
+            self.store.save_hosts(&updated)?;
+            *hosts = updated;
+        }
         Ok(result)
     }
 
     /// Changes host `id` only after the updated list is saved.
     fn update_host<R>(&self, id: &str, f: impl FnOnce(&mut HostRecord) -> Result<R>) -> Result<R> {
-        let mut hosts = self.lock_hosts();
-        let mut updated = hosts.clone();
-        let host = updated
-            .iter_mut()
-            .find(|h| h.id == id)
-            .ok_or_else(|| CoreError::UnknownHost(id.to_owned()))?;
-        let result = f(host)?;
-        self.store.save_hosts(&updated)?;
-        *hosts = updated;
-        Ok(result)
+        self.change_hosts(|hosts| {
+            let host = hosts
+                .iter_mut()
+                .find(|h| h.id == id)
+                .ok_or_else(|| CoreError::UnknownHost(id.to_owned()))?;
+            f(host)
+        })
     }
 
     /// Adds a host by address (`192.168.0.10`, `pc.local:47989`, `[fe80::1]:47989`)
@@ -1037,7 +1168,10 @@ impl HestiaClient {
     pub fn add_manual(&self, address: &str) -> Result<HostSnapshot> {
         let (host, port) = address::parse(address)?;
         let id = self.save_manual_address(HostAddress::new(host, port))?;
-        let snapshot = self.refresh(&id)?;
+        let mut snapshot = self.refresh(&id)?;
+        if let Some(other) = snapshot.answered_by.take() {
+            snapshot = self.refresh(&other)?;
+        }
         if !snapshot.online {
             // Keep it so the user can retry, but report the failure.
             return Err(CoreError::Invalid(
@@ -1050,14 +1184,21 @@ impl HestiaClient {
     fn save_manual_address(&self, typed: HostAddress) -> Result<String> {
         // An address we already know: check that host. A new one gets its own
         // record until the host answers; if it turns out to be a host we know
-        // (its Tailscale address, a new DHCP lease…), `refresh` merges the two
-        // and the pairing carries over.
+        // (its Tailscale address, a new DHCP lease, another port…), `refresh`
+        // merges the two and the pairing carries over. A known address with
+        // another port is new too: it may be a second host on the same PC.
+        // Only one typed before that never answered takes the new port.
         self.update_hosts(|hosts| {
-            if let Some(host) = hosts.iter_mut().find(|host| host.knows(&typed.address)) {
+            let known = hosts.iter().position(|h| h.knows_exactly(&typed)).or_else(|| {
+                hosts
+                    .iter()
+                    .position(|h| h.manual && !h.has_unique_id() && h.knows(&typed.address))
+            });
+            if let Some(host) = known.map(|index| &mut hosts[index]) {
                 host.remember_address(typed);
                 return host.id.clone();
             }
-            let id = format!("{PENDING_PREFIX}{}:{}", typed.address, typed.http_port);
+            let id = pending_id(hosts, &typed);
             hosts.push(HostRecord {
                 id: id.clone(),
                 name: typed.address.clone(),
@@ -1073,7 +1214,10 @@ impl HestiaClient {
 
     /// Records a host seen via mDNS: a new record, or its addresses added to
     /// the matching one (they are all tried on the next check, so a new DHCP
-    /// lease doesn't lose the pairing).
+    /// lease doesn't lose the pairing). A known address or name with another
+    /// port gets its own record until it answers: only its unique id tells a
+    /// host that changed its port, which `refresh` merges, from a second one
+    /// on the same PC.
     pub fn note_discovered(&self, found: &DiscoveredHost) -> Result<DiscoveryNote> {
         let addresses: Vec<HostAddress> = found
             .addresses
@@ -1088,10 +1232,22 @@ impl HestiaClient {
             )));
         };
         self.update_hosts(|hosts| {
-            if let Some(h) = hosts
-                .iter_mut()
-                .find(|h| addresses.iter().any(|a| h.knows(&a.address)) || (!h.name.is_empty() && h.name == found.name))
-            {
+            // mDNS names come in lowercase, a host's own as it writes them.
+            let named = |h: &HostRecord| h.name.eq_ignore_ascii_case(&found.name);
+            let at_new_address = |h: &HostRecord| {
+                !h.name.is_empty()
+                    && named(h)
+                    && h.known_addresses().iter().any(|a| a.http_port == found.port)
+                    && !addresses.iter().any(|a| h.knows(&a.address))
+            };
+            let known = |h: &HostRecord| addresses.iter().any(|a| h.knows_exactly(a));
+            let index = hosts
+                .iter()
+                // Two systems on one PC share its addresses.
+                .position(|h| named(h) && known(h))
+                .or_else(|| hosts.iter().position(known))
+                .or_else(|| hosts.iter().position(at_new_address));
+            if let Some(h) = index.map(|index| &mut hosts[index]) {
                 let mut learned = false;
                 for a in &addresses {
                     learned |= h.remember_address(a.clone());
@@ -1102,7 +1258,7 @@ impl HestiaClient {
                 };
             }
             let record = HostRecord {
-                id: format!("{PENDING_PREFIX}{}:{}", primary.address, primary.http_port),
+                id: pending_id(hosts, &primary),
                 name: found.name.clone(),
                 address: primary.address.clone(),
                 http_port: primary.http_port,
@@ -1200,12 +1356,7 @@ impl HestiaClient {
     /// Forgets a host locally (the host keeps its own paired-client entry
     /// until removed in its web UI).
     pub fn forget(&self, id: &str) -> Result<()> {
-        let mut hosts = self.lock_hosts();
-        let mut saved = hosts.clone();
-        saved.retain(|h| h.id != id);
-        self.store.save_hosts(&saved)?;
-        *hosts = saved;
-        Ok(())
+        self.update_hosts(|hosts| hosts.retain(|h| h.id != id))
     }
 
     /// A ready-to-use GameStream client for a host, at the address in use.
@@ -1217,30 +1368,13 @@ impl HestiaClient {
         NvHttpClient::new(address.address.clone(), address.http_port, self.identity.clone())
             .with_https_port(record.https_port)
             .with_server_cert(record.server_cert_der())
-            .with_session_store(self.tls_sessions(record))
-    }
-
-    /// The ticket cache for a host, valid while its pinned certificate is the
-    /// same. Re-pairing starts a new one, so an old ticket can't resume a
-    /// connection to a host that changed its certificate.
-    fn tls_sessions(&self, record: &HostRecord) -> TlsSessions {
-        let Some(cert) = record.server_cert_der() else {
-            return hestia_nvhttp::tls::session_cache();
-        };
-        let mut cache = self.tls_sessions.lock().unwrap_or_else(|e| e.into_inner());
-        let entry = cache
-            .entry(record.id.clone())
-            .or_insert_with(|| (cert.clone(), hestia_nvhttp::tls::session_cache()));
-        if entry.0 != cert {
-            *entry = (cert.clone(), hestia_nvhttp::tls::session_cache());
-        }
-        entry.1.clone()
     }
 
     /// Asks every known address of the host for `/serverinfo` at once and
     /// keeps the best answer (see [`hostaddr::pick`]): the LAN when we're on
-    /// it, the VPN or the internet otherwise.
-    fn probe(&self, record: &HostRecord) -> Probe {
+    /// it, the VPN or the internet otherwise. With `within`, addresses that
+    /// have not answered by then don't count.
+    fn probe(&self, record: &HostRecord, within: Option<Duration>) -> Probe {
         let candidates = record.known_addresses();
         let pinned = record.is_paired();
         // Unique ids of the other hosts we know: an address answering with one
@@ -1293,7 +1427,7 @@ impl HestiaClient {
         let mut answers: Vec<(hostaddr::Answer, NvHttpClient, ServerInfo)> = Vec::new();
         let mut errors: Vec<(usize, String)> = Vec::new();
         let mut taken = Vec::new();
-        let mut deadline: Option<Instant> = None;
+        let mut deadline = within.map(|limit| Instant::now() + limit);
         loop {
             let message = match deadline {
                 None => rx.recv().ok(),
@@ -1314,7 +1448,7 @@ impl HestiaClient {
                     "{} now answers as another known host ({}); forgetting it for {}",
                     address.address, info.hostname, record.name
                 );
-                taken.push(address.address.clone());
+                taken.push((address.clone(), info.unique_id));
                 continue;
             }
             let answer = hostaddr::Answer {
@@ -1326,7 +1460,8 @@ impl HestiaClient {
             };
             let ideal = answer.is_ideal(pinned, best);
             if answer.same_host {
-                deadline.get_or_insert_with(|| Instant::now() + PROBE_GRACE);
+                let grace = Instant::now() + PROBE_GRACE;
+                deadline = Some(deadline.map_or(grace, |limit| limit.min(grace)));
             }
             answers.push((answer, client, info));
             if ideal {
@@ -1335,21 +1470,27 @@ impl HestiaClient {
         }
 
         let picked = hostaddr::pick(&answers.iter().map(|(a, ..)| *a).collect::<Vec<_>>());
-        let answer = picked.map(|i| {
+        let mut stranger = None;
+        let answer = picked.and_then(|i| {
             let (answer, client, info) = answers.swap_remove(i);
             let address = candidates[answer.index].clone();
+            if pinned && !answer.same_host && !answer.verified {
+                stranger = Some((address, client.https_port(), info));
+                return None;
+            }
             if answer.index != 0 {
                 info!("{} answers at {} now", record.name, address.address);
             }
-            (address, client, info)
+            Some((address, client, info))
         });
+        let different =
+            |address: &HostAddress, name: &str| format!("{} now answers as a different host ({name})", address.address);
         let error = if answer.is_some() {
             None
+        } else if let Some((address, _, info)) = &stranger {
+            Some(different(address, &info.hostname))
         } else if let Some(other) = answers.first() {
-            Some(format!(
-                "{} now answers as a different host ({})",
-                candidates[other.0.index].address, other.2.hostname
-            ))
+            Some(different(&candidates[other.0.index], &other.2.hostname))
         } else {
             // The address in use says the most about why the host is offline.
             Some(
@@ -1360,27 +1501,35 @@ impl HestiaClient {
                     .unwrap_or_else(|| "host did not answer".into()),
             )
         };
-        Probe { answer, taken, error }
+        Probe {
+            answer,
+            taken,
+            stranger,
+            error,
+        }
     }
 
     /// Applies a probe only while the saved host is still at the address it
     /// used when the check started, including when none of its addresses answered.
     fn save_probe(&self, checked: &HostRecord, probe: &Probe) -> Result<HostRecord> {
-        let mut hosts = self.lock_hosts();
+        self.change_hosts(|hosts| Self::apply_probe(hosts, checked, probe))
+    }
+
+    fn apply_probe(hosts: &mut Vec<HostRecord>, checked: &HostRecord, probe: &Probe) -> Result<HostRecord> {
         let mut updated = hosts
             .iter()
             .find(|host| host.id == checked.id)
             .cloned()
             .ok_or_else(|| CoreError::UnknownHost(checked.id.clone()))?;
         if updated.known_addresses() != checked.known_addresses() {
-            return Err(CoreError::Invalid("host connections changed during the check".into()));
+            return Err(CoreError::HostChanged);
         }
-        if probe.answer.is_none() && probe.taken.is_empty() {
+        if probe.answer.is_none() && probe.taken.is_empty() && probe.stranger.is_none() {
             return Ok(updated);
         }
 
-        for taken in &probe.taken {
-            updated.forget_address(taken);
+        for (taken, _) in &probe.taken {
+            updated.forget_address(&taken.address);
         }
         if let Some((address, client, info)) = &probe.answer {
             updated.set_active(address.clone());
@@ -1396,10 +1545,22 @@ impl HestiaClient {
         }
 
         // A new address of a known host can merge into its paired record.
-        let mut saved = hosts.clone();
-        let updated = store_merged(&mut saved, &checked.id, updated);
-        self.store.save_hosts(&saved)?;
-        *hosts = saved;
+        let updated = store_merged(hosts, &checked.id, updated);
+        for (address, id) in &probe.taken {
+            if let Some(owner) = hosts.iter_mut().find(|h| h.id == *id && h.id != updated.id) {
+                owner.remember_address(HostAddress {
+                    label: None,
+                    ..address.clone()
+                });
+            }
+        }
+        if let Some((address, https_port, info)) = &probe.stranger {
+            info!(
+                "{} answers as another host ({}); keeping the pairing of {}",
+                address.address, info.hostname, updated.name
+            );
+            store_merged(hosts, "", HostRecord::at(address, *https_port, info));
+        }
         Ok(updated)
     }
 
@@ -1408,10 +1569,20 @@ impl HestiaClient {
     /// record (id, name, ports, the address in use...), merging it with
     /// another record of the same host.
     pub fn refresh(&self, id: &str) -> Result<HostSnapshot> {
-        let record = self.host(id)?;
-        let probe = self.probe(&record);
-        let record = self.save_probe(&record, &probe)?;
+        let mut record = self.host(id)?;
+        let mut probe = self.probe(&record, None);
+        let record = match self.save_probe(&record, &probe) {
+            // Discovery found another address meanwhile: that one may be the
+            // one that answers. Once is enough, the next check comes anyway.
+            Err(CoreError::HostChanged) => {
+                record = self.host(id)?;
+                probe = self.probe(&record, None);
+                self.save_probe(&record, &probe)?
+            }
+            saved => saved?,
+        };
         let Some((_, mut client, mut info)) = probe.answer else {
+            let answered_by = probe.stranger.map(|(.., info)| info.unique_id);
             return Ok(HostSnapshot {
                 paired: record.is_paired(),
                 record,
@@ -1420,6 +1591,7 @@ impl HestiaClient {
                 capabilities: None,
                 diagnostics: None,
                 error: probe.error,
+                answered_by: answered_by.or_else(|| probe.taken.pop().map(|(_, id)| id)),
             });
         };
 
@@ -1474,7 +1646,37 @@ impl HestiaClient {
             capabilities,
             diagnostics,
             error: None,
+            answered_by: None,
         })
+    }
+
+    /// Looks for a paired host at all its addresses after the one in use
+    /// failed, and uses the one that answers from now on. An answer that is
+    /// not paired with us is ignored: on another network, something else may
+    /// be at the old address. Quicker than [`refresh`](Self::refresh), and
+    /// nothing to do for a host with a single address.
+    pub fn find_address(&self, id: &str) -> Result<()> {
+        let record = self.host(id)?;
+        if !record.is_paired() || record.known_addresses().len() < 2 {
+            return Ok(());
+        }
+        let probe = self.probe(&record, Some(FIND_ADDRESS_LIMIT));
+        if matches!(&probe.answer, Some((_, _, info)) if info.paired && info.secure_error.is_none()) {
+            self.save_probe(&record, &probe)?;
+        }
+        Ok(())
+    }
+
+    /// Whether the host refuses our certificate now. A host that doesn't
+    /// answer within a second or two says nothing about it.
+    pub fn pairing_refused(&self, id: &str) -> bool {
+        let Ok(record) = self.host(id) else { return false };
+        let mut client = self.nvhttp(&record);
+        client.set_timeout(Duration::from_secs(1));
+        record.is_paired()
+            && client
+                .server_info()
+                .is_ok_and(|info| !info.paired && info.secure_error.is_none())
     }
 
     // ------------------------------------------------------------------
@@ -1502,6 +1704,13 @@ impl HestiaClient {
                 let Some(mut paired) = hosts.iter().find(|h| h.id == host_id).cloned() else {
                     return host_id.clone();
                 };
+                let another = !info.unique_id.is_empty() && info.unique_id != host_id;
+                let mut old_id = host_id.as_str();
+                if another && paired.is_paired() && paired.has_unique_id() {
+                    // Not the host we have a pairing with, which stays.
+                    paired = HostRecord::at(&paired.active_address(), https_port, &info);
+                    old_id = "";
+                }
                 paired.server_cert_pem = Some(cert_pem);
                 paired.https_port = https_port;
                 if !info.unique_id.is_empty() {
@@ -1512,7 +1721,7 @@ impl HestiaClient {
                 }
                 // Another record of the same host (an older pairing, another
                 // address of it) merges in; this pairing wins.
-                store_merged(hosts, &host_id, paired).id
+                store_merged(hosts, old_id, paired).id
             })?;
         }
         Ok((outcome, final_id))
@@ -1551,15 +1760,18 @@ impl HestiaClient {
     }
 
     /// Measure the paired host’s UDP media path without launching an app.
+    /// `bitrate_kbps` is zero for the adaptive bitrate, `cap_kbps` is zero for
+    /// a network without a ceiling.
     pub fn test_media_route(
         &self,
         id: &str,
         bitrate_kbps: u32,
+        cap_kbps: u32,
         packet_size: u32,
     ) -> Result<hestia_stream::media_probe::ProbeReport> {
-        use hestia_stream::media_probe::{self, MAX_RATE_KBPS, MIN_RATE_KBPS};
+        use hestia_stream::media_probe;
 
-        let tested_kbps = bitrate_kbps.clamp(MIN_RATE_KBPS, MAX_RATE_KBPS);
+        let tested_kbps = probe_rate_kbps(&self.settings_for_host(id).0, bitrate_kbps, cap_kbps);
         let (peer, offer) = self
             .with_api(id, |api| api.start_media_probe(tested_kbps, packet_size))?
             .map_err(|e| CoreError::Invalid(format!("could not start bandwidth test: {e}")))?;
@@ -1628,7 +1840,8 @@ impl HestiaClient {
     /// [`launch_with_video`](Self::launch_with_video) that waits only
     /// `answer_within` for the host to start or resume the app. Below
     /// [`LAUNCH_TIMEOUT`] the caller also asks again itself, so a host busy
-    /// with an earlier launch is an error right away.
+    /// with an earlier launch is an error right away. `select` also says which
+    /// media offer to ask the host for.
     pub fn launch_with_video_within<T>(
         &self,
         id: &str,
@@ -1636,17 +1849,9 @@ impl HestiaClient {
         device: &DeviceInfo,
         wanted: &dyn Fn() -> bool,
         answer_within: Duration,
-        select: impl FnOnce(&ServerInfo) -> Result<(StreamSettings, T)>,
+        select: impl FnOnce(&ServerInfo) -> Result<(StreamSettings, MediaMirrorRequest, T)>,
     ) -> Result<(LaunchedSession, T)> {
-        self.launch_within(
-            id,
-            app_id,
-            device,
-            MediaMirrorRequest::Off,
-            wanted,
-            answer_within,
-            select,
-        )
+        self.launch_within(id, app_id, device, wanted, answer_within, select)
     }
 
     /// Opt in to an experimental mirrored media offer for this launch only.
@@ -1704,7 +1909,9 @@ impl HestiaClient {
         .map(|(session, ())| session)
     }
 
-    fn launch_with_video_options<T>(
+    /// [`launch_with_video`](Self::launch_with_video) that can also ask for
+    /// an experimental mirrored media offer.
+    pub fn launch_with_video_options<T>(
         &self,
         id: &str,
         app_id: u32,
@@ -1713,7 +1920,10 @@ impl HestiaClient {
         wanted: &dyn Fn() -> bool,
         select: impl FnOnce(&ServerInfo) -> Result<(StreamSettings, T)>,
     ) -> Result<(LaunchedSession, T)> {
-        self.launch_within(id, app_id, device, media_mirror, wanted, LAUNCH_TIMEOUT, select)
+        self.launch_within(id, app_id, device, wanted, LAUNCH_TIMEOUT, |info| {
+            let (settings, video) = select(info)?;
+            Ok((settings, media_mirror, video))
+        })
     }
 
     fn launch_within<T>(
@@ -1721,10 +1931,9 @@ impl HestiaClient {
         id: &str,
         app_id: u32,
         device: &DeviceInfo,
-        media_mirror: MediaMirrorRequest,
         wanted: &dyn Fn() -> bool,
         answer_within: Duration,
-        select: impl FnOnce(&ServerInfo) -> Result<(StreamSettings, T)>,
+        select: impl FnOnce(&ServerInfo) -> Result<(StreamSettings, MediaMirrorRequest, T)>,
     ) -> Result<(LaunchedSession, T)> {
         let record = self.host(id)?;
         if !record.is_paired() {
@@ -1754,7 +1963,7 @@ impl HestiaClient {
             ));
         }
 
-        let (settings, video) = select(&server_info)?;
+        let (settings, media_mirror, video) = select(&server_info)?;
         if settings.codec == CodecPreference::PyroWave {
             if settings.video_range.is_hdr() && !server_info.pyrowave_hdr10 {
                 return Err(CoreError::Invalid(
@@ -1817,6 +2026,12 @@ impl HestiaClient {
             }
         })?;
         if let Err(why) = strict_gpu_only_confirmed(request.strict_gpu_only, response.strict_gpu_only) {
+            // Not one that ran before: it may hold a game.
+            if !response.resumed
+                && let Err(e) = client.quit_app()
+            {
+                warn!("the app just started keeps running on {}: {e}", record.name);
+            }
             if prepared.is_some() {
                 release_hermes_session(&client);
             }
@@ -1860,7 +2075,7 @@ impl HestiaClient {
         let hdr = settings.video_range.is_hdr() && features.hdr_mode_control;
         let request = SessionPrepareRequest {
             client: ClientDescription {
-                name: "Hestia RS".into(),
+                name: "Hestia".into(),
                 version: env!("CARGO_PKG_VERSION").into(),
                 platform: hermes_platform(device.platform).into(),
                 display_width: device.display_width,
@@ -2082,6 +2297,11 @@ mod tests {
         assert_eq!(check_prepare_limits(&limits, &s), Ok(()));
         s.fps = 144;
         assert!(check_prepare_limits(&limits, &s).unwrap_err().contains("144 fps"));
+        s.fps = 360;
+        assert_eq!(
+            check_prepare_limits(&limits, &s),
+            Err("360 fps is above the host's limit of 240".into())
+        );
         s.fps = 60;
         s.width = 8000;
         assert!(check_prepare_limits(&limits, &s).is_err());
@@ -2098,6 +2318,24 @@ mod tests {
         s.bitrate_kbps = 0; // adaptive
         (s.width, s.height, s.fps) = (1920, 1080, 60);
         assert_eq!(prepare_bitrate_kbps(&s), 20_000);
+    }
+
+    #[test]
+    fn the_bandwidth_test_measures_a_real_rate_on_auto() {
+        let s = StreamSettings {
+            width: 1920,
+            height: 1080,
+            fps: 60,
+            ..Default::default()
+        };
+        assert_eq!(probe_rate_kbps(&s, 0, 0), 20_000);
+        // Not more on mobile data than the user allows there.
+        assert_eq!(probe_rate_kbps(&s, 0, 2_500), 2_500);
+        assert_eq!(probe_rate_kbps(&s, 0, 50_000), 20_000);
+        // A fixed rate is tested as it is, within the limits of the test.
+        assert_eq!(probe_rate_kbps(&s, 35_000, 0), 35_000);
+        assert_eq!(probe_rate_kbps(&s, 500, 0), 1_000);
+        assert_eq!(probe_rate_kbps(&s, 150_000, 0), 100_000);
     }
     use hestia_stream::{StreamConfig, VideoCodec, VideoFormat};
 
@@ -2213,7 +2451,8 @@ mod tests {
 
     #[test]
     fn stream_config_from_launch() {
-        let s = session("rtspenc://192.168.1.20:48010", CodecPreference::Auto);
+        // This machine: a VPN may lead to any other private address.
+        let s = session("rtspenc://127.0.0.1:48010", CodecPreference::Auto);
         let c = s.stream_config(&[HEVC10, HEVC, H264]).unwrap();
         assert!(c.session_url.encrypted);
         assert_eq!((c.width, c.height, c.fps, c.bitrate_kbps), (1280, 720, 120, 15_000));
@@ -2224,6 +2463,19 @@ mod tests {
         assert_eq!(c.packet_size, StreamConfig::LAN_PACKET_SIZE);
         // No HDR requested: 10-bit formats are not offered.
         assert_eq!(c.video_formats, vec![HEVC, H264]);
+    }
+
+    #[test]
+    fn the_route_decides_whether_a_private_address_is_remote() {
+        // What the route is depends on the machine that runs this.
+        for (ip, host) in [("192.168.1.20", "192.168.1.20"), ("fd00::5", "[fd00::5]")] {
+            let tunnel = netif::through_tunnel(ip.parse().unwrap(), &netif::local_addresses());
+            let c = session(&format!("rtspenc://{host}:48010"), CodecPreference::Auto)
+                .stream_config(&[H264])
+                .unwrap();
+            assert_eq!(c.streaming_remotely, tunnel, "{ip}");
+            assert_eq!(c.packet_size == StreamConfig::WAN_PACKET_SIZE, tunnel, "{ip}");
+        }
     }
 
     #[test]
@@ -2240,6 +2492,39 @@ mod tests {
             let config = launched.stream_config(&[av1, H264, HEVC, HEVC10]).unwrap();
             assert_eq!(config.video_formats, [HEVC10, av1, H264, HEVC]);
         }
+    }
+
+    #[test]
+    fn an_hdr_launch_the_host_streams_in_sdr_offers_eight_bit_first() {
+        let av1 = VideoFormat {
+            codec: VideoCodec::Av1,
+            ..HEVC
+        };
+        let av1_10 = VideoFormat { ten_bit: true, ..av1 };
+        let offered = |codec, hdr, formats: &[VideoFormat]| {
+            let mut launched = session("", codec);
+            launched.request.hdr = true;
+            launched.prepared = Some(SessionPrepareResponse {
+                virtual_display: hestia_api::PreparedDisplay {
+                    hdr,
+                    ..Default::default()
+                },
+                ..Default::default()
+            });
+            launched.stream_config(formats).unwrap().video_formats
+        };
+        let formats = [HEVC10, HEVC, av1_10, av1, H264];
+        assert_eq!(
+            offered(CodecPreference::Auto, false, &formats),
+            [HEVC, av1, H264, HEVC10, av1_10]
+        );
+        assert_eq!(
+            offered(CodecPreference::Av1, false, &formats),
+            [av1, HEVC, H264, av1_10, HEVC10]
+        );
+        // The host streams HDR after all, or the decoder has nothing else.
+        assert_eq!(offered(CodecPreference::Auto, true, &formats)[0], HEVC10);
+        assert_eq!(offered(CodecPreference::Auto, false, &[HEVC10]), [HEVC10]);
     }
 
     #[test]
@@ -2302,6 +2587,14 @@ mod tests {
         );
 
         assert!(session("", CodecPreference::Auto).stream_config(&[HEVC10]).is_err());
+
+        // Through Tailscale the packets go into a tunnel, by IPv4 or IPv6.
+        for host in ["100.101.102.103", "[fd7a:115c:a1e0::5]"] {
+            let c = session(&format!("rtsp://{host}:48010"), CodecPreference::Auto)
+                .stream_config(&[H264])
+                .unwrap();
+            assert_eq!(c.packet_size, StreamConfig::WAN_PACKET_SIZE, "{host}");
+        }
     }
 
     #[test]
@@ -2321,7 +2614,7 @@ mod tests {
         add_stream_config_to_report(&c, "test", &mut r);
         assert!(
             r.render()
-                .contains("203.0.113.9:48010 (host sent rtspenc://192.168.1.20:48010)"),
+                .contains("[public IPv4 1]:48010 (host sent rtspenc://192.168.1.20:48010)"),
             "{}",
             r.render()
         );
@@ -2434,6 +2727,102 @@ mod host_records {
     }
 
     #[test]
+    fn two_programs_can_change_the_host_list() {
+        let dir = test_dir("shared-hosts");
+        Store::open(&dir)
+            .unwrap()
+            .save_hosts(&[host("A", "192.168.0.10"), host("B", "192.168.0.11")])
+            .unwrap();
+        let app = HestiaClient::open(&dir).unwrap();
+        let tool = HestiaClient::open(&dir).unwrap();
+        tool.update_host("A", |host| {
+            host.server_cert_pem = Some("paired".into());
+            Ok(())
+        })
+        .unwrap();
+        tool.forget("B").unwrap();
+        app.edit_host_details("A", "Den", "", "").unwrap();
+        let saved = HestiaClient::open(&dir).unwrap().hosts();
+        assert_eq!(saved, app.hosts());
+        assert_eq!(saved.len(), 1);
+        assert!(saved[0].is_paired());
+        assert_eq!(saved[0].display_name(), "Den");
+
+        // Both at the same time.
+        std::thread::scope(|scope| {
+            for (name, client) in [("app", &app), ("tool", &tool)] {
+                scope.spawn(move || {
+                    for i in 0..50 {
+                        client
+                            .save_profile("A", &format!("{name} {i}"), &StreamSettings::default())
+                            .unwrap();
+                    }
+                });
+            }
+        });
+        assert_eq!(Store::open(&dir).unwrap().load_hosts().unwrap()[0].profiles.len(), 100);
+        std::fs::remove_dir_all(&dir).unwrap();
+    }
+
+    #[test]
+    fn a_check_follows_what_the_other_program_saved() {
+        let dir = test_dir("shared-check");
+        // Nothing answers on these ports.
+        let at = |port| HostAddress::new("127.0.0.1", port);
+        let mut saved = host("A", "127.0.0.1");
+        saved.http_port = 1;
+        Store::open(&dir).unwrap().save_hosts(&[saved]).unwrap();
+        let app = HestiaClient::open(&dir).unwrap();
+        let tool = HestiaClient::open(&dir).unwrap();
+        tool.update_host("A", |host| {
+            host.http_port = 2;
+            Ok(())
+        })
+        .unwrap();
+        assert_eq!(app.host("A").unwrap().known_addresses(), [at(1)]);
+        assert!(!app.refresh("A").unwrap().online);
+        assert_eq!(app.host("A").unwrap().known_addresses(), [at(2)]);
+
+        tool.forget("A").unwrap();
+        assert!(matches!(app.refresh("A"), Err(CoreError::UnknownHost(_))));
+        assert!(app.hosts().is_empty());
+        std::fs::remove_dir_all(&dir).unwrap();
+    }
+
+    #[test]
+    fn a_choice_from_a_newer_version_does_not_lose_the_hosts() {
+        let dir = test_dir("newer-hosts");
+        let settings = StreamSettings {
+            fps: 120,
+            codec: CodecPreference::Hevc,
+            ..StreamSettings::default()
+        };
+        let mut saved = host("A", "192.168.0.10");
+        saved.server_cert_pem = Some("paired".into());
+        saved.default_profile = Some(profiles::StreamProfile::from_settings("", &settings));
+        saved.profiles = vec![profiles::StreamProfile::from_settings("TV", &settings)];
+        let store = Store::open(&dir).unwrap();
+        store.save_hosts(&[saved]).unwrap();
+        let path = dir.join("hosts.json");
+        let mut json: serde_json::Value = serde_json::from_slice(&std::fs::read(&path).unwrap()).unwrap();
+        for profile in ["/hosts/0/default_profile", "/hosts/0/profiles/0"] {
+            let profile = json.pointer_mut(profile).unwrap();
+            for choice in ["codec", "preset", "audio", "video_range", "launch_mode"] {
+                assert!(profile[choice].is_string(), "{choice}");
+                profile[choice] = "from-the-future".into();
+            }
+        }
+        std::fs::write(&path, json.to_string()).unwrap();
+
+        let client = HestiaClient::open(&dir).unwrap();
+        assert!(client.host("A").unwrap().is_paired());
+        let (settings, _) = client.settings_for_host("A");
+        assert_eq!((settings.fps, settings.codec), (120, CodecPreference::default()));
+        assert_eq!(client.profiles("A").unwrap()[0].video_range, VideoRange::default());
+        std::fs::remove_dir_all(&dir).unwrap();
+    }
+
+    #[test]
     fn profiles_names_and_addresses_belong_to_their_host() {
         let dir = test_dir("host-profiles");
         Store::open(&dir)
@@ -2540,6 +2929,200 @@ mod host_records {
     }
 
     #[test]
+    fn finding_the_address_is_short_and_ignores_an_unpaired_answer() {
+        use std::io::{Read, Write};
+        use std::net::TcpListener;
+
+        let dir = test_dir("find-address");
+        // The address in use now belongs to another machine: it answers over
+        // plain HTTP, with another id. The second one never answers.
+        let other = TcpListener::bind(("127.0.0.1", 0)).unwrap();
+        let silent = TcpListener::bind(("127.0.0.2", 0)).unwrap();
+        let mut saved = host("A", "127.0.0.1");
+        saved.http_port = other.local_addr().unwrap().port();
+        saved.addresses = vec![
+            HostAddress::new("127.0.0.1", saved.http_port),
+            HostAddress::new("127.0.0.2", silent.local_addr().unwrap().port()),
+        ];
+        saved.https_port = silent.local_addr().unwrap().port();
+        let core = HestiaClient::open(&dir).unwrap();
+        saved.server_cert_pem = Some(core.identity.cert_pem());
+        core.update_hosts(|hosts| hosts.push(saved.clone())).unwrap();
+        let https_port = saved.https_port;
+        std::thread::spawn(move || {
+            for mut socket in other.incoming().flatten() {
+                let _ = socket.read(&mut [0; 4096]);
+                let body = format!(
+                    "<root status_code=\"200\"><uniqueid>B</uniqueid><HttpsPort>{https_port}</HttpsPort>\
+                     <PairStatus>0</PairStatus></root>"
+                );
+                let _ = write!(
+                    socket,
+                    "HTTP/1.1 200 OK\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
+                    body.len()
+                );
+            }
+        });
+
+        let start = Instant::now();
+        core.find_address("A").unwrap();
+        assert!(start.elapsed() < FIND_ADDRESS_LIMIT * 2);
+        assert_eq!(core.hosts(), std::slice::from_ref(&saved));
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// Answers like a host, over plain HTTP only: no HTTPS port to verify it.
+    /// `id` is its unique id, empty while it is off.
+    fn fake_host(id: &Arc<Mutex<String>>) -> u16 {
+        use std::io::{Read, Write};
+        let listener = std::net::TcpListener::bind(("127.0.0.1", 0)).unwrap();
+        let port = listener.local_addr().unwrap().port();
+        let id = id.clone();
+        std::thread::spawn(move || {
+            for mut socket in listener.incoming().flatten() {
+                let id = id.lock().unwrap().clone();
+                if id.is_empty() {
+                    continue;
+                }
+                let _ = socket.read(&mut [0; 4096]);
+                let body = format!(
+                    "<root status_code=\"200\"><hostname>{}</hostname><uniqueid>{id}</uniqueid>\
+                     <HttpsPort>1</HttpsPort><PairStatus>0</PairStatus></root>",
+                    id.to_lowercase()
+                );
+                let _ = write!(
+                    socket,
+                    "HTTP/1.1 200 OK\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
+                    body.len()
+                );
+            }
+        });
+        port
+    }
+
+    #[test]
+    fn two_systems_on_one_pc_keep_a_pairing_each() {
+        let dir = test_dir("dual-boot");
+        let running = Arc::new(Mutex::new("LINUX".to_owned()));
+        let port = fake_host(&running);
+        let client = HestiaClient::open(&dir).unwrap();
+        let mut linux = host("LINUX", "127.0.0.1");
+        linux.http_port = port;
+        linux.name = "linux".into();
+        linux.server_cert_pem = Some(client.identity.cert_pem());
+        linux.remember_address(HostAddress::new("pc.invalid", port));
+        client.update_hosts(|hosts| hosts.push(linux.clone())).unwrap();
+        assert!(client.refresh("LINUX").unwrap().online);
+
+        // The other system starts, unknown so far.
+        *running.lock().unwrap() = "WINDOWS".into();
+        let snapshot = client.refresh("LINUX").unwrap();
+        assert!(!snapshot.online);
+        assert!(snapshot.error.unwrap().contains("different host (windows)"));
+        assert_eq!(snapshot.answered_by.as_deref(), Some("WINDOWS"));
+        let kept = client.host("LINUX").unwrap();
+        assert_eq!(kept.name, "linux");
+        assert_eq!(kept.server_cert_pem, linux.server_cert_pem);
+        let windows = client.refresh("WINDOWS").unwrap();
+        assert!(windows.online && !windows.paired);
+        assert_eq!(windows.record.name, "windows");
+        assert!(!windows.record.is_paired());
+        assert_eq!(client.hosts().len(), 2);
+
+        // Known by now: Linux gives the address up while it has another one.
+        let snapshot = client.refresh("LINUX").unwrap();
+        assert_eq!(snapshot.answered_by.as_deref(), Some("WINDOWS"));
+        assert!(!client.host("LINUX").unwrap().knows("127.0.0.1"));
+
+        // Back in Linux, asking the other one is enough to find it again.
+        *running.lock().unwrap() = "LINUX".into();
+        let snapshot = client.refresh("WINDOWS").unwrap();
+        assert!(!snapshot.online);
+        assert_eq!(snapshot.answered_by.as_deref(), Some("LINUX"));
+        assert!(client.refresh("LINUX").unwrap().online);
+        assert!(client.host("LINUX").unwrap().is_paired());
+        // Adding the address by hand gives the one that is running.
+        let added = client.add_manual(&format!("127.0.0.1:{port}")).unwrap();
+        assert_eq!(added.record.id, "LINUX");
+        *running.lock().unwrap() = "WINDOWS".into();
+        let added = client.add_manual(&format!("127.0.0.1:{port}")).unwrap();
+        assert_eq!(added.record.id, "WINDOWS");
+        assert_eq!(client.hosts().len(), 2);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn a_name_in_capitals_tells_two_systems_on_one_pc_apart() {
+        let dir = test_dir("capitals");
+        let client = HestiaClient::open(&dir).unwrap();
+        let mut linux = host("LINUX", "192.168.0.10");
+        linux.name = "linux".into();
+        let mut windows = host("WINDOWS", "192.168.0.10");
+        windows.name = "DESKTOP-ABC".into();
+        client.update_hosts(|hosts| hosts.extend([linux, windows])).unwrap();
+        let note = client
+            .note_discovered(&DiscoveredHost {
+                name: "desktop-abc".into(),
+                hostname: "desktop-abc.local".into(),
+                addresses: vec!["192.168.0.10".parse().unwrap(), "192.168.0.11".parse().unwrap()],
+                port: DEFAULT_HTTP_PORT,
+            })
+            .unwrap();
+        assert_eq!(note.id, "WINDOWS");
+        assert!(client.host("WINDOWS").unwrap().knows("192.168.0.11"));
+        assert!(!client.host("LINUX").unwrap().knows("192.168.0.11"));
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn a_host_never_paired_with_takes_its_new_id() {
+        let dir = test_dir("reinstalled-unpaired");
+        let running = Arc::new(Mutex::new("NEW".to_owned()));
+        let client = HestiaClient::open(&dir).unwrap();
+        let mut old = host("OLD", "127.0.0.1");
+        old.http_port = fake_host(&running);
+        client.update_hosts(|hosts| hosts.push(old)).unwrap();
+        let snapshot = client.refresh("OLD").unwrap();
+        assert!(snapshot.online);
+        assert_eq!(snapshot.record.id, "NEW");
+        assert_eq!(client.hosts().len(), 1);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn an_address_found_during_a_check_is_asked_too() {
+        let dir = test_dir("found-during-check");
+        let running = Arc::new(Mutex::new("A".to_owned()));
+        let port = fake_host(&running);
+        // Its old address: something there takes the connection, says nothing
+        // until discovery has found the new one, and hangs up.
+        let old = std::net::TcpListener::bind(("127.0.0.2", port)).unwrap();
+        let client = Arc::new(HestiaClient::open(&dir).unwrap());
+        let mut saved = host("A", "127.0.0.2");
+        saved.http_port = port;
+        client.update_hosts(|hosts| hosts.push(saved)).unwrap();
+        let discovery = client.clone();
+        std::thread::spawn(move || {
+            let mut found = false;
+            for socket in old.incoming().flatten() {
+                if !std::mem::replace(&mut found, true) {
+                    discovery
+                        .update_host("A", |host| {
+                            host.remember_address(HostAddress::new("127.0.0.1", port));
+                            Ok(())
+                        })
+                        .unwrap();
+                }
+                drop(socket);
+            }
+        });
+        let snapshot = client.refresh("A").unwrap();
+        assert!(snapshot.online, "{:?}", snapshot.error);
+        assert_eq!(snapshot.record.address, "127.0.0.1");
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
     fn adding_connections_keeps_one_paired_host_after_reopening() {
         let dir = test_dir("paired-host-connections");
         let core = HestiaClient::open(&dir).unwrap();
@@ -2595,8 +3178,7 @@ mod host_records {
                     ..Default::default()
                 },
             )),
-            taken: vec![],
-            error: None,
+            ..Default::default()
         };
         let switched = core.save_probe(&saved, &probe).unwrap();
         assert_eq!(switched.id, host_id);
@@ -2634,6 +3216,108 @@ mod host_records {
     }
 
     #[test]
+    fn a_second_server_on_the_same_pc_keeps_its_own_record() {
+        let dir = test_dir("two-servers-one-address");
+        let store = Store::open(&dir).unwrap();
+        let mut first = host("FIRST", "192.168.0.10");
+        first.server_cert_pem = Some("CERT".into());
+        store.save_hosts(std::slice::from_ref(&first)).unwrap();
+        let client = HestiaClient::open(&dir).unwrap();
+        let second = HostAddress::new("192.168.0.10", 48489);
+
+        // The address and port we know is that host; another port isn't yet.
+        assert_eq!(client.save_manual_address(first.active_address()).unwrap(), "FIRST");
+        let id = client.save_manual_address(second.clone()).unwrap();
+        assert_ne!(id, "FIRST");
+        assert_eq!(client.host("FIRST").unwrap(), first);
+        assert_eq!(client.host(&id).unwrap().active_address(), second);
+
+        // It answered as a host of its own, on the same PC.
+        let mut pending = client.host(&id).unwrap();
+        pending.name = "cachy".into();
+        client
+            .update_hosts(|hosts| store_merged(hosts, &id, answered(&pending, "SECOND")))
+            .unwrap();
+        assert_eq!(client.hosts().len(), 2);
+        assert_eq!(client.save_manual_address(second.clone()).unwrap(), "SECOND");
+
+        // Both announce themselves by the PC's name.
+        let found = |ip: &str, port| DiscoveredHost {
+            name: "cachy".into(),
+            port,
+            hostname: "cachy.local".into(),
+            addresses: vec![ip.parse().unwrap()],
+        };
+        for (port, id) in [(48489, "SECOND"), (47989, "FIRST")] {
+            let note = client.note_discovered(&found("192.168.0.10", port)).unwrap();
+            assert_eq!((note.id.as_str(), note.learned_address), (id, false));
+        }
+        // The PC's new lease: each server is still told apart by its port.
+        for (port, id) in [(48489, "SECOND"), (47989, "FIRST")] {
+            let note = client.note_discovered(&found("192.168.0.11", port)).unwrap();
+            assert_eq!((note.id.as_str(), note.learned_address), (id, true));
+        }
+        let first = client.host("FIRST").unwrap();
+        assert!(first.is_paired());
+        assert_eq!(
+            first.known_addresses(),
+            [
+                HostAddress::new("192.168.0.10", 47989),
+                HostAddress::new("192.168.0.11", 47989)
+            ]
+        );
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn a_host_on_a_new_port_keeps_its_pairing_once_it_answers() {
+        let dir = test_dir("host-changed-port");
+        let mut paired = host("UUID", "192.168.0.10");
+        paired.server_cert_pem = Some("CERT".into());
+        Store::open(&dir)
+            .unwrap()
+            .save_hosts(std::slice::from_ref(&paired))
+            .unwrap();
+        let client = HestiaClient::open(&dir).unwrap();
+        let moved = HostAddress::new("192.168.0.10", 48000);
+
+        // No answer yet: the pairing and the port that worked are untouched.
+        let id = client.save_manual_address(moved.clone()).unwrap();
+        assert_eq!(client.host("UUID").unwrap(), paired);
+
+        let pending = client.host(&id).unwrap();
+        let merged = client
+            .update_hosts(|hosts| store_merged(hosts, &id, answered(&pending, "UUID")))
+            .unwrap();
+        assert_eq!(client.hosts(), std::slice::from_ref(&merged));
+        assert!(merged.is_paired());
+        assert_eq!(merged.known_addresses(), [moved]);
+
+        // A port mistyped before any answer is corrected, not kept beside it.
+        let typo = client
+            .save_manual_address(HostAddress::new("192.168.0.20", 4798))
+            .unwrap();
+        let retyped = HostAddress::new("192.168.0.20", DEFAULT_HTTP_PORT);
+        assert_eq!(client.save_manual_address(retyped.clone()).unwrap(), typo);
+        assert_eq!(client.host(&typo).unwrap().known_addresses(), [retyped]);
+
+        // A server does answer on the first port: it is another host, and
+        // forgetting one keeps the other.
+        let found = DiscoveredHost {
+            name: "other".into(),
+            port: 4798,
+            hostname: "other.local".into(),
+            addresses: vec!["192.168.0.20".parse().unwrap()],
+        };
+        let other = client.note_discovered(&found).unwrap().id;
+        assert_ne!(other, typo);
+        assert_eq!(client.note_discovered(&found).unwrap().id, other);
+        client.forget(&typo).unwrap();
+        assert_eq!(client.host(&other).unwrap().active_address().http_port, 4798);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
     fn failed_probe_does_not_change_an_edited_or_deleted_host() {
         let dir = test_dir("stale-host-probe");
         let store = Store::open(&dir).unwrap();
@@ -2643,16 +3327,16 @@ mod host_records {
         store.save_hosts(std::slice::from_ref(&old)).unwrap();
         let client = HestiaClient::open(&dir).unwrap();
         let probe = Probe {
-            answer: None,
-            taken: vec![new_address.into()],
+            taken: vec![(HostAddress::new(new_address, DEFAULT_HTTP_PORT), "B".into())],
             error: Some("host did not answer".into()),
+            ..Default::default()
         };
         client.edit_host_details("A", "Desk", new_address, "New LAN").unwrap();
         let edited = client.host("A").unwrap();
 
         // A probe that started before the connection was edited cannot
         // remove it from the newly saved list.
-        assert!(matches!(client.save_probe(&old, &probe), Err(CoreError::Invalid(_))));
+        assert!(matches!(client.save_probe(&old, &probe), Err(CoreError::HostChanged)));
         assert_eq!(client.host("A").unwrap(), edited);
         assert_eq!(store.load_hosts().unwrap(), std::slice::from_ref(&edited));
 

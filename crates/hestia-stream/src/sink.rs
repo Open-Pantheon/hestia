@@ -6,6 +6,8 @@ use std::fmt;
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
+use crate::media_route::OtherRoute;
+
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum VideoCodec {
     H264,
@@ -119,6 +121,10 @@ pub struct EncodedFrame {
     pub loss_detected_at: Option<Instant>,
     /// Host-side capture→send latency, when the host reports it.
     pub host_latency: Option<Duration>,
+    /// The host's time for this picture: the RTP timestamp, on a 90 kHz clock
+    /// that wraps. `None` when the host repeated the picture before it, which
+    /// only GameStream tells.
+    pub host_time: Option<u32>,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -160,6 +166,80 @@ impl fmt::Debug for KeyframeRequester {
     }
 }
 
+/// The GameStream tracks that the host does not send.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub struct PausedTracks {
+    pub video: bool,
+    pub audio: bool,
+}
+
+impl PausedTracks {
+    pub(crate) fn byte(self) -> u8 {
+        u8::from(self.video) | u8::from(self.audio) << 1
+    }
+}
+
+/// Lets the other route of a sink have the host pause its GameStream copy.
+#[derive(Clone)]
+pub struct MediaPause(Arc<dyn Fn(PausedTracks) + Send + Sync>);
+
+impl MediaPause {
+    pub fn new(f: impl Fn(PausedTracks) + Send + Sync + 'static) -> Self {
+        Self(Arc::new(f))
+    }
+
+    pub fn set(&self, tracks: PausedTracks) {
+        (self.0)(tracks)
+    }
+}
+
+/// A new offer of the other route: its UDP port, the longest time between two
+/// pictures of a still screen, and a ticket.
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub struct MediaOffer {
+    pub port: u16,
+    pub longest_gap: Duration,
+    pub ticket: [u8; 16],
+}
+
+impl fmt::Debug for MediaOffer {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("MediaOffer")
+            .field("port", &self.port)
+            .finish_non_exhaustive()
+    }
+}
+
+/// The host's latest answer, until the sink takes it.
+pub type MediaOfferAnswer = Arc<Mutex<Option<MediaOffer>>>;
+
+/// Lets the other route of a sink ask the host for a new offer.
+#[derive(Clone)]
+pub struct MediaOfferRequester {
+    ask: Arc<dyn Fn() + Send + Sync>,
+    answer: MediaOfferAnswer,
+}
+
+impl MediaOfferRequester {
+    /// The host's answers go to `answer`.
+    pub fn new(answer: MediaOfferAnswer, ask: impl Fn() + Send + Sync + 'static) -> Self {
+        Self {
+            ask: Arc::new(ask),
+            answer,
+        }
+    }
+
+    pub fn request(&self) {
+        self.answer();
+        (self.ask)()
+    }
+
+    /// The answer to the last request, once. The host may never give one.
+    pub fn answer(&self) -> Option<MediaOffer> {
+        self.answer.lock().unwrap_or_else(|p| p.into_inner()).take()
+    }
+}
+
 /// `submit` runs on the network receive thread: implementations must not
 /// block on decoding there (queue the frame and decode elsewhere).
 pub trait VideoSink: Send {
@@ -184,6 +264,15 @@ pub trait VideoSink: Send {
     fn attach_hdr_metadata(&mut self, _source: HdrMetadataSource) {}
     /// Reports a permanent sink failure from the decoder thread.
     fn attach_failure_handler(&mut self, _handler: Box<dyn Fn(String) + Send>) {}
+    /// Called before setup, unless the control stream is not encrypted.
+    fn attach_media_pause(&mut self, _pause: MediaPause) {}
+    /// Called along with [`attach_media_pause`](Self::attach_media_pause).
+    fn attach_media_offers(&mut self, _requester: MediaOfferRequester) {}
+    /// A second route that feeds the same decoder. While it plays, the session
+    /// goes on without video of its own.
+    fn other_route(&self) -> Option<Arc<OtherRoute>> {
+        None
+    }
     fn submit(&mut self, frame: EncodedFrame) -> SubmitResult;
     fn cleanup(&mut self) {}
 }

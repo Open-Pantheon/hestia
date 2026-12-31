@@ -6,6 +6,7 @@ import android.hardware.Sensor;
 import android.hardware.SensorEvent;
 import android.hardware.SensorEventListener;
 import android.hardware.SensorManager;
+import android.hardware.display.DisplayManager;
 import android.hardware.input.InputManager;
 import android.os.Handler;
 import android.os.HandlerThread;
@@ -50,6 +51,7 @@ import android.view.SurfaceHolder;
 import android.view.SurfaceView;
 import android.view.View;
 import android.view.ViewGroup;
+import android.view.ViewTreeObserver;
 import android.view.Window;
 import android.view.WindowInsets;
 import android.view.WindowInsetsController;
@@ -67,7 +69,7 @@ import org.json.JSONException;
 import org.json.JSONObject;
 
 /**
- * Hestia RS's Android glue that needs the UI thread or a Java class:
+ * Hestia's Android glue that needs the UI thread or a Java class:
  * immersive landscape streaming and a soft keyboard that types straight
  * into the host (the way Artemis does it, no text box).
  *
@@ -846,7 +848,8 @@ public final class HestiaHelper {
     /**
      * Streaming on: the chosen orientation (0 landscape, 1 portrait, either
      * way up; 2 follow the device), system bars hidden until swiped in,
-     * screen kept on, drawing under the display cutout.
+     * screen kept on, drawing under the display cutout, and the display asked
+     * for its game or low latency picture mode.
      */
     public static void setStreamMode(final Activity activity, final boolean on, final int orientation) {
         activity.runOnUiThread(() -> {
@@ -867,12 +870,20 @@ public final class HestiaHelper {
             }
             if (Build.VERSION.SDK_INT >= 28) {
                 WindowManager.LayoutParams attrs = window.getAttributes();
-                attrs.layoutInDisplayCutoutMode = on
-                        ? WindowManager.LayoutParams.LAYOUT_IN_DISPLAY_CUTOUT_MODE_SHORT_EDGES
-                        : WindowManager.LayoutParams.LAYOUT_IN_DISPLAY_CUTOUT_MODE_DEFAULT;
+                if (Build.VERSION.SDK_INT >= 30) {
+                    // Not only while streaming: see HestiaActivity.onCreate.
+                    attrs.layoutInDisplayCutoutMode =
+                            WindowManager.LayoutParams.LAYOUT_IN_DISPLAY_CUTOUT_MODE_ALWAYS;
+                } else {
+                    attrs.layoutInDisplayCutoutMode = on
+                            ? WindowManager.LayoutParams.LAYOUT_IN_DISPLAY_CUTOUT_MODE_SHORT_EDGES
+                            : WindowManager.LayoutParams.LAYOUT_IN_DISPLAY_CUTOUT_MODE_DEFAULT;
+                }
                 window.setAttributes(attrs);
             }
             if (Build.VERSION.SDK_INT >= 30) {
+                window.setPreferMinimalPostProcessing(on);
+                setInputUnbuffered(window.getDecorView(), on);
                 window.setDecorFitsSystemWindows(!on);
                 WindowInsetsController controller = window.getInsetsController();
                 if (controller != null) {
@@ -896,6 +907,120 @@ public final class HestiaHelper {
         });
     }
 
+    /**
+     * Whether the display says it has a mode with minimal picture processing,
+     * which {@link #setStreamMode} asks for.
+     */
+    public static String minimalProcessingSupport(Activity activity) {
+        if (Build.VERSION.SDK_INT < 30) {
+            return "needs Android 11";
+        }
+        Display display = activity.getDisplay();
+        if (display == null) {
+            return "unknown";
+        }
+        return display.isMinimalPostProcessingSupported() ? "supported" : "not supported";
+    }
+
+    /** The display changed during a stream; see {@link #displayRates}. */
+    static native void nativeDisplayRates(int stream, float[] rates);
+    private static DisplayManager.DisplayListener displayListener;
+    private static DisplayManager displayManager;
+    private static int displayStream;
+
+    /**
+     * Reports the display's rates now and at each change, until switched off
+     * for the same stream. A new stream's watch replaces an older one, whose
+     * late "off" then does nothing.
+     */
+    public static void watchDisplay(final Activity activity, final int stream, final boolean on) {
+        activity.runOnUiThread(() -> {
+            if (displayListener != null && (on || displayStream == stream)) {
+                displayManager.unregisterDisplayListener(displayListener);
+                displayListener = null;
+            }
+            if (!on) {
+                return;
+            }
+            displayStream = stream;
+            displayManager = (DisplayManager) activity.getSystemService(Context.DISPLAY_SERVICE);
+            displayListener = new DisplayManager.DisplayListener() {
+                private void changed() {
+                    if (displayListener == this) {
+                        nativeDisplayRates(stream, displayRates(activity));
+                    }
+                }
+                @Override
+                public void onDisplayAdded(int id) { changed(); }
+                @Override
+                public void onDisplayChanged(int id) { changed(); }
+                @Override
+                public void onDisplayRemoved(int id) { changed(); }
+            };
+            displayManager.registerDisplayListener(displayListener, new Handler(Looper.getMainLooper()));
+            // After registering, so that no change is missed. Android 16 tells
+            // this kind of listener about refresh rates only once the app has
+            // called Display.getRefreshRate, which this does.
+            nativeDisplayRates(stream, displayRates(activity));
+        });
+    }
+
+    /**
+     * The rate given to Surface.setFrameRate (0: not called, -1: refused),
+     * the active mode's width, height and refresh rate, the refresh rate for
+     * this app, then width, height and refresh rate of every mode; null
+     * when Android can't tell.
+     */
+    public static float[] displayRates(Activity activity) {
+        try {
+            Display display = Build.VERSION.SDK_INT >= 30
+                    ? activity.getDisplay() : activity.getWindowManager().getDefaultDisplay();
+            if (display == null) {
+                return null;
+            }
+            Display.Mode mode = display.getMode();
+            Display.Mode[] modes = display.getSupportedModes();
+            float[] rates = new float[5 + 3 * modes.length];
+            rates[0] = sAskedFrameRate;
+            rates[1] = mode.getPhysicalWidth();
+            rates[2] = mode.getPhysicalHeight();
+            rates[3] = mode.getRefreshRate();
+            rates[4] = display.getRefreshRate();
+            for (int i = 0; i < modes.length; i++) {
+                rates[5 + 3 * i] = modes[i].getPhysicalWidth();
+                rates[6 + 3 * i] = modes[i].getPhysicalHeight();
+                rates[7 + 3 * i] = modes[i].getRefreshRate();
+            }
+            return rates;
+        } catch (RuntimeException e) {
+            // getMode throws while a display that is being replaced has no
+            // modes. This is only for the report and must not end the stream.
+            Log.w("hestia", "display rates: " + e);
+            return null;
+        }
+    }
+
+    /** See {@link #displayRates}. */
+    private static volatile float sAskedFrameRate;
+
+    /** Asks for a display rate that suits {@code fps} pictures a second; 0 takes it back. */
+    public static void askFrameRate(Surface surface, int fps) {
+        if (Build.VERSION.SDK_INT < 30) {
+            return;
+        }
+        float asked = fps;
+        try {
+            surface.setFrameRate(fps, Surface.FRAME_RATE_COMPATIBILITY_FIXED_SOURCE);
+        } catch (IllegalArgumentException | IllegalStateException ignored) {
+            // Refresh matching is a hint; the stream works without it.
+            asked = -1;
+        }
+        // The window asks for nothing while Direct video asks for 60 Hz.
+        if (fps > 0) {
+            sAskedFrameRate = asked;
+        }
+    }
+
     private static VideoView sVideoView;
 
     /**
@@ -916,6 +1041,7 @@ public final class HestiaHelper {
                 }
                 sVideoView = null;
             }
+            sAskedFrameRate = 0;
             if (!on) {
                 return;
             }
@@ -1039,12 +1165,8 @@ public final class HestiaHelper {
         @Override
         public void surfaceCreated(SurfaceHolder holder) {
             Surface surface = holder.getSurface();
-            if (Build.VERSION.SDK_INT >= 30 && fps > 0) {
-                try {
-                    surface.setFrameRate(fps, Surface.FRAME_RATE_COMPATIBILITY_FIXED_SOURCE);
-                } catch (IllegalArgumentException | IllegalStateException ignored) {
-                    // Refresh matching is a hint; the stream works without it.
-                }
+            if (fps > 0) {
+                askFrameRate(surface, fps);
             }
             nativeVideoSurface(surface);
         }
@@ -1081,6 +1203,38 @@ public final class HestiaHelper {
                 ? Math.max(1, Math.min(255, strength))
                 : VibrationEffect.DEFAULT_AMPLITUDE;
         vibrator.vibrate(VibrationEffect.createOneShot(60_000, amplitude));
+    }
+
+    /** The window whose input skips the wait, with its focus listener. */
+    private static View sUnbufferedDecor;
+    private static ViewTreeObserver.OnGlobalFocusChangeListener sUnbufferedFocus;
+
+    /**
+     * Android otherwise keeps finger, stick and mouse movement until the next
+     * screen refresh. It forgets the request whenever a view gains or loses
+     * the focus (the keyboard opens or closes), so it is made again then:
+     * posted, because the listener runs before Android drops it.
+     */
+    private static void setInputUnbuffered(View decor, boolean on) {
+        if (sUnbufferedDecor != null) {
+            sUnbufferedDecor.getViewTreeObserver().removeOnGlobalFocusChangeListener(sUnbufferedFocus);
+            sUnbufferedDecor.requestUnbufferedDispatch(InputDevice.SOURCE_CLASS_NONE);
+            sUnbufferedDecor = null;
+            sUnbufferedFocus = null;
+        }
+        if (!on) {
+            return;
+        }
+        final Runnable request = () -> {
+            if (sUnbufferedDecor == decor) {
+                decor.requestUnbufferedDispatch(
+                        InputDevice.SOURCE_CLASS_POINTER | InputDevice.SOURCE_CLASS_JOYSTICK);
+            }
+        };
+        sUnbufferedDecor = decor;
+        sUnbufferedFocus = (before, now) -> decor.post(request);
+        decor.getViewTreeObserver().addOnGlobalFocusChangeListener(sUnbufferedFocus);
+        request.run();
     }
 
     /** Shows or hides the soft keyboard that types into the host. */
@@ -1209,7 +1363,7 @@ public final class HestiaHelper {
         if (cm == null) {
             return;
         }
-        ClipData clip = ClipData.newPlainText("Hestia RS", text);
+        ClipData clip = ClipData.newPlainText("Hestia", text);
         PersistableBundle extras = new PersistableBundle();
         // ClipDescription.EXTRA_IS_REMOTE_DEVICE (API 33), by value.
         extras.putBoolean("android.content.extra.IS_REMOTE_DEVICE", true);

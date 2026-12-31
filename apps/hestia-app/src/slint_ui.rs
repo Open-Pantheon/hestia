@@ -650,6 +650,7 @@ impl View for SlintView<'_> {
         w.set_cfg_host_audio(form.host_audio);
         w.set_cfg_microphone(form.microphone);
         w.set_cfg_media_encryption(form.media_encryption);
+        w.set_cfg_streaming_protocol(form.streaming_protocol);
         w.set_cfg_gamescope(form.gamescope);
         w.set_cfg_optimize(form.optimize);
         w.set_cfg_clipboard(form.clipboard);
@@ -663,8 +664,10 @@ impl View for SlintView<'_> {
         w.set_cfg_gpu_video(form.gpu_video);
         w.set_cfg_direct_video(form.direct_video);
         w.set_cfg_allow_tearing(form.allow_tearing);
+        w.set_cfg_follow_host_rhythm(form.follow_host_rhythm);
         w.set_cfg_system_keys(form.system_keys);
         w.set_cfg_controller_model(form.controller_model);
+        w.set_cfg_controller_rumble(form.controller_rumble);
         w.set_cfg_device_motion(form.device_motion);
         w.set_cfg_frame_pacing(form.frame_pacing);
         w.set_cfg_show_video_through_loss(form.show_video_through_loss);
@@ -698,6 +701,7 @@ impl View for SlintView<'_> {
             host_audio: w.get_cfg_host_audio(),
             microphone: w.get_cfg_microphone(),
             media_encryption: w.get_cfg_media_encryption(),
+            streaming_protocol: w.get_cfg_streaming_protocol(),
             gamescope: w.get_cfg_gamescope(),
             optimize: w.get_cfg_optimize(),
             clipboard: w.get_cfg_clipboard(),
@@ -711,8 +715,10 @@ impl View for SlintView<'_> {
             gpu_video: w.get_cfg_gpu_video(),
             direct_video: w.get_cfg_direct_video(),
             allow_tearing: w.get_cfg_allow_tearing(),
+            follow_host_rhythm: w.get_cfg_follow_host_rhythm(),
             system_keys: w.get_cfg_system_keys(),
             controller_model: w.get_cfg_controller_model(),
+            controller_rumble: w.get_cfg_controller_rumble(),
             device_motion: w.get_cfg_device_motion(),
             frame_pacing: w.get_cfg_frame_pacing(),
             show_video_through_loss: w.get_cfg_show_video_through_loss(),
@@ -870,7 +876,16 @@ pub(crate) fn wire(ui: &AppWindow, controller: &Arc<Controller>) {
     let c = controller.clone();
     ui.on_stream_view_geometry(move |x, y, w, h| c.stream_view_geometry(x, y, w, h));
     let c = controller.clone();
-    ui.on_stream_input_focus(move |on| c.stream_input_focus(on));
+    #[cfg(not(target_os = "android"))]
+    let window = ui.as_weak();
+    ui.on_stream_input_focus(move |on| {
+        #[cfg(not(target_os = "android"))]
+        let on = on
+            && window
+                .upgrade()
+                .is_some_and(|ui| crate::desktop_input::may_take_input(&ui));
+        c.stream_input_focus(on);
+    });
     let c = controller.clone();
     ui.on_stream_menu_changed(move |open| c.stream_menu_changed(open));
     let c = controller.clone();

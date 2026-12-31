@@ -15,7 +15,7 @@ use socket2::{Domain, Protocol, Socket, Type};
 use tokio::{
     net::{TcpListener, TcpStream},
     task::JoinSet,
-    time::timeout,
+    time::{sleep, timeout},
 };
 use tokio_rustls::{TlsAcceptor, server::TlsStream};
 use tokio_tungstenite::{
@@ -47,6 +47,7 @@ const MAX_INBOUND_BYTES: usize = 64 * 1024;
 const CONNECT_DEADLINE: Duration = Duration::from_secs(3);
 const REQUEST_DEADLINE: Duration = Duration::from_secs(10);
 const CLOSE_GRACE: Duration = Duration::from_millis(500);
+const ACCEPT_RETRY: Duration = Duration::from_millis(100);
 const WRITE_DEADLINE: Duration = Duration::from_millis(500);
 
 type Result<T> = std::result::Result<T, Box<dyn Error + Send + Sync>>;
@@ -101,20 +102,16 @@ impl BrowserWebSocketListener {
         offers: Arc<BrowserMediaOffers>,
         authorize: impl Fn(&[u8; PUBLIC_KEY_LEN], SocketAddr) -> bool + Send + Sync + 'static,
         shutdown: impl Future<Output = ()>,
-    ) -> io::Result<()> {
+    ) {
         let authorize: Arc<KeyPolicy> = Arc::new(authorize);
         let mut sessions = JoinSet::new();
         tokio::pin!(shutdown);
-        let result = loop {
+        loop {
             tokio::select! {
                 biased;
-                _ = &mut shutdown => break Ok(()),
+                _ = &mut shutdown => break,
                 _ = sessions.join_next(), if !sessions.is_empty() => {}
-                accepted = self.listener.accept() => {
-                    let (socket, peer) = match accepted {
-                        Ok(accepted) => accepted,
-                        Err(error) => break Err(error),
-                    };
+                (socket, peer) = accept(&self.listener) => {
                     if sessions.len() >= MAX_SESSIONS {
                         continue;
                     }
@@ -127,9 +124,19 @@ impl BrowserWebSocketListener {
                     });
                 }
             }
-        };
+        }
         sessions.shutdown().await;
-        result
+    }
+}
+
+/// Keep accepting after an error, such as running out of file descriptors.
+/// The connection stays queued, so pause to avoid retrying in a tight loop.
+async fn accept(listener: &TcpListener) -> (TcpStream, SocketAddr) {
+    loop {
+        match listener.accept().await {
+            Ok(accepted) => return accepted,
+            Err(_) => sleep(ACCEPT_RETRY).await,
+        }
     }
 }
 
@@ -356,7 +363,62 @@ impl Transport for BoundedWebSocket {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use rustls::pki_types::pem::PemObject;
     use tokio_tungstenite::tungstenite::http::header::ORIGIN;
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn listener_survives_running_out_of_file_descriptors() {
+        use std::process::Command;
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+
+        const CHILD: &str = "HESTIA_TEST_FEW_DESCRIPTORS";
+        if std::env::var_os(CHILD).is_none() {
+            // Use up the descriptors of a separate process, away from the other tests.
+            let name = "browser_websocket::tests::listener_survives_running_out_of_file_descriptors";
+            let child = Command::new("sh")
+                .args(["-c", r#"ulimit -n 64 && exec "$0" --exact "$1""#])
+                .arg(std::env::current_exe().unwrap())
+                .arg(name)
+                .env(CHILD, "1")
+                .status()
+                .unwrap();
+            assert!(child.success());
+            return;
+        }
+
+        let identity = hestia_crypto::ClientIdentity::generate().unwrap();
+        let listener = BrowserWebSocketListener::bind(
+            (std::net::Ipv4Addr::LOCALHOST, 0).into(),
+            vec![identity.cert_der().to_vec().into()],
+            PrivateKeyDer::from_pem_slice(identity.key_pem().as_bytes()).unwrap(),
+        )
+        .unwrap();
+        let mut client = TcpStream::connect(listener.local_addr().unwrap()).await.unwrap();
+        client.write_all(b"not a TLS record").await.unwrap();
+        let full: Vec<_> = std::iter::from_fn(|| std::fs::File::open("/dev/null").ok()).collect();
+
+        let run = listener.run(
+            BrowserOrigin::parse("https://client.example").unwrap(),
+            [0; CERTIFICATE_HASH_LEN],
+            Arc::new(BrowserMediaOffers::new()),
+            |_, _| false,
+            std::future::pending(),
+        );
+        let client = async {
+            assert!(timeout(ACCEPT_RETRY * 2, client.read_u8()).await.is_err());
+            drop(full);
+            // The listener answers the waiting client with a TLS alert.
+            timeout(Duration::from_secs(5), client.read_u8())
+                .await
+                .unwrap()
+                .unwrap()
+        };
+        tokio::select! {
+            () = run => panic!("listener stopped"),
+            alert = client => assert_eq!(alert, 21),
+        }
+    }
 
     #[test]
     fn upgrade_requires_exact_path_origin_and_protocol() {

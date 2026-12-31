@@ -15,6 +15,9 @@ use crate::rtsp::Message;
 pub const PING_PAYLOAD: &[u8; 16] = b"0123456789abcdef";
 pub const CONNECT_DATA: u32 = 0x1234_5678;
 
+/// Its answer when it is asked for a new offer of the other media route.
+pub const MEDIA_OFFER: [u8; 22] = [7; 22];
+
 pub type ControlLog = Arc<Mutex<Vec<(u16, Vec<u8>)>>>;
 
 pub struct MockHost {
@@ -27,6 +30,9 @@ pub struct MockHost {
     pub microphone: UdpSocket,
     hang_up: Arc<AtomicBool>,
     stop: Arc<AtomicBool>,
+    /// Kept until the end, so that no other test gets one while the client
+    /// still sends to it.
+    _ports: [UdpSocket; 3],
 }
 
 impl Drop for MockHost {
@@ -40,12 +46,14 @@ fn be16(b: &[u8], at: usize) -> u16 {
 }
 
 impl MockHost {
-    /// Closes the control connection without saying the stream is over.
+    /// Closes the control connection without saying the stream is over, and is
+    /// gone after that.
     pub fn hang_up(&self) {
         self.hang_up.store(true, Ordering::Relaxed);
     }
 
     /// Stops sending video after the given frames while audio and ENet continue.
+    /// An empty frame is lost on the way.
     pub fn stall_video(key: [u8; 16], frames: Vec<Vec<u8>>, packet_size: usize) -> Self {
         Self::spawn(Ipv4Addr::LOCALHOST.into(), key, frames, packet_size, false, None, false)
     }
@@ -100,6 +108,7 @@ impl MockHost {
             ctl.local_addr().unwrap().port(),
             microphone.local_addr().unwrap().port(),
         );
+        let kept = [&video, &audio, &ctl].map(|socket| socket.try_clone().unwrap());
         let rtsp = TcpListener::bind((addr, 0)).unwrap();
         let rtsp_addr = rtsp.local_addr().unwrap();
 
@@ -226,6 +235,8 @@ impl MockHost {
                         let mut datagram = header(true);
                         datagram.extend_from_slice(&[4, 0xff, 0, 1, 0, 0, 0, 0]);
                         let _ = ctl.send_to(&datagram, c);
+                        stop.store(true, Ordering::Relaxed);
+                        break;
                     }
                     if frames_done_rx.try_recv().is_ok()
                         && let Some(c) = client
@@ -241,8 +252,12 @@ impl MockHost {
                     let Ok((len, from)) = ctl.recv_from(&mut buf) else {
                         continue;
                     };
-                    client = Some(from);
                     let d = &buf[..len];
+                    // Another test's stream may still send to a port that is ours now.
+                    let connects = d.len() == 52 && d[4] == 2 | 0x80;
+                    if client.map_or(!connects, |client| client != from) {
+                        continue;
+                    }
                     let flags = be16(d, 0);
                     let sent = if flags & 0x8000 != 0 { Some(be16(d, 2)) } else { None };
                     let mut pos = if sent.is_some() { 4 } else { 2 };
@@ -267,11 +282,16 @@ impl MockHost {
                                 }
                                 v.extend_from_slice(&c[40..44]);
                                 ctl.send_to(&v, from).unwrap();
+                                client = Some(from);
                                 pos += 48;
                             }
                             1 => pos += 8,
                             5 => pos += 4,
-                            4 => pos += 8,
+                            4 => {
+                                // The media stops too: the client's ports may be another test's next.
+                                stop.store(true, Ordering::Relaxed);
+                                pos += 8;
+                            }
                             6 => {
                                 let n = be16(d, pos + 4) as usize;
                                 let data = d[pos + 6..pos + 6 + n].to_vec();
@@ -284,6 +304,9 @@ impl MockHost {
                                             send(&mut out_seq, control::PT_HDR_MODE, &payload, from);
                                         }
                                         let _ = start_tx.send(());
+                                    }
+                                    if ptype == control::PT_MEDIA_OFFER_REQUEST {
+                                        send(&mut out_seq, control::PT_MEDIA_OFFER, &MEDIA_OFFER, from);
                                     }
                                     msgs.lock().unwrap().push((ptype, payload));
                                 }
@@ -343,7 +366,8 @@ impl MockHost {
                     }
                     let packets = crate::video::packetize(i as u32 + 1, frame, packet_size, 20, seq, i == 0);
                     seq = seq.wrapping_add(packets.len() as u16);
-                    for (n, p) in packets.iter().enumerate() {
+                    let sent = if frame.is_empty() { &[] } else { &packets[..] };
+                    for (n, p) in sent.iter().enumerate() {
                         // Lose one data packet per frame; FEC must cover it.
                         if n == 1 {
                             continue;
@@ -388,6 +412,7 @@ impl MockHost {
             microphone,
             hang_up,
             stop,
+            _ports: kept,
         }
     }
 }

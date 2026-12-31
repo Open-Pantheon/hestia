@@ -10,35 +10,29 @@ use hestia_core::diagnosis::{self, Bottleneck, SpikeHistory};
 use hestia_core::report::StatsSample;
 use hestia_core::shortcuts::{GamepadAction, ShortcutAction, Shortcuts};
 use hestia_core::stream::input::{GamepadInfo, GamepadState, Modifiers, MotionSensor};
-use hestia_core::stream::{InputEvent, SessionListener, StreamEvent, StreamStats};
+use hestia_core::stream::{APP_CLOSED, InputEvent, SessionListener, StreamEvent, StreamStats};
+use hestia_core::webtransport_media::MirrorPlayback;
 use hestia_core::{CodecPreference, HostSnapshot, LaunchedSession, ManagedStream, StreamHost};
 use hestia_core::{StatsLayout, TouchMode, VideoRange};
 use hestia_media::{DecodeStats, DecodingSink, VideoCodec, VideoFormat};
 use log::{info, warn};
 
-use super::launch::{self, Launch, LaunchAudio, LaunchStatus, Resume};
+use super::launch::{Launch, LaunchAudio, LaunchStatus, Restart, Resume};
 use super::microphone::{self, StreamMicrophone};
 use super::report::{self, SharedReport};
-use super::{Controller, Shared, spawn};
+use super::route::{Routed, StreamRoute};
+use super::{Controller, Shared, shortcut_labels, spawn};
 use crate::controller_mouse::{self, ControllerMouse};
 use crate::gamepad::{MAX_CONTROLLERS, ShortcutState};
 use crate::input::{PointerPhase, RawPointer};
 use crate::pad_menu::{self, PadMenu};
-use crate::presentation::{Presentation, TenBitShown, UiPresenter};
+use crate::presentation::{HostFollower, Presentation, TenBitShown, UiPresenter};
 use crate::stream_input::{self, GestureAction, Held, ImeEvent, Picture, StreamInput, VideoRect};
 use crate::ui::{Screen, View};
 use crate::video_backend::StreamVideo;
 use crate::virtual_pad::PadState;
 use crate::{hostinfo, keymap, platform, typing};
 
-/// Whether the on-screen keyboard should type printable ASCII as key taps.
-///
-/// Hermes on Linux types UTF-8 text as Ctrl+Shift+U, the code point and
-/// Return, which only an input method understands: the lock screen and the
-/// login greeter see digits and a Return per character, so a password can't
-/// be typed and each attempt counts as a failed login. The Hestia API that
-/// fills `capabilities` is often unreachable from outside the home network,
-/// so the Hermes-only fields of the paired `/serverinfo` count as well.
 /// "yes" when no picture went through CPU memory, "no" otherwise, and "-"
 /// before any picture was decoded.
 fn pixel_path_verdict(gpu_pictures: u64, cpu_pictures: u64) -> &'static str {
@@ -49,6 +43,14 @@ fn pixel_path_verdict(gpu_pictures: u64, cpu_pictures: u64) -> &'static str {
     }
 }
 
+/// Whether the on-screen keyboard should type printable ASCII as key taps.
+///
+/// Hermes on Linux types UTF-8 text as Ctrl+Shift+U, the code point and
+/// Return, which only an input method understands: the lock screen and the
+/// login greeter see digits and a Return per character, so a password can't
+/// be typed and each attempt counts as a failed login. The Hestia API that
+/// fills `capabilities` is often unreachable from outside the home network,
+/// so the Hermes-only fields of the paired `/serverinfo` count as well.
 fn types_ascii_as_keys(snapshot: &HostSnapshot) -> bool {
     snapshot.capabilities.is_some()
         || snapshot
@@ -72,6 +74,9 @@ pub(super) struct ActiveStream {
     revealed: Arc<AtomicBool>,
     pub(super) generation: u64,
     out: Output,
+    /// Feeds the stream's decoders as well, so it stops before the session.
+    pub(super) webtransport: Option<MirrorPlayback>,
+    route: Arc<Option<StreamRoute>>,
     host_id: String,
     /// Type printable ASCII from the on-screen keyboard as key taps.
     ascii_as_keys: bool,
@@ -82,13 +87,17 @@ pub(super) struct ActiveStream {
     /// Full screen takes the desktop's own key combinations.
     system_keys: bool,
     report: SharedReport,
-    decode: Arc<DecodeStats>,
+    codec: VideoCodec,
+    pub(super) decode: Arc<DecodeStats>,
     present: Arc<Presentation>,
     /// The audio playback path's counters, for the report at the end.
     audio: Arc<hestia_media::AudioStats>,
     pub(super) microphone: StreamMicrophone,
     /// Bluetooth, Wi-Fi and the audio route while the stream runs.
     radio: Arc<Mutex<RadioWatch>>,
+    /// The display's refresh rate while the stream runs.
+    #[cfg(target_os = "android")]
+    display: platform::DisplayWatch,
     hdr: Arc<Mutex<HdrStatus>>,
     /// The host's notices from preparing the session, shown with the
     /// stream's own notice once the picture is up.
@@ -99,6 +108,14 @@ pub(super) struct ActiveStream {
     cursor: Arc<CursorShared>,
 }
 
+impl ActiveStream {
+    /// Sends the mouse motion that waits for its packet, before something
+    /// that happens where the mouse is now, or that moves it elsewhere.
+    fn settle_mouse(&mut self) {
+        self.out.send_all(self.input.take_motion(Instant::now()));
+    }
+}
+
 #[derive(Default)]
 struct HdrStatus {
     requested: VideoRange,
@@ -106,6 +123,10 @@ struct HdrStatus {
     hdr10plus_negotiated: bool,
     host_hdr: Option<bool>,
     dynamic_metadata: bool,
+    dolby_vision_negotiated: bool,
+    dolby_vision_metadata: bool,
+    /// How the last 10-bit picture was shown.
+    shown: Option<TenBitShown>,
 }
 
 impl HdrStatus {
@@ -115,7 +136,26 @@ impl HdrStatus {
         }
         match (self.ten_bit, self.host_hdr) {
             (Some(false), _) => Some("The host and device could not negotiate a 10-bit codec. Streaming in SDR."),
-            (_, Some(false)) => Some("The host is sending SDR for this session."),
+            (_, Some(false)) => {
+                Some("The host's display is in SDR, so this stream is SDR. For HDR, check the host's display settings.")
+            }
+            (_, Some(true)) if self.shown == Some(TenBitShown::ToneMapped) => {
+                Some("The host sends HDR, but it is shown as SDR here. Check that this screen is in HDR mode.")
+            }
+            (_, Some(true)) if self.requested == VideoRange::DolbyVision => Some(match self {
+                Self {
+                    dolby_vision_metadata: true,
+                    ..
+                } => "Receiving Dolby Vision video and metadata.",
+                Self {
+                    dolby_vision_negotiated: true,
+                    ..
+                } => "Receiving HDR10. Waiting for Dolby Vision metadata.",
+                Self {
+                    dynamic_metadata: true, ..
+                } => "Dolby Vision is unavailable for this stream. Receiving HDR10+ video.",
+                _ => "Dolby Vision is unavailable for this stream. Receiving HDR10.",
+            }),
             (_, Some(true)) if self.dynamic_metadata => Some("Receiving HDR10+ video and dynamic metadata."),
             (_, Some(true)) if self.requested == VideoRange::Hdr10Plus && self.hdr10plus_negotiated => {
                 Some("Receiving HDR10. Waiting for HDR10+ metadata.")
@@ -521,8 +561,15 @@ struct Listener {
     launch_seq: u64,
     generation: u64,
     decode: Arc<DecodeStats>,
+    /// The picture is on screen.
+    revealed: Arc<AtomicBool>,
+    /// The stream started in hardware, and nothing has said since that
+    /// software took over.
+    in_hardware: AtomicBool,
     /// "1920×1080 H264" etc.
     label: String,
+    /// Only where WebTransport is chosen.
+    route: Arc<Option<StreamRoute>>,
     stats_layout: StatsLayout,
     last: Mutex<Option<Totals>>,
     diagnosis: Mutex<diagnosis::DiagnosisTracker>,
@@ -531,6 +578,12 @@ struct Listener {
     /// How 10-bit pictures were shown a second ago.
     ten_bit_shown: Mutex<Option<TenBitShown>>,
     target_fps: u32,
+    /// The size the stream asked for.
+    asked_size: (u32, u32),
+    /// The host's screen, once Hermes said it is not what was asked for.
+    host_screen: Arc<std::sync::OnceLock<String>>,
+    /// PyroWave spends as much on a still picture as on a moving one.
+    intra_only: bool,
     spikes: Mutex<SpikeHistory>,
     host_id: String,
     /// Hermes host: ask it how it serves the stream once frames flow.
@@ -546,11 +599,13 @@ struct Listener {
     provenance_requested: AtomicBool,
     // The supervisor can terminate before connect() hands us the session.
     terminated: Mutex<Option<String>>,
-    /// Seconds in a row with frames arriving and none decoded.
+    /// Seconds with frames arriving and none decoded, since one last was.
     undecoded_secs: AtomicU32,
     /// The audio playback path's counters (its output, for the radio watch).
     audio: Arc<hestia_media::AudioStats>,
     radio: Arc<Mutex<RadioWatch>>,
+    #[cfg(target_os = "android")]
+    display: Arc<platform::DisplayRates>,
     hdr: Arc<Mutex<HdrStatus>>,
     /// The stream's cursor overlay state (cursor mode): local absolute input
     /// positions it, host states are the fallback, and the Stats tick hides
@@ -597,6 +652,30 @@ impl Listener {
         }
     }
 
+    /// Once a second: says so when software has taken over from the hardware
+    /// decoder.
+    fn watch_decoder(&self) {
+        let decoder = *self.decode.decoder.lock().unwrap_or_else(|p| p.into_inner());
+        if software_took_over(&self.in_hardware, self.revealed.load(Ordering::Relaxed), decoder) {
+            let notice = "The hardware decoder failed. Decoding in software.";
+            warn!("{notice}");
+            report::lock(&self.report).event(notice);
+            self.controller.show_stream_banner(self.generation, notice.into());
+        }
+    }
+
+    /// Once a second: new display refresh rates go to the report's events.
+    #[cfg(target_os = "android")]
+    fn watch_display(&self) {
+        let changes = self.display.lock().tick(self.decode.take_display_refresh());
+        if !changes.is_empty() {
+            let mut r = report::lock(&self.report);
+            for (at, change) in changes {
+                r.event_at(at, change);
+            }
+        }
+    }
+
     /// Once frames flow and the RTT has been measured, asks Hermes how it
     /// serves the stream (capture path, encoder, GPU) and shows it briefly.
     fn request_provenance(&self, rtt_ms: u32) {
@@ -609,6 +688,8 @@ impl Listener {
         let video = self.video.lock().unwrap_or_else(|p| p.into_inner()).clone();
         let generation = self.generation;
         let prefers_vulkan = self.prefers_vulkan;
+        let asked = (self.asked_size.0, self.asked_size.1, self.target_fps);
+        let host_screen = self.host_screen.clone();
         spawn("hestia-stream-info", move || {
             let Some(core) = c.core() else { return };
             let info = match core.with_api(&host_id, |api| api.stream_info()) {
@@ -616,20 +697,35 @@ impl Listener {
                 Ok(Err(e)) => return log::debug!("Hermes stream info unavailable: {e}"),
                 Err(e) => return log::debug!("Hermes stream info unavailable: {e}"),
             };
+            let readiness = info.readiness.as_ref();
             {
                 let mut r = report::lock(&report);
-                r.field("Hermes stream", "capture check", if info.ok { "ok" } else { "FAILED" });
-                r.field("Hermes stream", "capture", &info.capture);
-                r.field("Hermes stream", "encoder", info.encoder_name());
-                r.field("Hermes stream", "GPU", info.gpu_name());
-                r.field("Hermes stream", "frame seen", info.frame_seen);
-                if !info.failure.is_empty() {
-                    r.field("Hermes stream", "failure", &info.failure);
+                if let Some(check) = readiness {
+                    r.field("Hermes stream", "capture check", if check.ok { "ok" } else { "FAILED" });
+                    r.field("Hermes stream", "capture", &check.capture);
+                    r.field("Hermes stream", "encoder", check.encoder_name());
+                    r.field("Hermes stream", "GPU", check.gpu_name());
+                    r.field("Hermes stream", "frame seen", check.frame_seen);
+                    if !check.failure.is_empty() {
+                        r.field("Hermes stream", "failure", &check.failure);
+                    }
+                }
+                if let Some(screen) = info.screen {
+                    r.field("Hermes stream", "host screen", screen);
                 }
             }
-            let mut text = hostinfo::stream_banner(&info, &video, Some(rtt_ms).filter(|&r| r > 0));
-            if hostinfo::vulkan_preference_unused(&info, prefers_vulkan) {
-                let notice = format!("Vulkan Video not used: the host encodes with {}", info.encoder_name());
+            let screen_note = info
+                .screen
+                .and_then(|screen| hostinfo::host_screen_note(&screen, asked));
+            if let Some(note) = &screen_note {
+                let _ = host_screen.set(note.clone());
+            }
+            let rtt = Some(rtt_ms).filter(|&r| r > 0);
+            let Some(mut text) = hostinfo::provenance(readiness, &video, screen_note.as_deref(), rtt) else {
+                return log::debug!("Hermes has no capture check for this stream");
+            };
+            if let Some(check) = readiness.filter(|check| hostinfo::vulkan_preference_unused(check, prefers_vulkan)) {
+                let notice = format!("Vulkan Video not used: the host encodes with {}", check.encoder_name());
                 report::lock(&report).event(notice.clone());
                 text = format!("{notice} · {text}");
             }
@@ -672,72 +768,11 @@ impl Listener {
         let mut last = self.last.lock().unwrap_or_else(|p| p.into_inner());
         let prev = last.replace(now.clone())?;
         let secs = prev.at.elapsed().as_secs_f64().max(0.001);
-        let delta = |a: u64, b: u64| a.saturating_sub(b);
-        let received = delta(now.stats.frames, prev.stats.frames);
-        let skipped = delta(now.stats.dropped_waiting_idr, prev.stats.dropped_waiting_idr);
-        let lost = delta(now.stats.lost_frames, prev.stats.lost_frames);
-        let handoffs = delta(now.decoded, prev.decoded);
-        let direct_decoded = now
-            .direct_outputs
-            .zip(prev.direct_outputs)
-            .map(|(now, prev)| delta(now, prev));
-        let decoder_paused = (now.direct_outputs.is_some() || prev.direct_outputs.is_some())
-            && (now.direct_surface_generation.is_none()
-                || now.direct_surface_generation != prev.direct_surface_generation);
-        let direct_superseded = delta(now.direct_superseded, prev.direct_superseded);
-        let superseded = delta(now.superseded, prev.superseded) + direct_superseded;
-        let host_frames = delta(now.stats.host_latency_frames, prev.stats.host_latency_frames);
-        let host_ms = (host_frames > 0)
-            .then(|| delta(now.stats.host_latency_us, prev.stats.host_latency_us) as f64 / host_frames as f64 / 1000.0);
-        let percent = |part: u64, whole: u64| {
-            if whole == 0 {
-                0.0
-            } else {
-                part as f64 * 100.0 / whole as f64
-            }
-        };
-        let window = diagnosis::Window {
-            target_fps: self.target_fps,
-            received_fps: received as f64 / secs,
-            decoded_fps: direct_decoded.unwrap_or(handoffs) as f64 / secs,
-            decoder_paused,
-            decode_ms: if handoffs == 0 {
-                0.0
-            } else {
-                delta(now.decode_us, prev.decode_us) as f64 / handoffs as f64 / 1000.0
-            },
-            skipped_waiting_idr_fps: skipped as f64 / secs,
-            network_drop_pct: percent(lost, received + skipped + lost),
-            rtt_ms: now.stats.rtt_ms,
-            // Direct output includes frames that were never handed off.
-            display_drop_pct: percent(superseded, direct_decoded.unwrap_or(handoffs + direct_superseded)),
-            host_ms,
-        };
+        let (window, mut sample) = measure(&prev, &now, secs, self.target_fps, self.intra_only);
         let verdict = self.diagnosis.lock().unwrap_or_else(|p| p.into_inner()).sample(&window);
-        let sample = StatsSample {
-            fps: window.received_fps,
-            assembled_fps: (received + skipped) as f64 / secs,
-            mbps: delta(now.stats.bytes, prev.stats.bytes) as f64 * 8.0 / secs / 1e6,
-            rtt_ms: now.stats.rtt_ms,
-            rtt_variance_ms: now.stats.rtt_variance_ms,
-            fec_recovered: now.stats.recovered_packets,
-            lost_frames: now.stats.lost_frames,
-            dropped_waiting_idr: now.stats.dropped_waiting_idr,
-            idr_requests: now.stats.idr_requests,
-            decoded_fps: (!decoder_paused).then_some(window.decoded_fps),
-            direct_release_fps: now
-                .direct_releases
-                .zip(prev.direct_releases)
-                .map(|(now, prev)| delta(now, prev) as f64 / secs),
-            decode_ms: (!decoder_paused).then_some(window.decode_ms),
-            dropped: Some(now.decoder_dropped + now.superseded + now.direct_superseded),
-            host_ms,
-            input_rtt_ms: (now.stats.input_rtt_us > 0).then(|| now.stats.input_rtt_us as f64 / 1000.0),
-            verdict: match verdict.bottleneck {
-                Bottleneck::None => None,
-                other => Some(other.label()),
-            },
-            target_kbps: now.stats.target_kbps,
+        sample.verdict = match verdict.bottleneck {
+            Bottleneck::None => None,
+            other => Some(other.label()),
         };
         Some((sample, verdict))
     }
@@ -751,15 +786,44 @@ impl Listener {
             let message = format!("picture on this client: {shown}");
             info!("{message}");
             report::lock(&self.report).event(message);
+            self.update_hdr(|status| status.shown = now);
         }
     }
 
-    fn stats_line(&self, s: &StatsSample, verdict: &diagnosis::Diagnosis) -> String {
-        let mut line = format_stats(&self.label, self.present.gpu.ten_bit.latest(), s, self.stats_layout);
+    /// Once a second: the totals of the route that plays, and its name for the
+    /// overlay. A new route or reason goes to the report's events.
+    fn watch_route(&self, stats: StreamStats) -> (StreamStats, Option<String>) {
+        let Some(route) = self.route.as_ref() else {
+            return (stats, None);
+        };
+        let (stats, label, changed) = route.tick(stats);
+        if changed {
+            let message = format!("media route: {label}");
+            info!("{message}");
+            report::lock(&self.report).event(message);
+        }
+        (stats, Some(label))
+    }
+
+    fn stats_line(&self, route: Option<String>, s: &StatsSample, verdict: &diagnosis::Diagnosis) -> String {
+        let mut line = format_stats(
+            &self.label,
+            self.host_screen.get().map(String::as_str),
+            route,
+            self.present.gpu.ten_bit.latest(),
+            s,
+            self.stats_layout,
+        );
         let mut spikes = self.spikes.lock().unwrap_or_else(|p| p.into_inner());
         spikes.record(verdict.bottleneck);
-        if verdict.bottleneck != Bottleneck::None {
-            line += &format!("\n⚠ {} ({})", verdict.summary, verdict.key_metric);
+        // The host's frame rate can be the game's own: stated without a warning.
+        let mark = match verdict.bottleneck {
+            Bottleneck::None => None,
+            Bottleneck::HostRate => Some(""),
+            _ => Some("⚠ "),
+        };
+        if let Some(mark) = mark {
+            line += &format!("\n{mark}{} ({})", verdict.summary, verdict.key_metric);
         }
         if let Some(history) = spikes.summarize() {
             line += &format!("\n{history}");
@@ -768,7 +832,90 @@ impl Listener {
     }
 }
 
-fn format_stats(label: &str, ten_bit: Option<TenBitShown>, sample: &StatsSample, layout: StatsLayout) -> String {
+/// The rates between two running totals, `secs` apart, without a verdict.
+fn measure(
+    prev: &Totals,
+    now: &Totals,
+    secs: f64,
+    target_fps: u32,
+    intra_only: bool,
+) -> (diagnosis::Window, StatsSample) {
+    let delta = |a: u64, b: u64| a.saturating_sub(b);
+    let received = delta(now.stats.frames, prev.stats.frames);
+    let skipped = delta(now.stats.dropped_waiting_idr, prev.stats.dropped_waiting_idr);
+    let lost = delta(now.stats.lost_frames, prev.stats.lost_frames);
+    let handoffs = delta(now.decoded, prev.decoded);
+    let direct_decoded = now
+        .direct_outputs
+        .zip(prev.direct_outputs)
+        .map(|(now, prev)| delta(now, prev));
+    let decoder_paused = (now.direct_outputs.is_some() || prev.direct_outputs.is_some())
+        && (now.direct_surface_generation.is_none() || now.direct_surface_generation != prev.direct_surface_generation);
+    let direct_superseded = delta(now.direct_superseded, prev.direct_superseded);
+    let superseded = delta(now.superseded, prev.superseded) + direct_superseded;
+    let host_frames = delta(now.stats.host_latency_frames, prev.stats.host_latency_frames);
+    let host_ms = (host_frames > 0)
+        .then(|| delta(now.stats.host_latency_us, prev.stats.host_latency_us) as f64 / host_frames as f64 / 1000.0);
+    let percent = |part: u64, whole: u64| {
+        if whole == 0 {
+            0.0
+        } else {
+            part as f64 * 100.0 / whole as f64
+        }
+    };
+    let mbps = delta(now.stats.bytes, prev.stats.bytes) as f64 * 8.0 / secs / 1e6;
+    let window = diagnosis::Window {
+        target_fps,
+        received_fps: received as f64 / secs,
+        decoded_fps: direct_decoded.unwrap_or(handoffs) as f64 / secs,
+        decoder_paused,
+        decode_ms: if handoffs == 0 {
+            0.0
+        } else {
+            delta(now.decode_us, prev.decode_us) as f64 / handoffs as f64 / 1000.0
+        },
+        skipped_waiting_idr_fps: skipped as f64 / secs,
+        network_drop_pct: percent(lost, received + skipped + lost),
+        rtt_ms: now.stats.rtt_ms,
+        // Direct output includes frames that were never handed off.
+        display_drop_pct: percent(superseded, direct_decoded.unwrap_or(handoffs + direct_superseded)),
+        host_ms,
+        mbps: (!intra_only).then_some(mbps),
+        target_kbps: now.stats.target_kbps,
+    };
+    let sample = StatsSample {
+        fps: window.received_fps,
+        assembled_fps: (received + skipped) as f64 / secs,
+        mbps,
+        rtt_ms: now.stats.rtt_ms,
+        rtt_variance_ms: now.stats.rtt_variance_ms,
+        fec_recovered: now.stats.recovered_packets,
+        lost_frames: now.stats.lost_frames,
+        dropped_waiting_idr: now.stats.dropped_waiting_idr,
+        idr_requests: now.stats.idr_requests,
+        decoded_fps: (!decoder_paused).then_some(window.decoded_fps),
+        direct_release_fps: now
+            .direct_releases
+            .zip(prev.direct_releases)
+            .map(|(now, prev)| delta(now, prev) as f64 / secs),
+        decode_ms: (!decoder_paused).then_some(window.decode_ms),
+        dropped: Some(now.decoder_dropped + now.superseded + now.direct_superseded),
+        host_ms,
+        input_rtt_ms: (now.stats.input_rtt_us > 0).then(|| now.stats.input_rtt_us as f64 / 1000.0),
+        verdict: None,
+        target_kbps: now.stats.target_kbps,
+    };
+    (window, sample)
+}
+
+fn format_stats(
+    label: &str,
+    host_screen: Option<&str>,
+    route: Option<String>,
+    ten_bit: Option<TenBitShown>,
+    sample: &StatsSample,
+    layout: StatsLayout,
+) -> String {
     let rates = match sample.direct_release_fps {
         Some(fps) => format!("{:.0} in / {fps:.0} released fps", sample.fps),
         None => format!("{:.0} fps", sample.decoded_fps.unwrap_or(sample.fps)),
@@ -781,6 +928,8 @@ fn format_stats(label: &str, ten_bit: Option<TenBitShown>, sample: &StatsSample,
     };
     let metrics = [
         Some(label.to_owned()),
+        host_screen.map(str::to_owned),
+        route,
         ten_bit.map(|shown| shown.label().to_owned()),
         Some(rates),
         Some(mbps),
@@ -808,19 +957,29 @@ impl SessionListener for Listener {
     fn on_event(&self, event: StreamEvent) {
         match event {
             StreamEvent::Stats(stats) => {
-                if self.first_frame.load(Ordering::Relaxed) {
+                self.watch_radio();
+                self.watch_decoder();
+                #[cfg(target_os = "android")]
+                self.watch_display();
+                self.watch_ten_bit();
+                let (stats, route) = self.watch_route(stats);
+                // GameStream's first frame may never come when another route plays.
+                if self.first_frame.load(Ordering::Relaxed) || (route.is_some() && stats.frames > 0) {
                     self.request_provenance(stats.rtt_ms);
                 }
-                self.watch_radio();
-                self.watch_ten_bit();
                 if let Some((sample, verdict)) = self.sample(stats) {
                     // Frames arrive, none decode: say so on the picture even
                     // with statistics hidden (it says "Waiting for video").
                     let undecoded = sample.fps >= 10.0 && sample.decoded_fps.is_some_and(|f| f < 0.5);
                     let secs = if undecoded {
                         self.undecoded_secs.fetch_add(1, Ordering::Relaxed) + 1
+                    } else if sample.decoded_fps.is_some_and(|f| f >= 0.5) {
+                        if self.undecoded_secs.swap(0, Ordering::Relaxed) >= 3 {
+                            self.controller.ui(|ui| ui.set_stream_status(String::new()));
+                        }
+                        0
                     } else {
-                        self.undecoded_secs.store(0, Ordering::Relaxed);
+                        // Hardly any frames came: no reason to take it back.
                         0
                     };
                     if secs == 3 {
@@ -828,7 +987,7 @@ impl SessionListener for Listener {
                         let status = format!("Video arrives but can't be decoded. {}", verdict.summary);
                         self.controller.ui(move |ui| ui.set_stream_status(status));
                     }
-                    let line = self.stats_line(&sample, &verdict);
+                    let line = self.stats_line(route, &sample, &verdict);
                     report::lock(&self.report).sample(sample);
                     self.controller.ui(move |ui| ui.set_stream_stats(line));
                 }
@@ -856,12 +1015,9 @@ impl SessionListener for Listener {
             StreamEvent::HdrMode(on) => {
                 info!("host HDR mode: {on}");
                 report::lock(&self.report).event(format!("host HDR mode: {on}"));
-                self.update_hdr(|status| {
-                    status.host_hdr = Some(on);
-                    if !on {
-                        status.dynamic_metadata = false;
-                    }
-                });
+                // The metadata is looked for once per stream: what was seen
+                // counts again when the host is back in HDR.
+                self.update_hdr(|status| status.host_hdr = Some(on));
             }
             StreamEvent::CursorState {
                 x,
@@ -883,6 +1039,7 @@ impl SessionListener for Listener {
                 let message = "received in-band Dolby Vision Profile 8.1 metadata";
                 info!("{message}");
                 report::lock(&self.report).event(message);
+                self.update_hdr(|status| status.dolby_vision_metadata = true);
             }
             StreamEvent::Hdr10PlusMetadata => {
                 info!("received in-band HDR10+ dynamic metadata");
@@ -917,12 +1074,27 @@ impl SessionListener for Listener {
             } => {
                 info!("stream ended (graceful: {graceful}): {reason}");
                 *self.terminated.lock().unwrap_or_else(|p| p.into_inner()) = Some(reason.clone());
-                self.controller
-                    .end_stream_as(Some(self.generation), Some(reason), false, dropped);
+                self.controller.end_stream_as(
+                    Some(self.generation),
+                    Some(reason),
+                    false,
+                    dropped.then_some(Restart::Drop),
+                );
             }
         }
     }
 }
+
+/// Why a stream ended, when its device was removed on the host.
+const UNPAIRED: &str = "the host no longer accepts this device's pairing";
+
+/// Into a stream, when to say that "Follow the game's rhythm" does nothing.
+/// Long enough to go full screen first.
+#[cfg(not(target_os = "android"))]
+const RHYTHM_SHOWS: Duration = Duration::from_secs(12);
+
+/// How long another screen has to stay before the stream follows it.
+const SCREEN_SETTLES: Duration = Duration::from_millis(if cfg!(test) { 100 } else { 500 });
 
 impl Controller {
     #[cfg(target_os = "android")]
@@ -982,16 +1154,21 @@ impl Controller {
         session_report: SharedReport,
         launch: Launch,
     ) -> Result<(), String> {
+        let core = self.core().ok_or("Hestia is still starting")?;
         let (decoder, formats) = video.decoder;
         let mut config = launched.stream_config(&formats).map_err(|e| e.to_string())?;
         let view_only = hestia_core::host_is_this_pc(&config.session_url);
         let (ask_microphone, mut microphone_notice) = microphone::wanted(launched.settings.microphone && !view_only);
         config.microphone = ask_microphone;
         let requested = launched.settings.video_range;
-        if matches!(requested, VideoRange::Hdr10Plus | VideoRange::DolbyVision) {
-            config.hdr10plus_codecs = video.hdr10plus_codecs.clone();
+        // They need ten bits, and would come before the 8-bit formats that a
+        // stream the host has in SDR asks for first.
+        if !launched.host_streams_sdr() {
+            if matches!(requested, VideoRange::Hdr10Plus | VideoRange::DolbyVision) {
+                config.hdr10plus_codecs = video.hdr10plus_codecs.clone();
+            }
+            config.hevc_dolby_vision = requested == VideoRange::DolbyVision && video.hevc_dolby_vision;
         }
-        config.hevc_dolby_vision = requested == VideoRange::DolbyVision && video.hevc_dolby_vision;
         if requested == VideoRange::DolbyVision {
             report::lock(&session_report).field(
                 "Launch",
@@ -1017,8 +1194,13 @@ impl Controller {
         } else if launched.request.hdr && standard_hdr {
             report::lock(&session_report).field("Launch", "HDR10 game tone mapping", "off");
         }
+        // Hermes gives its own reason when it prepares an SDR stream.
         let hdr = Arc::new(Mutex::new(HdrStatus {
-            requested,
+            requested: if launched.host_streams_sdr() {
+                VideoRange::Sdr
+            } else {
+                requested
+            },
             ..Default::default()
         }));
         if cfg!(target_os = "android") && launched.request.hdr {
@@ -1030,19 +1212,17 @@ impl Controller {
         }
         #[cfg(target_os = "android")]
         let config = platform::configure_stream_network(config);
-        hestia_core::add_stream_config_to_report(&config, decoder.name(), &mut report::lock(&session_report));
-        let decoder_notice = vulkan_decode_notice(
-            launched.settings.tries_vulkan_decode(),
-            launched.request.hdr,
-            decoder.name(),
-        );
-        let decoder_name = decoder.name().to_owned();
+        {
+            let mut r = report::lock(&session_report);
+            hestia_core::add_stream_config_to_report(&config, decoder.name(), &mut r);
+            r.requested_fps(config.fps);
+        }
         let generation = self.stream_generation.fetch_add(1, Ordering::Relaxed) + 1;
         let present = Arc::new(Presentation::new(
             generation,
             video.gpu,
             launched.settings.allow_tearing,
-            launched.settings.frame_pacing == hestia_core::FramePacing::Smoothest,
+            launched.settings.frame_pacing,
         ));
         self.gpu_window.set_active(&present);
         let sink = DecodingSink::new(
@@ -1050,9 +1230,14 @@ impl Controller {
             Box::new(UiPresenter {
                 ui: self.handle(),
                 presentation: present.clone(),
+                follower: (cfg!(target_os = "linux") && launched.settings.follow_host_rhythm)
+                    .then(|| HostFollower::start(self.handle(), present.clone()))
+                    .flatten(),
             }),
         );
         sink.set_strict_gpu_only(launched.settings.strict_gpu_only);
+        #[cfg(target_os = "android")]
+        sink.set_held_debug(platform::held_debug_active());
         let decode = sink.stats();
         let (audio_sink, audio) = if view_only {
             (Box::<hestia_media::null::NullAudioSink>::default() as _, Arc::default())
@@ -1074,18 +1259,49 @@ impl Controller {
             )
         };
         let cursor = Arc::new(CursorShared::default());
+        let revealed = Arc::new(AtomicBool::new(false));
+        // The counting playback sink, held silent until the reveal.
+        let launch_audio = LaunchAudio {
+            output: audio_sink,
+            revealed: revealed.clone(),
+        };
+        let routed_report = session_report.clone();
+        let Routed {
+            video: video_sink,
+            audio: audio_sink,
+            route,
+            playback: webtransport,
+        } = StreamRoute::start(
+            &core,
+            launched,
+            launch.no_webtransport,
+            Box::new(sink),
+            Box::new(launch_audio),
+            move || report::lock(&routed_report).first_frame(),
+        );
+        let route = Arc::new(route);
+        // Before direct video asks for the stream's rate, so that a switch to
+        // it shows. Dropped with the stream, or here when the start fails.
+        #[cfg(target_os = "android")]
+        let display = platform::DisplayWatch::start(generation);
         let listener = Arc::new(Listener {
             controller: self.clone(),
             launch_seq: launch.seq,
             generation,
             decode: decode.clone(),
+            revealed: revealed.clone(),
+            in_hardware: AtomicBool::new(false),
             label: size.clone(),
+            route: route.clone(),
             stats_layout: launched.settings.stats_layout,
             last: Mutex::new(None),
             diagnosis: Mutex::default(),
             report: session_report.clone(),
             present: present.clone(),
             target_fps: config.fps,
+            asked_size: (config.width, config.height),
+            host_screen: Arc::default(),
+            intra_only: launched.settings.codec == hestia_core::CodecPreference::PyroWave,
             ten_bit_shown: Mutex::new(None),
             spikes: Mutex::new(SpikeHistory::default()),
             host_id: host_id.clone(),
@@ -1099,6 +1315,8 @@ impl Controller {
             undecoded_secs: AtomicU32::new(0),
             audio: audio.clone(),
             radio: radio.clone(),
+            #[cfg(target_os = "android")]
+            display: display.rates(),
             hdr: hdr.clone(),
             cursor: cursor.clone(),
         });
@@ -1112,13 +1330,22 @@ impl Controller {
         {
             hestia_media::direct_video::set_wanted(direct);
         }
-        let (width, height) = (config.width, config.height);
+        let (width, height, fps) = (config.width, config.height, config.fps);
         let scale = launched.settings.video_scale;
         let show_menu_button = launched.settings.show_menu_button;
         let show_stats_overlay = launched.settings.show_stats_overlay;
         let stats_position = launched.settings.stats_position;
+        let shortcuts = launched.settings.shortcuts;
         if direct {
-            platform::set_direct_video(true, width, height, config.fps, scale);
+            // The other two pacings plan with the stream's own rate.
+            #[cfg(target_os = "android")]
+            let rate = match launched.settings.frame_pacing {
+                hestia_core::FramePacing::MinLatency => platform::soonest_rate_for(fps),
+                _ => fps,
+            };
+            #[cfg(not(target_os = "android"))]
+            let rate = fps;
+            platform::set_direct_video(true, width, height, rate, scale);
         }
         self.ui(move |ui| {
             ui.clear_video();
@@ -1133,15 +1360,10 @@ impl Controller {
             ui.set_stream_show_stats(show_stats_overlay);
             ui.set_stream_stats_position(stats_position as i32);
             ui.set_stream_status("Waiting for video…".into());
+            ui.set_shortcut_labels(shortcut_labels(shortcuts));
         });
-        // The counting playback sink, held silent until the reveal.
-        let revealed = Arc::new(AtomicBool::new(false));
-        let launch_audio = LaunchAudio {
-            output: audio_sink,
-            revealed: revealed.clone(),
-        };
         let session = host
-            .connect(config, Box::new(sink), Box::new(launch_audio), listener.clone())
+            .connect(config, video_sink, audio_sink, listener.clone())
             .map_err(|e| {
                 present.close();
                 if direct {
@@ -1152,6 +1374,7 @@ impl Controller {
         let connected = Instant::now();
         if !self.launch_current(launch.seq) {
             present.close();
+            drop(webtransport);
             session.stop();
             if direct {
                 Self::stop_direct_video();
@@ -1159,19 +1382,38 @@ impl Controller {
             return Err("cancelled".into());
         }
         let details = session.details();
+        if let Some(route) = route.as_ref() {
+            let _ = route.format.set(details.video_format);
+        }
         listener.update_hdr(|status| {
             status.ten_bit = Some(details.video_format.ten_bit);
             status.hdr10plus_negotiated = details.hdr10plus;
+            status.dolby_vision_negotiated = details.hevc_dolby_vision;
         });
         let codec = format!("{:?}", details.video_format.codec);
+        // Opening it may already have ended in software.
+        let decoder_name = *decode.decoder.lock().unwrap_or_else(|p| p.into_inner());
         let codec_notice = codec_notice(
-            launched.settings.codec,
+            launch.codec,
             details.video_format.codec,
             &formats,
             &format!("{size} at {} fps", launched.request.fps),
-            &decoder_name,
+            decoder_name,
         );
-        if let Some(notice) = &codec_notice {
+        let hardware = launched.settings.hardware_decoding;
+        let decoder_notice = vulkan_decode_notice(
+            launched.settings.tries_vulkan_decode(),
+            launched.request.hdr,
+            decoder_name,
+        );
+        let told = [&codec_notice, &decoder_notice];
+        let software_notice = software_notice(hardware, decoder_name)
+            .filter(|_| !told.into_iter().flatten().any(|notice| notice.contains("software")))
+            .map(str::to_owned);
+        listener
+            .in_hardware
+            .store(hardware && !decoder_name.contains("software"), Ordering::Relaxed);
+        for notice in codec_notice.iter().chain(&software_notice) {
             warn!("{notice}");
         }
         info!("streaming {size} {codec} from {}", launched.host.name);
@@ -1200,6 +1442,8 @@ impl Controller {
         input.resize(view.0, view.1, scale);
         input.set_video(video);
         input.focused = false; // StreamView takes focus when the first picture is revealed.
+        input.capture = launch.mouse_capture && !view_only; // Starts with that focus.
+        let capture = input.capture;
         input.pen_and_touch = details.pen_and_touch();
         let view = input.view_size();
         // Hermes host offering clipboard sync (the menu's actions, and the
@@ -1211,17 +1455,16 @@ impl Controller {
             .and_then(|s| s.capabilities.as_ref())
             .is_some_and(|c| c.features.clipboard_sync);
         let clipboard_host = host_id.clone();
-        platform::set_stream_mode(true, launched.settings.orientation);
+        platform::set_stream_mode(true, launched.settings.orientation, fps);
         let mut streams = self.active_stream();
         // Closing the desktop can race with the final connection setup.
         if !self.launch_current(launch.seq) {
             drop(streams);
             present.close();
+            drop(webtransport);
             session.stop();
-            platform::set_stream_mode(false, hestia_core::StreamOrientation::default());
-            if direct {
-                Self::stop_direct_video();
-            }
+            platform::set_stream_mode(false, hestia_core::StreamOrientation::default(), 0);
+            Self::stop_direct_video();
             return Err("cancelled".into());
         }
         // The stream supplies the cursor either way — the host's burned into
@@ -1250,6 +1493,8 @@ impl Controller {
                 controller_model: launched.settings.controller_model,
                 swallowed_keys: Mutex::new(HashSet::new()),
             },
+            webtransport,
+            route,
             host_id,
             ascii_as_keys: listener.ascii_as_keys,
             input,
@@ -1258,11 +1503,14 @@ impl Controller {
             pad_menu: PadMenu::default(),
             system_keys: launched.settings.system_keys && !view_only,
             report: session_report,
+            codec: details.video_format.codec,
             decode,
             present,
             audio,
             microphone: StreamMicrophone::new(microphone),
             radio,
+            #[cfg(target_os = "android")]
+            display,
             hdr,
             host_notices: launched
                 .prepared
@@ -1271,8 +1519,10 @@ impl Controller {
                 .unwrap_or_default()
                 .into_iter()
                 .chain(view_only.then(|| VIEW_ONLY_NOTICE.to_owned()))
+                .chain(launch.rate_notice(&launched.settings))
                 .chain(codec_notice)
                 .chain(decoder_notice)
+                .chain(software_notice)
                 .chain(microphone_notice.map(str::to_owned))
                 .collect(),
             cursor,
@@ -1282,6 +1532,7 @@ impl Controller {
             previous.present.close();
             spawn("hestia-stream-stop", move || {
                 drop(previous.microphone);
+                drop(previous.webtransport);
                 previous.out.session.stop();
             });
         }
@@ -1289,8 +1540,9 @@ impl Controller {
             self.end_stream(Some(generation), Some(reason), false);
             return Ok(());
         }
-        self.open_microphone(generation);
+        self.show_microphone(generation);
         let pad = launched.settings.onscreen_controller;
+        platform::set_controller_rumble(launched.settings.controller_rumble);
         platform::set_device_motion(launched.settings.device_motion);
         if clipboard && launched.settings.clipboard_sync && !view_only {
             self.start_clipboard_sync(generation, clipboard_host);
@@ -1308,10 +1560,10 @@ impl Controller {
             ui.set_stream_zoom(1.0);
             ui.set_stream_pan_x(0.0);
             ui.set_stream_pan_y(0.0);
-            ui.set_stream_mouse_capture(false);
+            ui.set_stream_mouse_capture(capture);
             ui.set_stream_view_only(view_only);
             ui.set_pointer_capture(false);
-            if !launch.resumed {
+            if launch.restarted.is_none() {
                 ui.set_session_lines(vec!["Waiting for the first video frame…".into()]);
             }
             c.await_launch_picture(ui, generation, connected);
@@ -1355,7 +1607,12 @@ impl Controller {
                 .counts()
                 .visible_releases
                 .map_or(handoff, |count| count > 0);
-            let ready = handoff || active.present.gpu.drawn.load(Ordering::Relaxed) != 0;
+            // Nothing draws a window that is minimised or on another workspace.
+            // A stream that went on there goes on after a restart, too.
+            let decoded = cfg!(not(target_os = "android"))
+                && active.launch.restarted.is_some()
+                && active.decode.decoded.load(Ordering::Relaxed) != 0;
+            let ready = handoff || decoded || active.present.gpu.drawn.load(Ordering::Relaxed) != 0;
             (
                 active.launch,
                 ready,
@@ -1377,19 +1634,22 @@ impl Controller {
                 self.finish_launch(launch.seq);
                 ui.set_session_busy(false);
                 ui.set_screen(Screen::Stream);
+                // Only now: the launch page has no menu to mute it. Before
+                // `revealed`, or a drop could take it for muted.
+                if !launch.microphone_off {
+                    self.open_microphone(generation);
+                }
                 revealed.store(true, Ordering::Relaxed);
+                // The screen may have changed since the launch asked for it.
+                self.fit_stream_to_screen();
                 platform::set_gamepads_streaming(true);
-                let stream_notice = if launch.hdr_fallback {
-                    Some(super::launch::HDR_FALLBACK_NOTICE)
-                } else {
-                    hdr.lock().unwrap_or_else(|p| p.into_inner()).notice()
-                };
+                let stream_notice = launch
+                    .hdr_fallback
+                    .or_else(|| hdr.lock().unwrap_or_else(|p| p.into_inner()).notice());
                 // The host's notices (why HDR is 8-bit, for one) first, then the
                 // stream's own, in one toast that stays a little longer.
                 let mut lines = Vec::new();
-                if launch.resumed {
-                    lines.push("The connection was lost. The stream started again.".to_owned());
-                }
+                lines.extend(launch.restarted.map(|why| why.notice().to_owned()));
                 lines.extend(host_notices);
                 lines.extend(stream_notice.map(str::to_string));
                 if !lines.is_empty() {
@@ -1399,6 +1659,11 @@ impl Controller {
                         Duration::from_secs(4)
                     };
                     self.toast_for(lines.join("\n"), shown_for);
+                }
+                #[cfg(not(target_os = "android"))]
+                if launch.restarted.is_none() {
+                    let c = self.clone();
+                    self.ui_after(RHYTHM_SHOWS, move |_| c.explain_missing_rhythm(generation));
                 }
             }
             LaunchStatus::TimedOut => {
@@ -1411,21 +1676,65 @@ impl Controller {
         }
     }
 
+    /// Says so when "Follow the game's rhythm" is on but did nothing so far.
+    #[cfg(not(target_os = "android"))]
+    fn explain_missing_rhythm(self: &Shared, generation: u64) {
+        let hint = self
+            .active_stream()
+            .as_ref()
+            .filter(|active| active.generation == generation)
+            .and_then(|active| active.present.gpu.no_rhythm_hint(platform::native_rate_known()));
+        if let Some(hint) = hint {
+            self.toast_for(hint.to_owned(), Duration::from_secs(7));
+        }
+    }
+
     /// Stops the stream (`generation`: only if it is still that stream).
     /// The app keeps running on the host unless `quit` is set.
     /// Returns whether there was a stream to stop.
     pub(super) fn end_stream(self: &Shared, generation: Option<u64>, reason: Option<String>, quit: bool) -> bool {
-        self.end_stream_as(generation, reason, quit, false)
+        self.end_stream_as(generation, reason, quit, None)
     }
 
-    /// [`end_stream`](Self::end_stream); a stream that `dropped` starts again
-    /// by itself, once (see [`Resume`]).
+    /// Starts the stream again when its preset means another mode on the
+    /// screen it is on now. For each change of the display.
+    pub(super) fn fit_stream_to_screen(self: &Shared) {
+        let change = self.display_changes.fetch_add(1, Ordering::Relaxed) + 1;
+        let Some(unfit) = self.unfit_stream() else { return };
+        let c = self.clone();
+        // Plugging in a screen changes several things one after the other.
+        self.ui_after(SCREEN_SETTLES, move |_| {
+            let settled = c.display_changes.load(Ordering::Relaxed) == change;
+            if !settled || c.unfit_stream() != Some(unfit) {
+                return;
+            }
+            let (generation, (w, h, fps)) = unfit;
+            let reason = format!("the screen changed, {w}x{h} at {fps} fps fits it");
+            c.end_stream_as(Some(generation), Some(reason), false, Some(Restart::Screen));
+        });
+    }
+
+    /// The stream on screen and the mode its preset means there now, if that
+    /// is not the one it asked for.
+    fn unfit_stream(&self) -> Option<(u64, (u32, u32, u32))> {
+        let native = platform::native_display()?;
+        let guard = self.active_stream();
+        let active = guard.as_ref().filter(|a| a.revealed.load(Ordering::Relaxed))?;
+        Some((
+            active.generation,
+            active.launch.other_mode_on(native, platform::native_rate_known())?,
+        ))
+    }
+
+    /// [`end_stream`](Self::end_stream); with a `restart` it starts again by
+    /// itself if that is [`wanted`](Resume::wanted). One that only the screen
+    /// ends goes on when it can't.
     fn end_stream_as(
         self: &Shared,
         generation: Option<u64>,
         reason: Option<String>,
         quit: bool,
-        dropped: bool,
+        restart: Option<Restart>,
     ) -> bool {
         // Register before removing the stream so shutdown sees either the
         // active session or its pending report, even on a remote disconnect.
@@ -1434,30 +1743,41 @@ impl Controller {
         let (mut active, mut resume) = {
             let mut guard = self.active_stream();
             let stale = matches!((guard.as_ref(), generation), (Some(a), Some(g)) if a.generation != g);
+            let again = guard.as_ref().filter(|_| !stale).and_then(|active| {
+                let watching = active.revealed.load(Ordering::Relaxed);
+                let why = restart.filter(|_| Resume::wanted(restart, watching, &active.launch))?;
+                Some((why, self.reserve_launch(&active.host_id)?))
+            });
+            if restart == Some(Restart::Screen) && again.is_none() {
+                return false;
+            }
             let active = if stale { None } else { guard.take() };
             let Some(active) = active else { return false };
             // Reserved under the stream's lock: a disconnect finds either the
             // stream or the resume that follows it, and stops that one.
-            let resume = Resume::wanted(dropped, active.revealed.load(Ordering::Relaxed), &active.launch)
-                .then(|| self.reserve_launch(&active.host_id))
-                .flatten()
-                .map(|seq| Resume {
-                    seq,
-                    host_id: active.host_id.clone(),
-                    app_id: active.app_id,
-                    dropped_at: Instant::now(),
-                    reason: reason.clone().unwrap_or_default(),
-                    report: None,
-                });
+            let resume = again.map(|(why, seq)| Resume {
+                why,
+                seq,
+                host_id: active.host_id.clone(),
+                app_id: active.app_id,
+                mouse_capture: active.input.capture,
+                dropped_at: Instant::now(),
+                // What it was where this host didn't take it for a while.
+                microphone_off: (active.microphone.state()).map_or(active.launch.microphone_off, |on| !on),
+                hdr: active.launch.hdr,
+                codec: (!active.decode.decoder_failed.load(Ordering::Relaxed)).then_some(active.codec),
+                reason: reason.clone().unwrap_or_default(),
+                report: None,
+            });
             (active, resume)
         };
         let resume_seq = resume.as_ref().map(|r| r.seq);
-        if let Some(seq) = resume_seq {
+        if let Some((seq, why)) = resume.as_ref().map(|r| (r.seq, r.why)) {
             // At once, while the old stream still stops: Back cancels it.
             let c = self.clone();
             self.ui(move |ui| {
                 if c.launch_current(seq) {
-                    ui.set_session_lines(vec![launch::RESUME_STATUS.into()]);
+                    ui.set_session_lines(vec![why.status().into()]);
                     ui.set_session_busy(true);
                     ui.set_screen(Screen::Launching);
                 }
@@ -1474,6 +1794,8 @@ impl Controller {
             let _pending = pending;
             let ActiveStream {
                 out: Output { session, .. },
+                mut webtransport,
+                route,
                 host_id,
                 report: session_report,
                 decode,
@@ -1484,9 +1806,24 @@ impl Controller {
                 radio,
                 input,
                 cursor,
+                #[cfg(target_os = "android")]
+                display,
                 ..
             } = active;
+            // The codec order may have led here: measure again next time.
+            let undecoded = reason.is_some() && decode.decoded.load(Ordering::Relaxed) == 0;
+            if (undecoded || decode.decoder_failed.load(Ordering::Relaxed))
+                && let Some(core) = c.core()
+            {
+                core.forget_codec_checks();
+            }
+            #[cfg(target_os = "android")]
+            let display = display.finish();
             drop(microphone);
+            // First: what the session's end leaves missing is no fallback.
+            if let Some(webtransport) = &mut webtransport {
+                webtransport.stop();
+            }
             let totals = session.stop_with_stats();
             let radio = std::mem::take(&mut *radio.lock().unwrap_or_else(|p| p.into_inner()));
             let radio_at_end = if radio.start.is_empty() {
@@ -1503,6 +1840,9 @@ impl Controller {
             }
             {
                 let mut r = report::lock(&session_report);
+                if let Some(route) = route.as_ref() {
+                    route.report(webtransport.as_ref(), launch.shown_at, &mut r);
+                }
                 if let Some(video) = totals.video {
                     r.video_transport(&video);
                 }
@@ -1598,12 +1938,16 @@ impl Controller {
                         "compositor",
                         hestia_media::wayland_colour::checked().unwrap_or("not checked"),
                     );
+                    if let Some(note) = hestia_media::wayland_colour::HdrOutput::current().note() {
+                        r.field(section, "override", note);
+                    }
                     r.field(
                         section,
                         "10-bit window (EGL)",
                         c.gpu_window
                             .status
                             .ten_bit_window()
+                            .map(|found| found.unwrap_or_else(|why| why))
                             .unwrap_or_else(|| "not checked".into()),
                     );
                     #[cfg(feature = "vaapi")]
@@ -1705,6 +2049,13 @@ impl Controller {
                             format!("{:.1} Hz", 1e9 / refresh_ns as f64),
                         );
                     }
+                    let mut display = display.lock();
+                    for (key, value) in display.report(decode.take_display_refresh()) {
+                        r.field("Display refresh", key, value);
+                    }
+                    for (at, change) in display.take_events() {
+                        r.event_at(at, change);
+                    }
                 }
                 // Pictures the window's GPU renderer drew itself (Android
                 // hardware buffers, desktop YUV planes).
@@ -1719,6 +2070,11 @@ impl Controller {
                     "GPU video",
                     "replaced before draw",
                     gpu.superseded.load(Ordering::Relaxed),
+                );
+                r.field(
+                    "GPU video",
+                    "of these, dropped to catch up",
+                    gpu.caught_up.load(Ordering::Relaxed),
                 );
                 // The compositor's word on when those frames reached the
                 // screen, where the window has it (Wayland).
@@ -1742,21 +2098,42 @@ impl Controller {
                     let refresh = if refresh_ns > 0 {
                         format!("{:.2} ms ({:.1} Hz)", refresh_ns as f64 / 1e6, 1e9 / refresh_ns as f64)
                     } else {
-                        "interval unavailable in latest Wayland feedback".to_owned()
+                        "no fixed interval in the latest Wayland feedback".to_owned()
                     };
                     r.field("GPU video", "display refresh (as the compositor reports it)", refresh);
-                    for (label, slots) in [
-                        ("refreshes between new pictures (1 / 2 / 3+)", &glass.refreshes_between),
-                        (
-                            "refreshes between new pictures, estimated from timing (1 / 2 / 3+)",
-                            &glass.refreshes_between_estimated,
-                        ),
-                    ] {
-                        let [one, two, more] = slots.each_ref().map(|n| n.load(Ordering::Relaxed));
-                        if one + two + more > 0 {
-                            r.field("GPU video", label, format!("{one} / {two} / {more}"));
-                        }
+                    let [one, two, more] = glass.refreshes_between.each_ref().map(|n| n.load(Ordering::Relaxed));
+                    if one + two + more > 0 {
+                        r.field(
+                            "GPU video",
+                            "refreshes between new pictures (1 / 2 / 3+)",
+                            format!("{one} / {two} / {more}"),
+                        );
                     }
+                    if let Some(estimated) = glass.estimated_refreshes_text() {
+                        r.field(
+                            "GPU video",
+                            "refreshes between new pictures, estimated from timing (1 / 2 / 3+)",
+                            estimated,
+                        );
+                    }
+                }
+                #[cfg(not(target_os = "android"))]
+                r.field(
+                    "GPU video",
+                    "variable refresh (as the compositor reports it)",
+                    glass.variable_refresh_text(),
+                );
+                #[cfg(not(target_os = "android"))]
+                if let Some(followed) = gpu.host_pacing.report() {
+                    r.field("GPU video", "shown in the host's rhythm", followed);
+                }
+                #[cfg(not(target_os = "android"))]
+                let (shown, not_shown) = (&glass.rhythm, "no compositor feedback");
+                // Only direct video gets render times from the system.
+                #[cfg(target_os = "android")]
+                let (shown, not_shown) = (&decode.direct_video.rendered, decode.direct_video.not_shown());
+                for (label, value) in decode.rhythm.report(shown, not_shown) {
+                    r.field("Frame rhythm", label, value);
                 }
                 for (stage, histogram) in [
                     ("GPU picture ready to draw submission", &gpu.ready_to_draw),
@@ -1781,6 +2158,11 @@ impl Controller {
                     format!("{:.2} ms", decode.mean_decode_ms()),
                 );
             }
+            // The host ends a removed pairing's stream like that of a closed app.
+            let reason = reason.map(|reason| {
+                let unpaired = reason == APP_CLOSED && c.core().is_some_and(|core| core.pairing_refused(&host_id));
+                if unpaired { UNPAIRED.to_owned() } else { reason }
+            });
             let outcome = match (&reason, quit) {
                 (Some(reason), _) => reason.clone(),
                 (None, true) => "quit by the user".to_owned(),
@@ -1791,7 +2173,7 @@ impl Controller {
                 resume.report = c.last_report_path();
             }
             platform::set_keyboard_visible(false);
-            platform::set_stream_mode(false, hestia_core::StreamOrientation::default());
+            platform::set_stream_mode(false, hestia_core::StreamOrientation::default(), 0);
             Self::stop_direct_video();
             platform::set_gamepads_streaming(false);
             let controller = c.clone();
@@ -1820,7 +2202,7 @@ impl Controller {
                 ui.set_stream_microphone(None);
             });
             c.apply_stream_guard();
-            c.drop_ended_stream_notes();
+            c.drop_untrue_notes();
             if let Some(resume) = resume {
                 if c.launch_current(resume.seq) {
                     info!("resuming the stream after: {}", resume.reason);
@@ -1864,7 +2246,8 @@ impl Controller {
     }
 
     fn send_input(&self, event: InputEvent) {
-        if let Some(active) = self.active_stream().as_ref() {
+        if let Some(active) = self.active_stream().as_mut() {
+            active.settle_mouse();
             active.out.send(&event);
         }
     }
@@ -1911,8 +2294,8 @@ impl Controller {
             return false;
         };
         let route = {
-            let guard = self.active_stream();
-            let Some(active) = guard.as_ref().filter(|a| a.input.focused) else {
+            let mut guard = self.active_stream();
+            let Some(active) = guard.as_mut().filter(|a| a.input.focused) else {
                 return false;
             };
             // The host repeats held keys itself.
@@ -1921,6 +2304,7 @@ impl Controller {
             }
             let route = active.out.route_key(key, printed, pressed, active.out.modifiers());
             if route == KeyRoute::Host && !active.out.stray(key, pressed) {
+                active.settle_mouse();
                 active.out.send_key(key, pressed);
             }
             route
@@ -1978,14 +2362,16 @@ impl Controller {
                 return;
             }
             let was = input.captured();
-            input.focused = focused;
+            let now = Instant::now();
+            input.set_focused(focused, now);
             if !focused {
+                // The end of a captured glide, before the buttons go up.
+                out.send_all(input.take_motion(now));
                 controller_mouse.pause(|event| out.send(&event));
                 input.reset_touch(|event| out.send(&event));
                 out.release_all();
             }
-            let now = input.captured();
-            was != now
+            was != input.captured()
         };
         if capture {
             self.apply_mouse_capture(false);
@@ -2020,7 +2406,7 @@ impl Controller {
         self.push_pad_view();
     }
 
-    /// Menu → Mouse, or Ctrl+Alt+Shift+Z: the host gets relative motion from
+    /// Menu → Capture mouse, or its shortcut: the host gets relative motion from
     /// a captured pointer (games, 3D apps) or follows where the mouse points.
     pub fn toggle_mouse_capture(self: &Shared) {
         if !platform::has_pointer_capture() {
@@ -2034,6 +2420,7 @@ impl Controller {
                 self.toast(VIEW_ONLY_NOTICE);
                 return;
             }
+            active.out.send_all(active.input.take_motion(Instant::now()));
             active.input.capture = !active.input.capture;
         }
         self.apply_mouse_capture(true);
@@ -2046,12 +2433,16 @@ impl Controller {
         let c = self.clone();
         self.ui(move |ui| {
             // Focus may have changed while this request waited in the UI queue.
-            let (mode, engaged) = {
+            let (mode, engaged, shortcut) = {
                 let guard = c.active_stream();
                 let Some(active) = guard.as_ref().filter(|a| a.generation == generation) else {
                     return;
                 };
-                (active.input.capture, active.input.captured())
+                (
+                    active.input.capture,
+                    active.input.captured(),
+                    active.out.shortcuts.mouse_capture,
+                )
             };
             if !ui.set_pointer_capture(engaged) && engaged {
                 let mut guard = c.active_stream();
@@ -2067,11 +2458,11 @@ impl Controller {
             ui.set_stream_mouse_capture(mode);
             if notify {
                 c.toast(if engaged {
-                    "Mouse captured for the host. Ctrl+Alt+Shift+Z frees it."
+                    format!("Mouse captured for the host. {} frees it.", shortcut.label())
                 } else if mode {
-                    "Mouse capture will start when the stream has focus."
+                    "Mouse capture will start when the stream has focus.".into()
                 } else {
-                    "Mouse free: the host's cursor goes where you point."
+                    "Mouse free: the host's cursor goes where you point.".into()
                 });
             }
         });
@@ -2079,16 +2470,39 @@ impl Controller {
 
     /// Relative mouse motion from the platform (unaccelerated where it can
     /// be), used while the pointer is captured.
-    pub fn stream_mouse_motion(&self, dx: f64, dy: f64) {
-        let mut guard = self.active_stream();
-        let Some(ActiveStream { input, out, .. }) = guard.as_mut() else {
-            return;
+    pub fn stream_mouse_motion(self: &Shared, dx: f64, dy: f64) {
+        let flush = {
+            let mut guard = self.active_stream();
+            let Some(active) = guard.as_mut() else { return };
+            if !active.input.captured() {
+                return;
+            }
+            let now = Instant::now();
+            active.out.send_all(active.input.relative_motion(dx, dy, now));
+            active.input.flush_delay(now).map(|delay| (delay, active.generation))
         };
-        if input.captured()
-            && let Some(event) = input.relative_motion(dx, dy, Instant::now())
-        {
-            out.send(&event);
+        if let Some((delay, generation)) = flush {
+            self.schedule_motion_flush(delay, generation);
         }
+    }
+
+    /// Sends the end of a glide when no further move carries it.
+    fn schedule_motion_flush(self: &Shared, delay: Duration, generation: u64) {
+        let c = self.clone();
+        self.ui_after(delay, move |_| {
+            let again = {
+                let mut guard = c.active_stream();
+                let Some(active) = guard.as_mut().filter(|a| a.generation == generation) else {
+                    return;
+                };
+                let now = Instant::now();
+                active.out.send_all(active.input.flush_motion(now));
+                active.input.flush_delay(now)
+            };
+            if let Some(delay) = again {
+                c.schedule_motion_flush(delay, generation);
+            }
+        });
     }
 
     /// `kind`: 0 down, 1 up, 2 move, 3 cancel. `button`: 1 left, 2 middle,
@@ -2096,7 +2510,8 @@ impl Controller {
     /// its size, `screen` the point in the stream view. Touch goes to the
     /// on-screen controller when it lands on it; otherwise it follows the
     /// touch mode (trackpad, mouse or real touches). Mice position the host
-    /// cursor absolutely inside the video, or only click while captured.
+    /// cursor absolutely inside the video, or only click while captured (and
+    /// do neither while the captured stream waits for the focus).
     ///
     /// Where the platform hands over touches itself
     /// ([`Controller::stream_raw_pointer`]), a touch here only says that the
@@ -2126,22 +2541,35 @@ impl Controller {
                 }
                 return;
             }
+            if !touch && active.input.keeps_mouse(kind, button, Instant::now()) {
+                return;
+            }
             if !touch && active.input.captured() {
                 if let Some(event) = stream_input::captured_button(kind, button) {
+                    // Where the mouse was when it clicked.
+                    active.out.send_all(active.input.take_motion(Instant::now()));
                     active.out.send(&event);
                 }
                 return;
             }
             if !touch {
                 let cursor = active.cursor.clone();
-                active.out.send_all(stream_input::absolute_pointer(
-                    kind,
-                    button,
-                    (x, y),
-                    (width, height),
-                    false,
-                ));
+                let now = Instant::now();
+                let mut events = stream_input::absolute_pointer(kind, button, (x, y), (width, height), false);
+                if kind == 2 {
+                    let position = events.next();
+                    let due = position.and_then(|position| active.input.absolute_motion(position, now));
+                    active.out.send_all(due);
+                } else {
+                    // Never an older position after the click's own.
+                    active.out.send_all(active.input.take_motion(now));
+                    active.out.send_all(events);
+                }
+                let flush = active.input.flush_delay(now).map(|delay| (delay, active.generation));
                 drop(guard);
+                if let Some((delay, generation)) = flush {
+                    self.schedule_motion_flush(delay, generation);
+                }
                 // Cursor mode: the overlay follows the pointer here, from the
                 // very coordinates the packet carries — no round trip.
                 cursor.local(self, (x, y), (width, height));
@@ -2176,6 +2604,7 @@ impl Controller {
                 let video = input.video();
                 let point = video.local(input.view_point(&pointer));
                 if let Some(event) = stream_input::pen(&pointer, point, video.size) {
+                    out.send_all(input.take_motion(Instant::now()));
                     out.send(&event);
                 }
                 pen_cursor = Some((point, video.size));
@@ -2236,8 +2665,11 @@ impl Controller {
         if self.pad_event(kind, finger, screen) {
             return;
         }
-        let Some(video) = self.active_stream().as_ref().map(|a| a.input.video()) else {
-            return;
+        let video = {
+            let mut guard = self.active_stream();
+            let Some(active) = guard.as_mut() else { return };
+            active.settle_mouse();
+            active.input.video()
         };
         let local = video.local(screen);
         let mode = self.touch_mode();
@@ -2253,10 +2685,8 @@ impl Controller {
         if mode == TouchMode::Trackpad {
             return self.trackpad_event(kind, local.0, local.1, video.size.0);
         }
-        if let Some(active) = self.active_stream().as_ref() {
-            active
-                .out
-                .send_all(stream_input::absolute_pointer(kind, 0, local, video.size, true));
+        if let Some(ActiveStream { input, out, .. }) = self.active_stream().as_mut() {
+            input.direct_touch(kind, local, video.size, |event| out.send(&event));
         }
         // Cursor mode: mouse-mode touches place the host cursor absolutely,
         // so the overlay follows the finger from the same coordinates.
@@ -2616,8 +3046,12 @@ impl Controller {
     }
 
     pub fn stream_scroll(&self, dx: f32, dy: f32) {
-        if let Some(event) = stream_input::scroll(dx, dy) {
-            self.send_input(event);
+        if let Some(event) = stream_input::scroll(dx, dy)
+            && let Some(active) = self.active_stream().as_mut()
+            && !active.input.capture_waits()
+        {
+            active.settle_mouse();
+            active.out.send(&event);
         }
     }
 
@@ -2672,13 +3106,16 @@ fn codec_notice(
     let wanted = match chosen {
         CodecPreference::Hevc => VideoCodec::Hevc,
         CodecPreference::Av1 => VideoCodec::Av1,
-        CodecPreference::Auto | CodecPreference::H264 | CodecPreference::PyroWave => return None,
+        CodecPreference::PyroWave => VideoCodec::PyroWave,
+        CodecPreference::Auto | CodecPreference::H264 => return None,
     };
     if used == wanted {
         return None;
     }
     let (wanted_name, used_name) = (label(wanted), label(used));
-    let why = if formats.iter().any(|f| f.codec == wanted) {
+    let why = if wanted == VideoCodec::PyroWave {
+        "PyroWave has no HDR on this device".to_owned()
+    } else if formats.iter().any(|f| f.codec == wanted) {
         format!("The host doesn't offer {wanted_name} for this stream")
     } else {
         format!("This device has no {wanted_name} decoder for {mode}")
@@ -2704,8 +3141,32 @@ fn vulkan_decode_notice(requested: bool, hdr: bool, decoder: &str) -> Option<Str
     })
 }
 
+/// The notice when hardware decoding is on but the stream starts in software.
+fn software_notice(hardware: bool, decoder: &str) -> Option<&'static str> {
+    (hardware && decoder.contains("software")).then_some("Hardware decoding is unavailable here. Decoding in software.")
+}
+
+/// Whether to say now that software took over: once, with the picture on
+/// screen, where the banner is seen.
+fn software_took_over(in_hardware: &AtomicBool, revealed: bool, decoder: &str) -> bool {
+    revealed && decoder.contains("software") && in_hardware.swap(false, Ordering::Relaxed)
+}
+
 #[cfg(test)]
 mod tests {
+
+    #[test]
+    fn software_taking_over_is_said_once() {
+        let took_over = super::software_took_over;
+        let in_hardware = super::AtomicBool::new(true);
+        assert!(!took_over(&in_hardware, true, "VA-API (hardware)"));
+        // Not before the picture is there to show it on.
+        assert!(!took_over(&in_hardware, false, "OpenH264 (software)"));
+        assert!(took_over(&in_hardware, true, "OpenH264 (software)"));
+        assert!(!took_over(&in_hardware, true, "OpenH264 (software)"));
+        // Hardware decoding off, or already said at the start.
+        assert!(!took_over(&super::AtomicBool::new(false), true, "OpenH264 (software)"));
+    }
 
     #[test]
     fn another_codec_than_the_chosen_one_is_explained() {
@@ -2726,6 +3187,10 @@ mod tests {
         assert_eq!(
             notice(CodecPreference::Hevc, VideoCodec::H264, &both, "VA-API (hardware)").as_deref(),
             Some("The host doesn't offer HEVC for this stream. Streaming in H.264.")
+        );
+        assert_eq!(
+            notice(CodecPreference::PyroWave, VideoCodec::Hevc, &both, "MediaCodec").as_deref(),
+            Some("PyroWave has no HDR on this device. Streaming in HEVC.")
         );
         for chosen in [CodecPreference::Auto, CodecPreference::H264, CodecPreference::Hevc] {
             assert_eq!(notice(chosen, VideoCodec::Hevc, &both, "VA-API (hardware)"), None);
@@ -2765,6 +3230,7 @@ mod tests {
             capabilities: None,
             diagnostics: None,
             error: None,
+            answered_by: None,
         };
         // Nothing says Hermes: other hosts keep UTF-8 text for any layout.
         assert!(!super::types_ascii_as_keys(&snapshot));
@@ -2787,7 +3253,7 @@ mod tests {
     #[test]
     fn statistics_say_how_ten_bit_video_is_shown() {
         let sample = StatsSample::default();
-        let line = |shown| super::format_stats("1920×1080 Hevc", shown, &sample, StatsLayout::Vertical);
+        let line = |shown| super::format_stats("1920×1080 Hevc", None, None, shown, &sample, StatsLayout::Vertical);
         assert_eq!(line(None).lines().nth(1), Some("0 fps"));
         for (shown, text) in [
             (TenBitShown::Hdr, "HDR"),
@@ -2796,6 +3262,71 @@ mod tests {
         ] {
             let line = line(Some(shown));
             assert_eq!(line.lines().take(2).collect::<Vec<_>>(), ["1920×1080 Hevc", text]);
+        }
+    }
+
+    /// A second in which WebTransport played: `received` pictures from it,
+    /// `lost` ones, and nothing new from GameStream.
+    fn second_without_gamestream(received: u64, lost: u64, direct: bool) -> (super::Totals, super::Totals) {
+        let before = super::Totals {
+            at: Instant::now(),
+            stats: StreamStats {
+                frames: 600,
+                bytes: 30_000_000,
+                lost_frames: 5,
+                host_latency_us: 90_000,
+                host_latency_frames: 10,
+                target_kbps: Some(20_000),
+                ..Default::default()
+            },
+            decoded: 600,
+            decode_us: 0,
+            decoder_dropped: 0,
+            superseded: 0,
+            direct_superseded: 0,
+            direct_outputs: direct.then_some(600),
+            direct_releases: direct.then_some(600),
+            direct_surface_generation: direct.then_some(1),
+        };
+        let mut after = before.clone();
+        after.stats.frames += received;
+        after.stats.bytes += 2_500_000 * received / 60;
+        after.stats.lost_frames += lost;
+        after.decoded += received;
+        after.decode_us += 3_000 * received;
+        after.direct_outputs = after.direct_outputs.map(|n| n + received);
+        after.direct_releases = after.direct_releases.map(|n| n + received);
+        (before, after)
+    }
+
+    #[test]
+    fn statistics_are_true_without_the_gamestream_copy() {
+        for direct in [false, true] {
+            let mut tracker = super::diagnosis::DiagnosisTracker::default();
+            let (before, after) = second_without_gamestream(60, 0, direct);
+            for _ in 0..10 {
+                let (window, sample) = super::measure(&before, &after, 1.0, 60, false);
+                assert_eq!(tracker.sample(&window).bottleneck, Bottleneck::None);
+                let route = Some("WebTransport".into());
+                let line = super::format_stats("1080p", None, route, None, &sample, StatsLayout::Horizontal);
+                let rate = if direct { "60 in / 60 released fps" } else { "60 fps" };
+                let start = format!("1080p  ·  WebTransport  ·  {rate}  ·  20.0 Mbps (target 20.0)");
+                assert!(line.starts_with(&start), "{line}");
+                // Only GameStream carries the host's own time: none is better than an old one.
+                assert!(!line.contains("host "), "{line}");
+            }
+        }
+    }
+
+    #[test]
+    fn webtransport_loss_is_a_network_problem() {
+        for (received, lost) in [(57, 3), (20, 40), (0, 60)] {
+            for direct in [false, true] {
+                let (before, after) = second_without_gamestream(received, lost, direct);
+                let (window, _) = super::measure(&before, &after, 1.0, 60, false);
+                let verdict = super::diagnosis::diagnose(&window);
+                assert_eq!(verdict.bottleneck, Bottleneck::Network, "{received} and {lost} lost");
+            }
         }
     }
 
@@ -2808,9 +3339,12 @@ mod tests {
         };
         assert_eq!(status.notice(), None);
         status.host_hdr = Some(false);
-        assert_eq!(status.notice(), Some("The host is sending SDR for this session."));
+        assert!(status.notice().unwrap().starts_with("The host's display is in SDR"));
         status.host_hdr = Some(true);
         assert_eq!(status.notice(), Some("Receiving HDR10 video."));
+        status.shown = Some(TenBitShown::ToneMapped);
+        assert!(status.notice().unwrap().contains("shown as SDR"));
+        status.shown = Some(TenBitShown::Hdr);
         status.requested = VideoRange::Hdr10Plus;
         assert_eq!(
             status.notice(),
@@ -2820,6 +3354,27 @@ mod tests {
         assert_eq!(status.notice(), Some("Receiving HDR10. Waiting for HDR10+ metadata."));
         status.dynamic_metadata = true;
         assert_eq!(status.notice(), Some("Receiving HDR10+ video and dynamic metadata."));
+
+        status.requested = VideoRange::DolbyVision;
+        let notice = |status: &super::HdrStatus| status.notice().unwrap();
+        assert_eq!(
+            notice(&status),
+            "Dolby Vision is unavailable for this stream. Receiving HDR10+ video."
+        );
+        status.dynamic_metadata = false;
+        assert_eq!(
+            notice(&status),
+            "Dolby Vision is unavailable for this stream. Receiving HDR10."
+        );
+        status.dolby_vision_negotiated = true;
+        assert_eq!(notice(&status), "Receiving HDR10. Waiting for Dolby Vision metadata.");
+        status.dolby_vision_metadata = true;
+        assert_eq!(notice(&status), "Receiving Dolby Vision video and metadata.");
+        // The host's display goes to SDR and back.
+        status.host_hdr = Some(false);
+        assert!(notice(&status).starts_with("The host's display is in SDR"));
+        status.host_hdr = Some(true);
+        assert_eq!(notice(&status), "Receiving Dolby Vision video and metadata.");
     }
 
     use super::*;

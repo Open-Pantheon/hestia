@@ -8,13 +8,14 @@
 mod motion;
 pub(crate) mod tester;
 
+use std::collections::HashMap;
 use std::fs::{File, OpenOptions};
-use std::io;
-use std::os::fd::{AsRawFd, RawFd};
-use std::os::unix::fs::OpenOptionsExt;
+use std::io::{self, Read, Write};
+use std::os::fd::{AsRawFd, FromRawFd, RawFd};
+use std::os::unix::fs::{MetadataExt, OpenOptionsExt};
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
-use std::sync::{Mutex, OnceLock};
+use std::sync::{LazyLock, Mutex, OnceLock};
 use std::time::{Duration, Instant};
 
 use hestia_core::settings::GamepadSource as Source;
@@ -79,6 +80,8 @@ struct Pad {
     rumble: Option<i16>,
     can_rumble: bool,
     menu: crate::navigation::MenuInput,
+    /// Another window has the controller: it counts as let go here.
+    away: bool,
     grabbed: bool,
     grab_error: Option<io::ErrorKind>,
     motion: Option<Motion>,
@@ -87,14 +90,38 @@ struct Pad {
 }
 
 /// Rumble requests from the stream, applied by the controller thread.
-static RUMBLE: Mutex<Vec<(i32, u16, u16)>> = Mutex::new(Vec::new());
+struct RumbleQueue {
+    requests: Mutex<Vec<(i32, u16, u16)>>,
+    /// An eventfd, readable while requests wait, to end the thread's poll.
+    /// Without it they wait for the poll's timeout.
+    wake: Option<File>,
+}
+
+static RUMBLE: LazyLock<RumbleQueue> = LazyLock::new(RumbleQueue::new);
 static STREAM_SERIAL: AtomicUsize = AtomicUsize::new(0);
 static WINDOW_FOCUSED: AtomicBool = AtomicBool::new(false);
+/// The window was in front, and another one is now. Not the same as the
+/// above: a seat without a keyboard never gives a window the focus. One that
+/// loses its last keyboard takes the focus away, which looks the same as
+/// another window here. It is rare: a power button counts as a keyboard.
+static WINDOW_LEFT: AtomicBool = AtomicBool::new(false);
 
 /// Only direct mode requests exclusive evdev access, and only
 /// while this window is in front. The reader owns all device descriptors.
 pub fn set_window_focused(focused: bool) {
-    WINDOW_FOCUSED.store(focused, Ordering::Release);
+    let was = WINDOW_FOCUSED.swap(focused, Ordering::AcqRel);
+    if was != focused {
+        WINDOW_LEFT.store(!focused, Ordering::Release);
+    }
+}
+
+/// Another program has the controllers while its window is in front. evdev
+/// gives them to everyone, so without this they would go on playing here too.
+fn follow_window(pads: &mut [Pad], left: bool) {
+    for pad in pads.iter_mut().filter(|pad| pad.away != left) {
+        pad.away = left;
+        pad.report();
+    }
 }
 
 pub fn stream_started() {
@@ -104,10 +131,45 @@ pub fn stream_started() {
 
 /// The host asked controller `device` to rumble (-1: every controller).
 pub fn rumble(device: i32, low: u16, high: u16) {
-    RUMBLE
-        .lock()
-        .unwrap_or_else(|p| p.into_inner())
-        .push((device, low, high));
+    RUMBLE.push((device, low, high));
+}
+
+/// Whether a rumble request for `device` is for controller `pad`. Only -1
+/// means every controller: the on-screen one's key is negative too.
+fn rumble_is_for(device: i32, pad: i32) -> bool {
+    device == -1 || device == pad
+}
+
+impl RumbleQueue {
+    fn new() -> Self {
+        // SAFETY: eventfd takes no pointers.
+        let fd = unsafe { libc::eventfd(0, libc::EFD_NONBLOCK | libc::EFD_CLOEXEC) };
+        Self {
+            requests: Mutex::new(Vec::new()),
+            // SAFETY: the new descriptor has no other owner.
+            wake: (fd >= 0).then(|| unsafe { File::from_raw_fd(fd) }),
+        }
+    }
+
+    fn push(&self, request: (i32, u16, u16)) {
+        self.requests.lock().unwrap_or_else(|p| p.into_inner()).push(request);
+        if let Some(mut wake) = self.wake.as_ref() {
+            let _ = wake.write(&1u64.to_ne_bytes());
+        }
+    }
+
+    fn take(&self) -> Vec<(i32, u16, u16)> {
+        // Cleared first: a request that arrives in between ends the next poll.
+        if let Some(mut wake) = self.wake.as_ref() {
+            let _ = wake.read(&mut [0; 8]);
+        }
+        std::mem::take(&mut *self.requests.lock().unwrap_or_else(|p| p.into_inner()))
+    }
+
+    /// For the poll list, which skips a descriptor of -1.
+    fn wake_fd(&self) -> RawFd {
+        self.wake.as_ref().map_or(-1, File::as_raw_fd)
+    }
 }
 
 fn has_bit(bits: &[u8], n: usize) -> bool {
@@ -126,7 +188,11 @@ fn gamepad_capabilities(keys: &[u8], axes: &[u8]) -> bool {
         && !key(KEY_A)
         && ((axis(padmap::ABS_X) && axis(padmap::ABS_Y))
             || (axis(padmap::ABS_HAT0X) && axis(padmap::ABS_HAT0Y))
-            || (padmap::BTN_DPAD_UP..=padmap::BTN_DPAD_RIGHT).all(key))
+            || has_dpad_buttons(keys))
+}
+
+fn has_dpad_buttons(keys: &[u8]) -> bool {
+    (padmap::BTN_DPAD_UP..=padmap::BTN_DPAD_RIGHT).all(|code| has_bit(keys, usize::from(code)))
 }
 
 fn abs_info(fd: RawFd, axis: u16) -> io::Result<libc::input_absinfo> {
@@ -159,6 +225,18 @@ fn steam_virtual(identity: Option<&libc::input_id>, name: &str) -> bool {
         || name.to_ascii_lowercase().starts_with("steam virtual gamepad")
 }
 
+/// 8BitDo's controllers with Xbox buttons, as the kernel's generic driver
+/// shows them. They number the buttons by name. So do 8BitDo's
+/// Nintendo-style ones, but there X is the top button. Taken from SDL's and
+/// the community's controller lists.
+const EIGHTBITDO_XBOX_STYLE: [u16; 10] = [
+    0x3011, 0x3012, 0x3013, // Ultimate
+    0x3015, 0x3016, 0x3017, // Ultimate C
+    0x301b, 0x301d, // Ultimate 2C
+    0x6012, // Ultimate 2
+    0x901b, // Ultimate 3
+];
+
 /// Whether the controller names X and Y instead of placing them, see
 /// [`Layout::xy_by_name`]. Xbox and Valve drivers do, Steam's virtual
 /// controller and any other brand on the Xbox driver (`xpad`) included.
@@ -169,6 +247,7 @@ fn xy_by_name(identity: Option<&libc::input_id>, name: &str, driver: Option<&str
         || identity.is_some_and(|id| match (id.vendor, id.product) {
             // The first Bluetooth Xbox One controller has an order of its own.
             (0x045e, 0x02e0) => false,
+            (0x2dc8, product) => EIGHTBITDO_XBOX_STYLE.contains(&product),
             (vendor, _) => vendor == 0x045e || vendor == 0x28de,
         })
 }
@@ -422,6 +501,7 @@ impl Pad {
         }
         let layout = Layout {
             xy_by_name: xy_by_name(identity.as_ref(), &name, driver(&path).as_deref()),
+            hat_dpad: padmap::hat_is_dpad(ranges[usize::from(padmap::ABS_HAT0X)], has_dpad_buttons(&keys)),
             ..Layout::detect(|axis| ranges.get(usize::from(axis)).is_some_and(Option::is_some))
         };
 
@@ -468,6 +548,7 @@ impl Pad {
             rumble: None,
             can_rumble,
             menu: Default::default(),
+            away: false,
             grabbed: false,
             grab_error: None,
             motion: None,
@@ -585,7 +666,11 @@ impl Pad {
     /// Only live reports drive navigation. Initial and resync snapshots
     /// update the held buttons without turning them into menu actions.
     fn report(&mut self) -> u32 {
-        let now = self.state.snapshot();
+        let now = if self.away {
+            Default::default()
+        } else {
+            self.state.snapshot()
+        };
         if self.sent == Some(now) {
             return 0;
         }
@@ -662,9 +747,35 @@ pub fn start_with_navigation(navigate: impl Fn(Navigation) + Send + 'static) {
     }
 }
 
+/// Why a scan did not keep a node it could open.
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum LeftOut {
+    NoSouthButton,
+    Incompatible,
+    Source,
+}
+
+/// Inode and change time: a new device under the same name or new
+/// permissions change them.
+type Stamp = (u64, i64, i64);
+
+fn stamp(node: &Path) -> Option<Stamp> {
+    let node = std::fs::metadata(node).ok()?;
+    Some((node.ino(), node.ctime(), node.ctime_nsec()))
+}
+
 /// The summary for the log, and how many gamepads `source` leaves out.
-fn scan(pads: &mut Vec<Pad>, next_id: &mut i32, source: Source) -> (String, usize) {
-    let dir = match std::fs::read_dir("/dev/input") {
+/// `known` remembers the nodes left out: closing one can take the kernel
+/// many milliseconds, and no controller is read meanwhile.
+fn scan(
+    dir: &Path,
+    pads: &mut Vec<Pad>,
+    next_id: &mut i32,
+    source: Source,
+    known: &mut HashMap<PathBuf, (Stamp, LeftOut)>,
+    open: impl Fn(PathBuf) -> Result<Pad, Skip>,
+) -> (String, usize) {
+    let dir = match std::fs::read_dir(dir) {
         Ok(dir) => dir,
         Err(e) => return (format!("cannot scan /dev/input ({e})"), 0),
     };
@@ -674,6 +785,10 @@ fn scan(pads: &mut Vec<Pad>, next_id: &mut i32, source: Source) -> (String, usiz
     let mut failed = 0;
     let mut other = 0;
     let mut filtered = 0;
+    let mut ignored = 0;
+    let mut opened = Vec::new();
+    // Auto needs the Steam controllers again once the last direct one is gone.
+    let reconsider = source == Source::Auto && pads.iter().all(Pad::is_steam);
     for entry in dir {
         let Ok(entry) = entry else {
             failed += 1;
@@ -687,15 +802,41 @@ fn scan(pads: &mut Vec<Pad>, next_id: &mut i32, source: Source) -> (String, usiz
         if !is_event || pads.iter().any(|p| p.path == path) {
             continue;
         }
-        match Pad::open(path) {
-            Ok(pad) => pads.push(pad),
-            Err(Skip::Io(e)) if e.kind() == io::ErrorKind::PermissionDenied => denied += 1,
-            Err(Skip::Io(_)) => failed += 1,
-            Err(Skip::NoSouthButton) => other += 1,
-            Err(Skip::Incompatible) => filtered += 1,
+        let stamp = stamp(&path);
+        let left_out = match known.remove(&path) {
+            Some((at, why)) if Some(at) == stamp && !(reconsider && why == LeftOut::Source) => why,
+            _ => match open(path.clone()) {
+                Ok(pad) => {
+                    pads.push(pad);
+                    opened.push((path, stamp));
+                    continue;
+                }
+                // Not remembered: a failed open costs nothing.
+                Err(Skip::Io(e)) => {
+                    if e.kind() == io::ErrorKind::PermissionDenied {
+                        denied += 1;
+                    } else {
+                        failed += 1;
+                    }
+                    continue;
+                }
+                Err(Skip::NoSouthButton) => LeftOut::NoSouthButton,
+                Err(Skip::Incompatible) => LeftOut::Incompatible,
+            },
+        };
+        match left_out {
+            LeftOut::NoSouthButton => other += 1,
+            LeftOut::Incompatible => filtered += 1,
+            LeftOut::Source => ignored += 1,
+        }
+        known.extend(stamp.map(|at| (path, (at, left_out))));
+    }
+    ignored += select_source(source, pads, Pad::disconnect);
+    for (path, stamp) in opened {
+        if !pads.iter().any(|p| p.path == path) {
+            known.extend(stamp.map(|at| (path, (at, LeftOut::Source))));
         }
     }
-    let ignored = select_source(source, pads, Pad::disconnect);
     let steam = pads.iter().filter(|p| p.is_steam()).count();
     let skipped = if source == Source::Steam {
         "direct"
@@ -728,6 +869,7 @@ fn run(navigate: impl Fn(Navigation)) {
     );
     let mut source = Source::default();
     let mut pads: Vec<Pad> = Vec::new();
+    let mut known = HashMap::new();
     let mut next_id = 1;
     let mut scanned: Option<Instant> = None;
     let mut summary = String::new();
@@ -747,8 +889,18 @@ fn run(navigate: impl Fn(Navigation)) {
         let rescan = changed || started || scanned.is_none_or(|at| at.elapsed() >= RESCAN);
         let mut ignored = 0;
         if rescan {
+            if changed {
+                known.clear();
+            }
             let latest;
-            (latest, ignored) = scan(&mut pads, &mut next_id, source);
+            (latest, ignored) = scan(
+                Path::new("/dev/input"),
+                &mut pads,
+                &mut next_id,
+                source,
+                &mut known,
+                Pad::open,
+            );
             for pad in &mut pads {
                 if started || changed {
                     pad.menu = Default::default();
@@ -803,9 +955,8 @@ fn run(navigate: impl Fn(Navigation)) {
             navigate(Navigation::OfferSteam);
         }
         tester::inventory(&pads, &summary);
-        let requests = std::mem::take(&mut *RUMBLE.lock().unwrap_or_else(|p| p.into_inner()));
-        for (device, low, high) in requests {
-            for pad in pads.iter_mut().filter(|p| device < 0 || p.id == device) {
+        for (device, low, high) in RUMBLE.take() {
+            for pad in pads.iter_mut().filter(|p| rumble_is_for(device, p.id)) {
                 pad.set_rumble(low, high);
             }
         }
@@ -818,7 +969,8 @@ fn run(navigate: impl Fn(Navigation)) {
                 motion.follow(platform::motion_rates(pad.id));
             }
         }
-        // Every gamepad, then the motion sensors in use.
+        // Every gamepad, then the motion sensors in use, then the wake for
+        // rumble.
         let sensors: Vec<(usize, RawFd)> = pads
             .iter()
             .enumerate()
@@ -828,6 +980,7 @@ fn run(navigate: impl Fn(Navigation)) {
             .iter()
             .map(|p| p.file.as_raw_fd())
             .chain(sensors.iter().map(|&(_, fd)| fd))
+            .chain([RUMBLE.wake_fd()])
             .map(|fd| libc::pollfd {
                 fd,
                 events: libc::POLLIN,
@@ -839,6 +992,8 @@ fn run(navigate: impl Fn(Navigation)) {
         if ready < 0 {
             continue;
         }
+        // Before the events below: the window may have changed since.
+        follow_window(&mut pads, WINDOW_LEFT.load(Ordering::Acquire));
         let (gamepad_fds, sensor_fds) = fds.split_at(pads.len());
         for (fd, &(i, _)) in sensor_fds.iter().zip(&sensors) {
             if fd.revents != 0 {
@@ -878,6 +1033,42 @@ mod tests {
     use crate::gamepad::Controllers;
     use crate::padmap::{ABS_RX, ABS_RY, ABS_RZ, ABS_X, ABS_Y, ABS_Z};
 
+    #[test]
+    fn another_window_takes_the_controller() {
+        use crate::padmap::{BTN_EAST, BTN_SOUTH};
+        let mut pads = [pad(1, "pad")];
+        let held = |pads: &[Pad; 1]| pads[0].sent.unwrap().0;
+        let layout = pads[0].layout;
+        pads[0].state.key(&layout, BTN_SOUTH, true);
+        pads[0].report();
+        assert_ne!(held(&pads), 0);
+        follow_window(&mut pads, true);
+        assert_eq!(held(&pads), 0, "let go");
+        pads[0].state.key(&layout, BTN_EAST, true);
+        assert_eq!(pads[0].report(), 0);
+        assert_eq!(held(&pads), 0, "not for this window");
+        // Back again: what is held now counts.
+        pads[0].state.key(&layout, BTN_SOUTH, false);
+        follow_window(&mut pads, false);
+        let state = pads[0].state.snapshot();
+        assert_eq!(pads[0].sent, Some(state));
+        assert_ne!(state.0, 0);
+    }
+
+    #[test]
+    fn only_a_window_that_had_the_focus_can_be_left() {
+        // The only test that sets these.
+        let left = || WINDOW_LEFT.load(Ordering::Acquire);
+        set_window_focused(false);
+        assert!(!left(), "no keyboard on this seat");
+        set_window_focused(true);
+        assert!(!left());
+        set_window_focused(false);
+        assert!(left());
+        set_window_focused(true);
+        assert!(!left());
+    }
+
     pub(super) fn pad(id: i32, name: &str) -> Pad {
         let mut ranges = [None; 0x20];
         for axis in [ABS_X, ABS_Y, ABS_RX, ABS_RY] {
@@ -903,6 +1094,7 @@ mod tests {
             rumble: None,
             can_rumble: false,
             menu: Default::default(),
+            away: false,
             grabbed: false,
             grab_error: None,
         }
@@ -953,6 +1145,13 @@ mod tests {
             (id(0x045e, 0x028e), "Microsoft X-Box 360 pad", Some("xpad"), true),
             (id(0x045e, 0x0b13), "Xbox Wireless Controller", Some("microsoft"), true),
             (id(0x2dc8, 0x3106), "8BitDo Ultimate", Some("xpad"), true),
+            (
+                id(0x2dc8, 0x301b),
+                "8BitDo Ultimate 2C Wireless",
+                Some("hid-generic"),
+                true,
+            ),
+            (id(0x2dc8, 0x6006), "8BitDo Pro 2", Some("hid-generic"), false),
             (id(0x045e, 0x02e0), "Xbox Wireless Controller", Some("microsoft"), false),
             (id(0x054c, 0x09cc), "Wireless Controller", Some("playstation"), false),
             (
@@ -1041,6 +1240,146 @@ mod tests {
         // InputPlumber reads the physical pad exclusively.
         pads[0].grab_error = Some(io::ErrorKind::ResourceBusy);
         assert!(steam_only(Source::Direct, left_out, &pads));
+    }
+
+    /// A stand-in for /dev/input that counts how often each node is opened.
+    struct Nodes {
+        dir: PathBuf,
+        opens: std::cell::RefCell<Vec<PathBuf>>,
+        known: HashMap<PathBuf, (Stamp, LeftOut)>,
+        pads: Vec<Pad>,
+    }
+
+    impl Nodes {
+        fn new(test: &str, names: &[&str]) -> Self {
+            let dir = std::env::temp_dir().join(format!("hestia-pads-{test}-{}", std::process::id()));
+            let _ = std::fs::remove_dir_all(&dir);
+            std::fs::create_dir_all(&dir).unwrap();
+            for name in names {
+                std::fs::write(dir.join(name), "").unwrap();
+            }
+            Self {
+                dir,
+                opens: Default::default(),
+                known: HashMap::new(),
+                pads: Vec::new(),
+            }
+        }
+
+        /// The nodes opened by one scan, and the gamepads left out.
+        fn scan(&mut self, source: Source) -> (Vec<String>, usize, String) {
+            let open = |path: PathBuf| {
+                self.opens.borrow_mut().push(path.clone());
+                let mut pad = match path.file_name().and_then(|n| n.to_str()).unwrap() {
+                    "event0" => return Err(Skip::NoSouthButton),
+                    "event1" => return Err(Skip::Incompatible),
+                    "event2" => steam(0),
+                    "event3" => pad(0, "Wireless Controller"),
+                    _ => return Err(Skip::Io(io::ErrorKind::PermissionDenied.into())),
+                };
+                pad.path = path;
+                Ok(pad)
+            };
+            let (summary, ignored) = scan(&self.dir, &mut self.pads, &mut 1, source, &mut self.known, open);
+            let mut opened: Vec<_> = self
+                .opens
+                .take()
+                .iter()
+                .map(|p| p.file_name().unwrap().to_string_lossy().into_owned())
+                .collect();
+            opened.sort();
+            (opened, ignored, summary)
+        }
+    }
+
+    impl Drop for Nodes {
+        fn drop(&mut self) {
+            let _ = std::fs::remove_dir_all(&self.dir);
+        }
+    }
+
+    #[test]
+    fn a_node_left_out_is_opened_only_once() {
+        let mut nodes = Nodes::new("once", &["event0", "event1", "event2", "event3", "event4"]);
+        let (opened, ignored, first) = nodes.scan(Source::Direct);
+        assert_eq!(opened, ["event0", "event1", "event2", "event3", "event4"]);
+        assert_eq!(ignored, 1);
+        // Only the denied node is tried again, and the counts stay the same.
+        let (opened, ignored, second) = nodes.scan(Source::Direct);
+        assert_eq!(opened, ["event4"]);
+        assert_eq!(ignored, 1);
+        assert_eq!(first, second);
+    }
+
+    #[test]
+    fn a_replaced_node_or_new_permissions_are_noticed() {
+        use std::os::unix::fs::PermissionsExt;
+        // Longer than the file system's clock tick.
+        let tick = || std::thread::sleep(Duration::from_millis(30));
+        let mut nodes = Nodes::new("changed", &["event0", "event1", "event2"]);
+        nodes.scan(Source::Direct);
+        tick();
+        let replaced = nodes.dir.join("event0");
+        std::fs::remove_file(&replaced).unwrap();
+        std::fs::write(&replaced, "").unwrap();
+        assert_eq!(nodes.scan(Source::Direct).0, ["event0"]);
+        tick();
+        let node = nodes.dir.join("event1");
+        std::fs::set_permissions(node, std::fs::Permissions::from_mode(0o600)).unwrap();
+        assert_eq!(nodes.scan(Source::Direct).0, ["event1"]);
+        assert!(nodes.scan(Source::Direct).0.is_empty());
+    }
+
+    #[test]
+    fn auto_returns_to_the_steam_pad_it_left_out() {
+        let mut nodes = Nodes::new("auto", &["event2", "event3"]);
+        assert_eq!(nodes.scan(Source::Auto).1, 1);
+        assert!(nodes.scan(Source::Auto).0.is_empty());
+        nodes.pads.clear();
+        std::fs::remove_file(nodes.dir.join("event3")).unwrap();
+        assert_eq!(nodes.scan(Source::Auto).0, ["event2"]);
+        assert!(nodes.pads[0].is_steam());
+    }
+
+    #[test]
+    fn rumble_reaches_only_the_controller_it_is_for() {
+        assert!(rumble_is_for(3, 3));
+        assert!(!rumble_is_for(3, 4));
+        assert!(!rumble_is_for(crate::gamepad::ON_SCREEN, 3));
+        assert!(rumble_is_for(-1, 3) && rumble_is_for(-1, 4));
+    }
+
+    #[test]
+    fn rumble_for_a_controller_that_went_away_is_dropped() {
+        let _no_streams = platform::TEST_STREAMS.write().unwrap_or_else(|p| p.into_inner());
+        let index = crate::gamepad::MAX_CONTROLLERS as u8 - 1;
+        platform::rumble(index, 4321, 1234);
+        assert!(!RUMBLE.take().iter().any(|&(_, low, high)| (low, high) == (4321, 1234)));
+    }
+
+    #[test]
+    fn a_rumble_ends_the_poll_once() {
+        let queue = RumbleQueue::new();
+        let poll = |timeout| {
+            let mut fd = libc::pollfd {
+                fd: queue.wake_fd(),
+                events: libc::POLLIN,
+                revents: 0,
+            };
+            // SAFETY: one valid pollfd.
+            unsafe { libc::poll(&mut fd, 1, timeout) }
+        };
+        assert_eq!(poll(0), 0);
+        std::thread::scope(|scope| {
+            scope.spawn(|| {
+                queue.push((7, 1, 2));
+                queue.push((7, 0, 0));
+            });
+            assert_eq!(poll(5000), 1);
+        });
+        assert_eq!(queue.take(), [(7, 1, 2), (7, 0, 0)]);
+        // Nothing left that would keep the thread spinning.
+        assert_eq!(poll(0), 0);
     }
 
     #[test]

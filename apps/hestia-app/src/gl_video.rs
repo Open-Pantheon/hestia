@@ -36,6 +36,8 @@ use hestia_frontend::presentation::{Presentation, TenBitShown};
 #[cfg(target_os = "linux")]
 use hestia_media::native_picture::DmabufPicture;
 use hestia_media::native_picture::NativePicture;
+#[cfg(target_os = "linux")]
+use hestia_media::wayland_colour::{HdrOutput, HdrShown};
 use hestia_media::{DecodedFrame, FrameBuffer};
 use log::{info, warn};
 use slint::{ComponentHandle, GraphicsAPI, RenderingState};
@@ -119,9 +121,9 @@ struct Renderer {
     #[cfg(target_os = "linux")]
     glass: Option<WindowSurface>,
     /// The picture drawn for the frame being rendered: its stream, when its
-    /// first packet arrived and when it was drawn.
+    /// first packet arrived, when it was drawn and the host's time for it.
     #[cfg(target_os = "linux")]
-    drawn: Option<(Arc<Presentation>, Instant, Instant)>,
+    drawn: Option<(Arc<Presentation>, Instant, Instant, Option<u32>)>,
     /// 10-bit pictures shown as HDR below the window (Linux).
     #[cfg(target_os = "linux")]
     hdr: HdrVideo,
@@ -187,6 +189,18 @@ impl HdrVideo {
     }
 }
 
+/// The HDR layer shows a picture: the window goes clear over it, and the text
+/// that said there was none goes. False if the window was clear already.
+#[cfg(target_os = "linux")]
+fn uncover_hdr(ui: &AppWindow) -> bool {
+    if ui.get_stream_hdr_video() {
+        return false;
+    }
+    ui.set_stream_hdr_video(true);
+    ui.set_stream_status(slint::SharedString::new());
+    true
+}
+
 /// Answers whether the compositor shows HDR now, on a thread of its own.
 #[cfg(target_os = "linux")]
 fn ask_for_hdr_screen(answer: Arc<std::sync::OnceLock<bool>>) {
@@ -194,15 +208,17 @@ fn ask_for_hdr_screen(answer: Arc<std::sync::OnceLock<bool>>) {
     let spawned = std::thread::Builder::new()
         .name("hestia-hdr-output".into())
         .spawn(move || {
+            let output = HdrOutput::current();
             let hdr = match hestia_media::wayland_colour::ColourManagement::query() {
                 Ok(colour) => {
-                    let hdr = colour.takes_hdr_video() && colour.outputs.iter().any(|o| o.hdr());
+                    let hdr = output.shows(Ok(&colour)) == Ok(HdrShown::Hdr);
                     info!(
                         "HDR video: {} ({})",
-                        if hdr {
-                            "a screen is in HDR mode: 10-bit video is shown as HDR"
-                        } else {
-                            "no screen is in HDR mode: 10-bit video is tone-mapped to SDR"
+                        match (output, hdr) {
+                            (HdrOutput::Auto, true) => "a screen is in HDR mode: 10-bit video is shown as HDR",
+                            (HdrOutput::Auto, false) => "no screen is in HDR mode: 10-bit video is tone-mapped to SDR",
+                            (_, true) => "10-bit video is shown as HDR",
+                            (_, false) => "10-bit video is tone-mapped to SDR",
                         },
                         colour.summary()
                     );
@@ -236,10 +252,18 @@ impl Renderer {
                 self.setup_dmabuf(&pass);
                 #[cfg(target_os = "linux")]
                 {
-                    // Reported only: what an HDR video surface would have.
-                    let found = hestia_frontend::gl_dmabuf::ten_bit_window_configs().unwrap_or_else(|e| e);
-                    info!("HDR video: EGL: {found}");
-                    self.gpu.status.set_ten_bit_window(found);
+                    // What an HDR video surface would have. Without one, no HDR is asked for.
+                    let found = self
+                        .weak
+                        .upgrade()
+                        .ok_or_else(|| "the window is gone".to_owned())
+                        .and_then(|ui| crate::hdr_layer::window_surface(ui.window()))
+                        .and_then(|_| hestia_frontend::gl_dmabuf::ten_bit_window_configs());
+                    let (Ok(text) | Err(text)) = &found;
+                    info!("HDR video: EGL: {text}");
+                    if !self.hdr.failed {
+                        self.gpu.status.set_ten_bit_window(found);
+                    }
                     // 10-bit (HDR10) pictures, shown tone-mapped to SDR.
                     self.gpu.status.set_ten_bit(pass.draws_ten_bit());
                     // ... and straight from decoders' DMA-BUFs, with no copy.
@@ -292,7 +316,7 @@ impl Renderer {
         if let FrameBuffer::Native(NativePicture::Dmabuf(picture)) = &frame.buffer
             && picture.ten_bit
         {
-            return self.draw_ten_bit_dmabuf(picture);
+            return self.draw_ten_bit_dmabuf(frame, picture);
         }
         let pass = self.pass.as_mut()?;
         match &frame.buffer {
@@ -351,22 +375,23 @@ impl Renderer {
                     matrix,
                     offset,
                 };
-                let generation = self.gpu.active().map(|p| p.generation);
-                if let Some(generation) = generation
-                    && self.hdr.wanted(generation, picture.sdr)
+                if let Some(presentation) = self.gpu.active()
+                    && self.hdr.wanted(presentation.generation, picture.sdr)
                 {
-                    match self.show_hdr(generation, TenBitPicture::Planes(&planes), picture.hdr_metadata, None) {
+                    match self.show_hdr(
+                        &presentation,
+                        frame,
+                        TenBitPicture::Planes(&planes),
+                        picture.hdr_metadata,
+                        None,
+                    ) {
                         // Nothing for the window to show: see `HDR_SHOWN`.
                         Ok(_) => {
-                            if let Some(presentation) = self.gpu.active() {
-                                presentation.gpu.planar_upload.record(started.elapsed());
-                            }
+                            presentation.gpu.planar_upload.record(started.elapsed());
                             return Some(Ok((size, (HDR_SHOWN, false))));
                         }
                         Err(e) => {
-                            warn!("HDR video failed, 10-bit video is tone-mapped to SDR instead: {e}");
-                            self.hdr.failed = true;
-                            self.hide_hdr();
+                            self.hdr_failed(e);
                         }
                     }
                 }
@@ -400,13 +425,15 @@ impl Renderer {
     #[cfg(target_os = "linux")]
     fn show_hdr(
         &mut self,
-        generation: u64,
+        presentation: &Arc<Presentation>,
+        frame: &DecodedFrame,
         picture: TenBitPicture<'_>,
         metadata: Option<HdrStaticMetadata>,
         importer: Option<&DmabufImporter>,
     ) -> Result<Option<DmabufReadFence>, String> {
         let ui = self.weak.upgrade().ok_or("the window is gone")?;
         let window = ui.window();
+        let generation = presentation.generation;
         if self.hdr.layer.as_ref().is_none_or(|(g, _)| *g != generation) {
             self.hide_hdr();
             self.hdr.layer = Some((generation, HdrLayer::new(window, metadata)?));
@@ -420,13 +447,23 @@ impl Renderer {
             (size.width, size.height),
             window.scale_factor(),
             scale,
-            || importer.map(DmabufImporter::read_fence),
+            |surface| {
+                if let Some(glass) = &self.glass {
+                    glass.watch_next_commit(
+                        surface,
+                        presentation.clone(),
+                        frame.received_at,
+                        Instant::now(),
+                        frame.host_time,
+                    );
+                }
+                importer.map(DmabufImporter::read_fence)
+            },
         )?;
         let fence = fence.transpose()?;
-        if !ui.get_stream_hdr_video() {
-            // The window goes clear over the video; its old picture goes.
+        if uncover_hdr(&ui) {
+            // The window's old picture goes.
             self.clear_image();
-            ui.set_stream_hdr_video(true);
             // This frame was already filled with the opaque background. On
             // another page (the launch screen) that background stays.
             if ui.get_screen() == STREAM_SCREEN
@@ -445,18 +482,23 @@ impl Renderer {
     /// pictures laid out like it are read back from then on (others stay
     /// zero-copy) and this one is dropped.
     #[cfg(target_os = "linux")]
-    fn draw_ten_bit_dmabuf(&mut self, picture: &DmabufPicture) -> Option<Drawn> {
+    fn draw_ten_bit_dmabuf(&mut self, frame: &DecodedFrame, picture: &DmabufPicture) -> Option<Drawn> {
         // Out of `self` while its images are in use.
         let Some(importer) = self.dmabuf.take() else {
             return Some(Err(("no DMA-BUF importer".into(), true)));
         };
-        let drawn = self.draw_ten_bit_images(&importer, picture);
+        let drawn = self.draw_ten_bit_images(&importer, frame, picture);
         self.dmabuf = Some(importer);
         drawn
     }
 
     #[cfg(target_os = "linux")]
-    fn draw_ten_bit_images(&mut self, importer: &DmabufImporter, picture: &DmabufPicture) -> Option<Drawn> {
+    fn draw_ten_bit_images(
+        &mut self,
+        importer: &DmabufImporter,
+        frame: &DecodedFrame,
+        picture: &DmabufPicture,
+    ) -> Option<Drawn> {
         let size = (picture.width, picture.height);
         let imported = match importer.import(picture) {
             Ok(imported) => imported,
@@ -475,12 +517,12 @@ impl Renderer {
             matrix,
             offset,
         };
-        let generation = self.gpu.active().map(|p| p.generation);
-        if let Some(generation) = generation
-            && self.hdr.wanted(generation, picture.sdr)
+        if let Some(presentation) = self.gpu.active()
+            && self.hdr.wanted(presentation.generation, picture.sdr)
         {
             match self.show_hdr(
-                generation,
+                &presentation,
+                frame,
                 TenBitPicture::Images(&images),
                 picture.hdr_metadata,
                 Some(importer),
@@ -491,9 +533,7 @@ impl Renderer {
                     return Some(Ok((size, (HDR_SHOWN, false))));
                 }
                 Err(e) => {
-                    warn!("HDR video failed, 10-bit video is tone-mapped to SDR instead: {e}");
-                    self.hdr.failed = true;
-                    self.hide_hdr();
+                    self.hdr_failed(e);
                 }
             }
         }
@@ -534,6 +574,16 @@ impl Renderer {
         }
     }
 
+    /// Tone-maps from now on, and later streams are SDR. The HDR check and the
+    /// report say why.
+    #[cfg(target_os = "linux")]
+    fn hdr_failed(&mut self, why: String) {
+        warn!("HDR video failed, 10-bit video is tone-mapped to SDR instead: {why}");
+        self.hdr.failed = true;
+        self.gpu.status.set_ten_bit_window(Err(why));
+        self.hide_hdr();
+    }
+
     /// The window may have changed with no new picture to show in it.
     #[cfg(target_os = "linux")]
     fn fit_hdr_to_window(&mut self) {
@@ -544,9 +594,7 @@ impl Renderer {
         let size = window.size();
         let scale = VideoScale::from_setting(ui.get_stream_video_scale());
         if let Err(e) = layer.follow_window((size.width, size.height), window.scale_factor(), scale) {
-            warn!("HDR video failed, 10-bit video is tone-mapped to SDR instead: {e}");
-            self.hdr.failed = true;
-            self.hide_hdr();
+            self.hdr_failed(e);
         }
     }
 
@@ -628,7 +676,7 @@ impl Renderer {
         if presentation.gpu_waiting()
             && let Some(ui) = self.weak.upgrade()
         {
-            // Smoothest kept an earlier picture: the newer one takes the next refresh.
+            // The pacing kept an earlier picture: the newer one takes the next refresh.
             ui.window().request_redraw();
         }
         let Some(result) = self.draw(&frame) else { return };
@@ -656,7 +704,7 @@ impl Renderer {
                 {
                     // An 8-bit or tone-mapped picture: the window shows it.
                     self.hide_hdr();
-                    self.drawn = Some((presentation.clone(), frame.received_at, now));
+                    self.drawn = Some((presentation.clone(), frame.received_at, now, frame.host_time));
                 }
                 #[cfg(target_os = "linux")]
                 if matches!(frame.buffer, FrameBuffer::Native(NativePicture::Dmabuf(_)))
@@ -712,8 +760,8 @@ impl Renderer {
     #[cfg(target_os = "linux")]
     fn after_rendering(&mut self) {
         let drawn = self.drawn.take();
-        if let (Some(glass), Some((stream, received_at, drawn_at))) = (&mut self.glass, drawn) {
-            glass.watch_next_commit(stream, received_at, drawn_at);
+        if let (Some(glass), Some((stream, received_at, drawn_at, host_time))) = (&mut self.glass, drawn) {
+            glass.watch_next_commit(&glass.surface, stream, received_at, drawn_at, host_time);
             glass.dispatch();
         }
     }
@@ -826,5 +874,24 @@ mod tests {
         assert_eq!(asked.borrow().len(), 2);
         asked.borrow()[1].set(false).unwrap();
         assert!(!screen.shows(2, false, ask));
+    }
+
+    /// Such a stream has no picture in the window that would take the text
+    /// away.
+    #[test]
+    fn a_stream_starting_on_the_hdr_layer_takes_the_waiting_text_away() {
+        i_slint_backend_testing::init_no_event_loop();
+        let ui = AppWindow::new().unwrap();
+        // An earlier stream's answer.
+        let mut screen = HdrScreen {
+            hdr: true,
+            ..Default::default()
+        };
+        ui.set_stream_status("Waiting for video…".into());
+        assert!(screen.shows(2, false, |_| ()));
+        assert!(uncover_hdr(&ui));
+        assert!(ui.get_stream_hdr_video());
+        assert_eq!(ui.get_stream_status(), "");
+        assert!(!uncover_hdr(&ui), "clear already");
     }
 }

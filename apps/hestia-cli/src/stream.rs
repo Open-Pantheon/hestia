@@ -11,17 +11,16 @@ use std::sync::mpsc::{self, RecvTimeoutError, Sender};
 use std::time::{Duration, Instant};
 
 use hestia_core::diagnosis;
+use hestia_core::nvhttp::launch::MediaMirrorRequest;
 use hestia_core::report::{StatsSample, StreamReport};
 use hestia_core::stream::{SessionListener, StreamEvent, VideoCodec, VideoFormat, VideoSink};
+#[cfg(feature = "webtransport-video")]
+use hestia_core::webtransport_media;
 use hestia_core::{HestiaClient, logcapture};
 use hestia_media::null::{NullAudioSink, NullVideoSink};
 use hestia_media::{Colorimetry, DecodeStats, DecodedFrame, DecodingSink, dump::DumpVideoSink};
 
 use crate::Result;
-
-#[cfg(feature = "webtransport-video")]
-#[path = "webtransport_media.rs"]
-mod webtransport_media;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum VideoMode {
@@ -121,21 +120,8 @@ pub fn run(client: &HestiaClient, host_id: &str, opts: Options) -> Result<()> {
     let settings = opts.settings;
     #[cfg(feature = "webtransport-video")]
     let use_mirror = opts.webtransport_video || opts.webtransport_media;
-    #[cfg(feature = "webtransport-video")]
-    let settings = if use_mirror {
-        hestia_core::StreamSettings {
-            codec: hestia_core::CodecPreference::H264,
-            video_range: hestia_core::VideoRange::Sdr,
-            audio: if opts.webtransport_media {
-                hestia_core::AudioLayout::Stereo
-            } else {
-                settings.audio
-            },
-            ..settings
-        }
-    } else {
-        settings
-    };
+    #[cfg(not(feature = "webtransport-video"))]
+    let use_mirror = false;
 
     // Pick the video sink before launching so a missing decoder fails early.
     let mut decode_stats: Option<Arc<DecodeStats>> = None;
@@ -176,34 +162,27 @@ pub fn run(client: &HestiaClient, host_id: &str, opts: Options) -> Result<()> {
         VideoMode::Count => (all_formats(), Box::new(NullVideoSink::default())),
     };
 
-    let normal_launch = || {
-        client
-            .launch_with_video(host_id, app.id, &super::device(&settings), &|| true, |info| {
-                let mut settings = settings.clone();
-                if lacks_hdr(&settings, &formats, info) {
-                    eprintln!("The host and client have no compatible HDR codec. Streaming in SDR.");
-                    settings.video_range = hestia_core::VideoRange::Sdr;
-                }
-                Ok((settings, ()))
-            })
-            .map(|(launched, ())| launched)
-    };
-    #[cfg(feature = "webtransport-video")]
-    let (launched, formats) = if use_mirror {
-        use webtransport_media::MIRROR_FORMAT;
-
-        if !formats.contains(&MIRROR_FORMAT) {
-            return Err("the WebTransport video option requires an H.264-capable decoder".into());
-        }
-        (
-            client.launch_with_media_mirror(host_id, app.id, &hestia_core::DeviceInfo::default(), settings.clone())?,
-            vec![MIRROR_FORMAT],
-        )
+    // The mirror carries what this negotiates, so asking for it changes no setting.
+    let media_mirror = if use_mirror {
+        MediaMirrorRequest::Native
     } else {
-        (normal_launch()?, formats)
+        MediaMirrorRequest::Off
     };
-    #[cfg(not(feature = "webtransport-video"))]
-    let launched = normal_launch()?;
+    let (launched, ()) = client.launch_with_video_options(
+        host_id,
+        app.id,
+        &super::device(&settings),
+        media_mirror,
+        &|| true,
+        |info| {
+            let mut settings = settings.clone();
+            if lacks_hdr(&settings, &formats, info) {
+                eprintln!("The host and client have no compatible HDR codec. Streaming in SDR.");
+                settings.video_range = hestia_core::VideoRange::Sdr;
+            }
+            Ok((settings, ()))
+        },
+    )?;
     let host = client.stream_host(&launched);
     let mut report = StreamReport::new(format!("{} on {}", app.title, launched.host.name), log_mark);
     report.field("Client", "version", format!("hestia CLI {}", env!("CARGO_PKG_VERSION")));
@@ -239,6 +218,8 @@ pub fn run(client: &HestiaClient, host_id: &str, opts: Options) -> Result<()> {
     );
 
     let fps = config.fps;
+    // PyroWave spends as much on a still picture as on a moving one.
+    let intra_only = launched.settings.codec == hestia_core::CodecPreference::PyroWave;
     let (tx, rx) = mpsc::channel();
     let (audio_sink, audio_stats) = if opts.play_audio && !hestia_core::host_is_this_pc(&config.session_url) {
         let (sink, stats) = hestia_media::default_audio_sink_with_stats();
@@ -279,10 +260,6 @@ pub fn run(client: &HestiaClient, host_id: &str, opts: Options) -> Result<()> {
     } else {
         (video_sink, audio_sink, None)
     };
-    #[cfg(feature = "webtransport-video")]
-    let has_mirror = mirror.is_some();
-    #[cfg(not(feature = "webtransport-video"))]
-    let has_mirror = false;
     let session = super::timed("stream_connect", || {
         host.connect(config, video_sink, audio_sink, Arc::new(Forward(tx.clone())))
     });
@@ -296,6 +273,14 @@ pub fn run(client: &HestiaClient, host_id: &str, opts: Options) -> Result<()> {
     };
     session.report_negotiation(&mut report);
     let n = session.details();
+    #[cfg(feature = "webtransport-video")]
+    let has_mirror = mirror.is_some() && webtransport_media::can_mirror(n.video_format);
+    #[cfg(not(feature = "webtransport-video"))]
+    let has_mirror = false;
+    // With a mirror, the pictures shown aren't the ones counted here.
+    if !has_mirror {
+        report.requested_fps(fps);
+    }
     eprintln!(
         "streaming {:?} video, {} audio channels, encryption {:#x}{}",
         n.video_format.codec,
@@ -307,6 +292,15 @@ pub fn run(client: &HestiaClient, host_id: &str, opts: Options) -> Result<()> {
             "; press Enter to stop".into()
         }
     );
+
+    #[cfg(feature = "webtransport-video")]
+    if mirror.is_some() {
+        if !has_mirror {
+            eprintln!("WebTransport does not support this video format. Using GameStream.");
+        } else if opts.webtransport_media && n.audio_format != hestia_core::stream::AudioFormat::stereo() {
+            eprintln!("WebTransport supports only stereo audio. Using GameStream for audio.");
+        }
+    }
 
     // Enter stops the stream; EOF (no terminal) is ignored.
     {
@@ -339,6 +333,7 @@ pub fn run(client: &HestiaClient, host_id: &str, opts: Options) -> Result<()> {
                     let host_frames = stats.host_latency_frames - prev.host_latency_frames;
                     let host_ms = (host_frames > 0)
                         .then(|| (stats.host_latency_us - prev.host_latency_us) as f64 / host_frames as f64 / 1000.0);
+                    let mbps = (stats.bytes - prev.bytes) as f64 * 8.0 / secs / 1e6;
                     let window = diagnosis::Window {
                         target_fps: fps,
                         received_fps: received as f64 / secs,
@@ -359,6 +354,8 @@ pub fn run(client: &HestiaClient, host_id: &str, opts: Options) -> Result<()> {
                         },
                         display_drop_pct: 0.0,
                         host_ms,
+                        mbps: (!intra_only).then_some(mbps),
+                        target_kbps: stats.target_kbps,
                     };
                     // Standby GameStream counters describe a different input from the shared decoder.
                     let verdict = (!has_mirror)
@@ -367,7 +364,7 @@ pub fn run(client: &HestiaClient, host_id: &str, opts: Options) -> Result<()> {
                     report.sample(StatsSample {
                         fps: window.received_fps,
                         assembled_fps: (received + skipped) as f64 / secs,
-                        mbps: (stats.bytes - prev.bytes) as f64 * 8.0 / secs / 1e6,
+                        mbps,
                         rtt_ms: stats.rtt_ms,
                         rtt_variance_ms: stats.rtt_variance_ms,
                         fec_recovered: stats.recovered_packets,
@@ -387,7 +384,7 @@ pub fn run(client: &HestiaClient, host_id: &str, opts: Options) -> Result<()> {
                     let mut line = format!(
                         "{source}{:5.1} fps  {:6.2} Mbps  rtt {:3} ms (±{})  fec-recovered {}  lost frames {}",
                         window.received_fps,
-                        (stats.bytes - prev.bytes) as f64 * 8.0 / secs / 1e6,
+                        mbps,
                         stats.rtt_ms,
                         stats.rtt_variance_ms,
                         stats.recovered_packets,
@@ -457,6 +454,9 @@ pub fn run(client: &HestiaClient, host_id: &str, opts: Options) -> Result<()> {
     #[cfg(feature = "webtransport-video")]
     if let Some(mirror) = &mirror {
         mirror.record(&mut report, startup);
+        for line in mirror.sink_inputs() {
+            eprintln!("{line}");
+        }
     }
     if let Some(video) = totals.video {
         report.video_transport(&video);
