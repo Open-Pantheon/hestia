@@ -171,7 +171,7 @@ support for this update varies. A rejected update leaves playback running.
 
 An HDR stream's `/launch` and `/resume` say what this device's screen can
 show, so that the host can give the virtual display it makes the same limits
-and its desktop and games fit the screen from the start:
+and its desktop and games fit the screen from the start.
 
 | Parameter | Unit | Value |
 | --- | --- | --- |
@@ -179,9 +179,14 @@ and its desktop and games fit the screen from the start:
 | `hdrMaxFrameAverageLuminance` | cd/m² | The brightest a whole picture may be, at most the peak |
 | `hdrMinLuminance` | 0.0001 cd/m² | The darkest |
 
-They are the units of HDR10's static metadata. Without a known peak none of
-them is sent, and the other two are left out when unknown. An SDR stream sends
-none. Hosts that don't know them ignore them. They are not part of
+Hestia reads the screen again on each HDR resume, including when it requests
+WebTransport. It sends no luminance values for SDR or without a known peak.
+The frame average and minimum are optional. Some Android screens report
+500 cd/m² for both the peak and the average. Hestia sends both values.
+When Hermes builds the virtual display's EDID, it can omit the average if it
+reaches the peak or both map to the same EDID code.
+
+Hosts that don't know these arguments ignore them. They are not part of
 `session/prepare`, since Hermes refuses a request there with a field it doesn't
 know.
 

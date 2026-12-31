@@ -425,6 +425,19 @@ mod tests {
                 ("hdrMinLuminance", "5".into()),
             ]
         );
+        // Android can report 500 for both. The host decides what to put
+        // in the EDID, including when two distinct values share a code.
+        for average in [500, 499] {
+            request.hdr_luminance = HdrLuminance::new(500, Some(average), Some(0));
+            assert_eq!(
+                sent(&request),
+                [
+                    ("hdrMaxLuminance", "500".into()),
+                    ("hdrMaxFrameAverageLuminance", average.to_string()),
+                    ("hdrMinLuminance", "0".into()),
+                ]
+            );
+        }
         request.hdr_luminance = HdrLuminance::new(600, None, None);
         assert_eq!(sent(&request), [("hdrMaxLuminance", "600".into())]);
         request.hdr = false;

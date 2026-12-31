@@ -9,9 +9,13 @@ use std::sync::mpsc::{Sender, channel};
 use std::sync::{Arc, Mutex, MutexGuard, OnceLock};
 use std::time::{Duration, Instant};
 
+use hestia_core::nvhttp::HdrLuminance;
 use hestia_core::stream::MicrophoneSender;
 use hestia_core::stream::mock_host::MockHost;
-use hestia_core::{CodecPreference, HestiaClient, HostAddress, HostRecord, Store, StreamSettings, StreamingProtocol};
+use hestia_core::{
+    CodecPreference, DeviceInfo, HestiaClient, HostAddress, HostRecord, Store, StreamSettings, StreamingProtocol,
+    VideoRange,
+};
 use hestia_crypto::ClientIdentity;
 
 use super::launch::{Restart, Resume};
@@ -771,6 +775,15 @@ impl App {
         app
     }
 
+    fn enable_hdr(&self) {
+        let core = self.controller.core().unwrap();
+        core.set_settings(StreamSettings {
+            video_range: VideoRange::Hdr,
+            ..core.settings()
+        })
+        .unwrap();
+    }
+
     fn wait_stats(&self, text: &str) {
         self.wait(text, |shown| {
             shown.screen == Screen::Stream && shown.stats.contains(text)
@@ -1049,6 +1062,19 @@ fn the_statistics_are_right_without_the_gamestream_copy() {
 #[test]
 fn a_resumed_stream_gets_webtransport_of_its_own() {
     let app = App::open_for(StreamingProtocol::WebTransport, WebTransport::Works);
+    check_webtransport_resume(&app);
+    assert_eq!(app.host.state().luminances, [["", "", ""]; 2]);
+}
+
+#[test]
+fn a_resumed_hdr_stream_sends_the_screens_luminance_with_webtransport() {
+    let app = App::open_for(StreamingProtocol::WebTransport, WebTransport::Works);
+    app.enable_hdr();
+    check_webtransport_resume(&app);
+    assert_eq!(app.host.state().luminances, [["1300", "800", "5"]; 2]);
+}
+
+fn check_webtransport_resume(app: &App) {
     app.controller.launch(APP);
     app.wait_stats("  ·  WebTransport  ·  ");
     let first = app.player();
@@ -1077,12 +1103,7 @@ fn a_start_cancelled_while_webtransport_connects_leaves_no_player() {
 #[test]
 fn a_resumed_hdr_stream_sends_the_screens_luminance_again() {
     let app = App::open();
-    let core = app.controller.core().unwrap();
-    core.set_settings(StreamSettings {
-        video_range: hestia_core::VideoRange::Hdr,
-        ..core.settings()
-    })
-    .unwrap();
+    app.enable_hdr();
     app.controller.launch(APP);
     app.wait("the first stream", |shown| shown.screen == Screen::Stream);
     app.host.drop_stream();
@@ -1090,6 +1111,29 @@ fn a_resumed_hdr_stream_sends_the_screens_luminance_again() {
     app.wait("resumed stream", |shown| shown.screen == Screen::Stream);
     assert_eq!(app.host.requests(), ["launch", "resume"]);
     assert_eq!(app.host.state().luminances, [["1300", "800", "5"]; 2]);
+}
+
+#[test]
+fn resuming_on_another_device_replaces_the_previous_screens_limits() {
+    let app = App::open();
+    app.enable_hdr();
+    let core = app.controller.core().unwrap();
+    for hdr_luminance in [
+        HdrLuminance::new(1300, Some(800), Some(5)),
+        HdrLuminance::new(500, Some(500), Some(0)),
+        None,
+    ] {
+        let device = DeviceInfo {
+            hdr_luminance,
+            ..DeviceInfo::default()
+        };
+        core.launch("FAKE", APP, &device).unwrap();
+    }
+    assert_eq!(app.host.requests(), ["launch", "resume", "resume"]);
+    assert_eq!(
+        app.host.state().luminances,
+        [["1300", "800", "5"], ["500", "500", "0"], ["", "", ""]]
+    );
 }
 
 #[test]
