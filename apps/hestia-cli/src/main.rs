@@ -279,6 +279,20 @@ fn fetch_artwork(client: &hestia_core::nvhttp::NvHttpClient, apps: &[hestia_core
     found
 }
 
+/// This device as the host is told about it.
+fn device(settings: &hestia_core::StreamSettings) -> DeviceInfo {
+    #[cfg_attr(not(target_os = "linux"), allow(unused_mut))]
+    let mut device = DeviceInfo::default();
+    #[cfg(target_os = "linux")]
+    if settings.video_range.is_hdr() {
+        device.hdr_luminance = hestia_media::wayland_colour::video_luminance()
+            .and_then(|video| hestia_core::nvhttp::HdrLuminance::new(video.peak, video.frame_average, video.min));
+    }
+    #[cfg(not(target_os = "linux"))]
+    let _ = settings;
+    device
+}
+
 /// `hestia check-hdr`: what each piece of the Linux HDR video path finds on
 /// this machine. Nothing is changed and no stream is needed.
 fn check_hdr() {
@@ -459,7 +473,7 @@ fn run(cli: Cli) -> Result<()> {
             settings.height = height.unwrap_or(settings.height);
             settings.fps = fps.unwrap_or(settings.fps);
             let session = timed("launch_or_resume", || {
-                client.launch_with(&id, app.id, &DeviceInfo::default(), settings)
+                client.launch_with(&id, app.id, &device(&settings), settings)
             })?;
             println!(
                 "{} '{}' on {}",

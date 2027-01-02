@@ -1432,6 +1432,10 @@ impl Controller {
                     report::lock(&session_report).field("Settings", "profile", name);
                 }
                 report::lock(&session_report).field("Launch", "requested video range", settings.video_range.label());
+                // A resume needs it too: the host makes its virtual display from it.
+                if settings.video_range.is_hdr() {
+                    device.hdr_luminance = platform::hdr_luminance();
+                }
                 // A resume keeps its one line on the page until the picture is back.
                 if settings.video_range.is_hdr() && launch.restarted.is_none() {
                     let controller = c.clone();

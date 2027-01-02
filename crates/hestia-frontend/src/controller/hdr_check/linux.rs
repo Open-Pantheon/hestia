@@ -465,7 +465,7 @@ fn screens(compositor: &Result<ColourManagement, String>, switch: HdrSwitch) -> 
     } else if hdr.is_empty() {
         lines.push(switch.how().into());
     } else {
-        lines.push(match colour.video_peak() {
+        lines.push(match colour.video_luminance().map(|video| video.peak) {
             Some(peak) => format!("HDR video may get up to {peak} cd/m² bright on the dimmest screen in HDR mode."),
             None => "How bright HDR video may get: unknown, the desktop and the monitor don't say.".into(),
         });

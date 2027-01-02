@@ -16,7 +16,7 @@ use hestia_core::report::{StatsSample, StreamReport};
 use hestia_core::stream::{SessionListener, StreamEvent, VideoCodec, VideoFormat, VideoSink};
 #[cfg(feature = "webtransport-video")]
 use hestia_core::webtransport_media;
-use hestia_core::{DeviceInfo, HestiaClient, logcapture};
+use hestia_core::{HestiaClient, logcapture};
 use hestia_media::null::{NullAudioSink, NullVideoSink};
 use hestia_media::{Colorimetry, DecodeStats, DecodedFrame, DecodingSink, dump::DumpVideoSink};
 
@@ -171,7 +171,7 @@ pub fn run(client: &HestiaClient, host_id: &str, opts: Options) -> Result<()> {
     let (launched, ()) = client.launch_with_video_options(
         host_id,
         app.id,
-        &DeviceInfo::default(),
+        &super::device(&settings),
         media_mirror,
         &|| true,
         |info| {
